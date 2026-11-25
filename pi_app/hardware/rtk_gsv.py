@@ -29,24 +29,26 @@ register. That is a co-processor mode write. GpsConfig.gsv_logging_enabled
 is therefore False by default: the first run is the one-time probe of the
 test plan, on Kevin's word.
 
-Exit write (Grok review of 7488e96): from just before the first 0xAA write
-until a write of 3 to register 92 succeeds, a request is "open". The exit is
-tried at once after a read or a failure, then again at most once per
-second on every tick (good or failed position poll, also after GSV turns
-off), before the bus is closed and right after it is reopened, and at
-service stop. A failed exit write never closes the request.
-RtkGpsReader also reads register 92 once at each open and, only if it
-reads 0x55 (ready) or 0xAA (request), writes the exit once: that recovers a
-chip left in "all data mode" by an earlier run, with the flag on or off.
+Exit write (Grok reviews of 7488e96 and 749c1ee): from just before the
+first 0xAA write, an exit is owed until a write of 3 to register 92 is
+CONFIRMED by a read-back outside {0x55, 0xAA} (3 itself is not required:
+the idle value is not known). A failed write, a failed read-back or a
+read-back of 0x55/0xAA keep it owed. The exit is tried at once after a read
+or a failure, then at most once per second on every tick (good or failed
+position poll, also after GSV turns off), before the bus is closed and
+right after it is reopened, and at service stop. The check of register 92
+at each bus open (read-only unless it reads 0xAA) lives in RtkGpsReader.
 
-Position hold: while a request is open, RtkGpsReader still reads the
+Position hold: while an exit is owed, RtkGpsReader still reads the
 position registers (so bus errors still count), but publishes no new
 GpsReading and reads no RMC/VTG; the vendor code does not show that the
 position registers stay valid in "all data mode". The reading ages, and
 consumers see that through its timestamp. To keep the hold short, a
 request starts only right after a new epoch, and once the buffer is ready
-the whole buffer is read in one step (typically 0.3-0.4 s, at most the
-budget). A typical hold is 0.5-1.2 s; at most about 3.5 s.
+the whole buffer is read in one step. A typical hold is 0.5-1.2 s. The
+hold is capped at ``_HOLD_CAP_S`` (10 s): past that, positions are
+published again (holding GPS forever is worse), GSV turns off, the exit
+keeps being retried, and one error line goes to the journal.
 
 Bus safety (the bus is shared with the X1202 gauge; docs/i2c_bus_guard.md):
 the work runs in the GPS reader thread after the position poll, never in
@@ -55,10 +57,12 @@ have their own counters, never the position read's bus-reopen counter. On
 any failure the interval doubles (up to 5 min). GSV turns off until the
 next service restart, with one journal line, after ``_DISABLE_AFTER``
 failures in a row, after ``_POSITION_ERRORS_DISABLE`` position-poll errors
-during or just after a request, or when no new position epoch arrives
-within ``_STALL_S`` after a request closes. A stall is treated as a bus
-fault: the exit is sent again, and if the next epoch still does not come
-within ``_STALL_REOPEN_S``, RtkGpsReader closes and reopens the bus once.
+in one request window (from the request until the first epoch after its
+exit; the count resets after a clean request), after the hold cap, or when
+no new position epoch arrives within ``_STALL_S`` after a confirmed exit.
+A stall is treated as a bus fault, also after GSV turned off: the exit is
+sent again, and if the next epoch still does not come within
+``_STALL_REOPEN_S``, RtkGpsReader closes and reopens the bus once.
 
 Signal ID to band table (NMEA 0183 v4.11 GSV signal IDs, as tabulated in
 gpsd's "NMEA Revealed", https://gpsd.gitlab.io/gpsd/NMEA.html, read
@@ -418,9 +422,12 @@ _IDLE = "idle"
 _WAIT_READY = "waiting"
 _DISABLED = "disabled"
 
-# Register 92 values that mean the chip is in the full-buffer handshake
-# ("all data mode"): 0xAA is the request the vendor writes, 0x55 the ready
-# answer. 0xFF ("no data") is left out: it could also be a power-on value.
+# Register 92 values that mean the chip is still in the full-buffer
+# handshake ("all data mode"): 0xAA is the request the host writes, 0x55
+# the co-processor's "ready" answer. An exit write counts only when a
+# read-back shows a value outside this set (3 is not required: the idle
+# value is not known). 0xFF ("no data") is left out: it could also be a
+# power-on value.
 ALL_MODE_STUCK_VALUES = (ALL_MODE_REQUEST, ALL_MODE_READY)
 
 
@@ -440,9 +447,10 @@ class GsvBufferReader:
     _START_AFTER_EPOCH_S = 0.3   # start only right after a new epoch
     _STALL_S = 3.0               # no epoch this long after a request -> stall
     _STALL_REOPEN_S = 2.0        # then a bus reopen if still no epoch
-    _POSITION_ERRORS_DISABLE = 2 # position poll errors during/just after requests -> off
+    _POSITION_ERRORS_DISABLE = 2 # position poll errors in one request window -> off
     _EXIT_RETRY_S = 1.0          # exit write retry rate
-    _EXIT_LOG_EVERY = 30         # journal every Nth failed exit attempt (plus the first)
+    _EXIT_LOG_EVERY = 30         # journal every Nth unconfirmed exit (plus the first)
+    _HOLD_CAP_S = 10.0           # longest position hold for one request
     _JOURNAL_EVERY_S = 300.0
 
     def __init__(self, cfg, *, log_dir: Path | None = None,
@@ -459,9 +467,15 @@ class GsvBufferReader:
 
         self._state = _IDLE
         self._next_due: float | None = None
+        # Exit owed (a request was sent and register 92 is not confirmed
+        # out of the handshake yet), when that hold began, and whether the
+        # hold cap has released the positions.
         self._exit_pending = False
+        self._request_t = 0.0
+        self._hold_released = False
         self._last_exit_try: float | None = None
         self._exit_failures = 0
+        self._last_exit_readback: int | None = None
         self._exit_announced = False
         self._mode_before: int | None = None
         self._epoch = 0
@@ -469,6 +483,8 @@ class GsvBufferReader:
         self._guard_epoch = 0
         self._reopen_due: float | None = None
         self._reopen_epoch = 0
+        self._window_errors = 0
+        self._stall_handled = False  # the stall path runs once per process
         self._reset_read()
 
         self._reads_ok = 0
@@ -498,6 +514,7 @@ class GsvBufferReader:
             return {
                 "gsv_state": self._state,
                 "gsv_request_open": self._exit_pending,
+                "gsv_hold_released": self._hold_released,
                 "gsv_reads": self._reads_ok,
                 "gsv_failures": self._failures,
                 "gsv_interval_s": self._interval,
@@ -506,24 +523,38 @@ class GsvBufferReader:
                 "gsv_last_error": self._last_error,
                 "gsv_position_errors": self._position_errors,
                 "gsv_exit_failures": self._exit_failures,
+                "gsv_last_exit_readback": self._last_exit_readback,
             }
 
     # -- GPS reader thread only ---------------------------------------------
 
-    def request_open(self) -> bool:
-        """True from just before the 0xAA request until a write of 3 to
-        register 92 succeeds. RtkGpsReader holds position publishing then."""
+    def exit_owed(self) -> bool:
+        """A request was sent and its exit is not confirmed yet."""
         return self._exit_pending
 
+    def request_open(self) -> bool:
+        """True while RtkGpsReader must hold position publishing: an exit is
+        owed and the hold cap has not passed. Past _HOLD_CAP_S the hold is
+        released (once, loudly), GSV turns off, and the exit keeps being
+        retried."""
+        if not self._exit_pending or self._hold_released:
+            return False
+        if self._clock() - self._request_t > self._HOLD_CAP_S:
+            self._release_hold()
+            return False
+        return True
+
     def step(self, i2c, addr: int, *, epoch_count: int, last_epoch_t: float | None,
-             reading) -> float:
-        """Work after a successful position poll."""
+             reading, may_start: bool = True) -> float:
+        """Work after a successful position poll. ``may_start`` False keeps
+        a new request from starting (RtkGpsReader's exit at open is owed)."""
         self._epoch = epoch_count
-        if self._state == _DISABLED and not self._exit_pending:
+        if (self._state == _DISABLED and not self._exit_pending
+                and self._guard_since is None):
             return 0.0
         t0 = self._clock()
         try:
-            self._step(i2c, addr, t0, epoch_count, last_epoch_t, reading)
+            self._step(i2c, addr, t0, epoch_count, last_epoch_t, reading, may_start)
         except Exception as exc:
             # No more I/O this tick; the exit is retried from the next tick.
             self._fail(f"I2C error: {exc}", i2c=None, addr=addr)
@@ -531,39 +562,36 @@ class GsvBufferReader:
 
     def on_position_error(self, epoch_count: int) -> None:
         """The position poll failed this tick: abort an open request with no
-        I/O here (the exit is retried by service_exit). A position error
-        during a request, or before the first epoch after one, counts
-        against GSV; after _POSITION_ERRORS_DISABLE of them GSV turns off."""
+        I/O here (the exit is retried by service_exit). Errors inside one
+        request window (from the request until the first epoch after its
+        exit) are counted; _POSITION_ERRORS_DISABLE of them turn GSV off.
+        The window count resets after a clean request."""
         self._epoch = epoch_count
         if self._state == _DISABLED:
             return
         if self._state == _WAIT_READY or self._exit_pending or self._guard_since is not None:
+            self._window_errors += 1
             with self._lock:
                 self._position_errors += 1
         if self._state == _WAIT_READY:
             self._fail("position poll error during a GSV request", i2c=None, addr=0)
-        if self._state != _DISABLED and self._position_errors >= self._POSITION_ERRORS_DISABLE:
-            self._disable(f"{self._position_errors} position poll errors during or just "
-                          "after GSV requests")
+        if self._state != _DISABLED and self._window_errors >= self._POSITION_ERRORS_DISABLE:
+            self._disable(f"{self._window_errors} position poll errors in one GSV request window")
 
     def service_exit(self, i2c, addr: int) -> None:
         """Rate-limited exit retry (once per _EXIT_RETRY_S); for ticks whose
         position poll failed. Never raises."""
         if self._exit_pending:
+            self.request_open()  # applies the hold cap
             self._attempt_exit(i2c, addr)
 
     def exit_now(self, i2c, addr: int) -> None:
-        """Forced exit attempt if a request is open: before the bus is
-        closed, right after it is reopened, and at service stop."""
+        """Forced exit attempt if one is owed: before the bus is closed,
+        right after it is reopened, and at service stop."""
         if self._exit_pending:
             self._attempt_exit(i2c, addr, force=True)
 
     close = exit_now
-
-    def mark_exit_pending(self) -> None:
-        """The open-time check found the chip in "all data mode" and its
-        exit write failed: keep retrying it (and hold position) from here."""
-        self._exit_pending = True
 
     def take_reopen_request(self, epoch_count: int) -> bool:
         """True once when a stall's bus reopen is due and no epoch came."""
@@ -588,23 +616,25 @@ class GsvBufferReader:
         with self._lock:
             self._state = state
 
-    def _step(self, i2c, addr, now, epoch_count, last_epoch_t, reading) -> None:
+    def _step(self, i2c, addr, now, epoch_count, last_epoch_t, reading, may_start) -> None:
         if self._exit_pending and self._state != _WAIT_READY:
+            self.request_open()  # applies the hold cap
             self._attempt_exit(i2c, addr, now=now)
+        # Stall guard, armed by a confirmed exit and kept through a
+        # disable: a new epoch must arrive within _STALL_S.
+        if self._guard_since is not None:
+            if epoch_count > self._guard_epoch:
+                self._guard_since = None
+                self._window_errors = 0  # a clean request window
+            elif now - self._guard_since > self._STALL_S:
+                self._on_stall(i2c, addr, now)
+                return
         if self._state == _DISABLED:
             return
         if self._exit_pending and self._state == _IDLE:
             return  # the last request is not closed yet
-        # Stall guard: after a request closes, a new epoch must arrive
-        # within _STALL_S.
-        if self._guard_since is not None:
-            if epoch_count > self._guard_epoch:
-                self._guard_since = None
-            elif now - self._guard_since > self._STALL_S:
-                self._on_stall(i2c, addr, now)
-                return
         if self._state == _IDLE:
-            if self._guard_since is not None:
+            if self._guard_since is not None or not may_start:
                 return
             if self._next_due is None:
                 self._next_due = now + self._FIRST_READ_DELAY_S
@@ -617,13 +647,19 @@ class GsvBufferReader:
         elif self._state == _WAIT_READY:
             self._check_ready(i2c, addr, now, reading)
 
+    def _open_hold(self, now: float) -> None:
+        self._exit_pending = True
+        self._request_t = now
+        self._hold_released = False
+
     def _start(self, i2c, addr, now) -> None:
         t0 = self._clock()
         self._reset_read()
         self._t_start = now
+        self._window_errors = 0
         if self._mode_before is None:
             self._mode_before = i2c.read_i2c_block_data(addr, REG_ALL_MODE, 1)[0]
-        self._exit_pending = True
+        self._open_hold(now)
         i2c.write_i2c_block_data(addr, REG_ALL_MODE, [ALL_MODE_REQUEST])
         self._sleep(0.001)
         i2c.write_i2c_block_data(addr, REG_ALL_MODE, [ALL_MODE_REQUEST])
@@ -653,9 +689,10 @@ class GsvBufferReader:
                        i2c=i2c, addr=addr)
             return
         # The whole buffer in this step: positions are held while the
-        # request is open, so a short request beats a sliced one.
-        self._sleep(self._VENDOR_PRE_READ_SLEEP_S)
+        # request is open, so a short request beats a sliced one. The
+        # vendor's 0.1 s pause counts against the budget.
         t1 = self._clock()
+        self._sleep(self._VENDOR_PRE_READ_SLEEP_S)
         buf = bytearray()
         offset = 0
         while offset < length:
@@ -730,10 +767,11 @@ class GsvBufferReader:
             logger.warning("%s", format_journal_line(summary, reading))
 
     def _attempt_exit(self, i2c, addr, *, now: float | None = None, force: bool = False) -> bool:
-        """Write 3 to register 92 if a request is open. The request stays
-        open until the write succeeds; then register 92 is read back and
-        logged, and the stall guard starts. Unforced attempts are limited to
-        one per _EXIT_RETRY_S. Never raises."""
+        """Write 3 to register 92 and read it back, if an exit is owed. The
+        exit counts only when the read-back shows a value outside
+        ALL_MODE_STUCK_VALUES; a failed write, a failed read-back or 0x55 /
+        0xAA keep it owed. Then the stall guard starts. Unforced attempts
+        are limited to one per _EXIT_RETRY_S. Never raises."""
         if not self._exit_pending:
             return True
         if i2c is None:
@@ -746,43 +784,81 @@ class GsvBufferReader:
         try:
             i2c.write_i2c_block_data(addr, REG_ALL_MODE, [ALL_MODE_EXIT])
         except Exception as exc:
-            with self._lock:
-                self._exit_failures += 1
-                n = self._exit_failures
-            if n == 1 or n % self._EXIT_LOG_EVERY == 0:
-                logger.warning(
-                    "RTK GPS GSV: exit write (3 to register 92) failed, %d in a row: %s; "
-                    "position publishing stays held, retrying every %.0f s",
-                    n, exc, self._EXIT_RETRY_S)
+            self._exit_not_confirmed(f"write failed: {exc}")
             return False
         try:
             readback = i2c.read_i2c_block_data(addr, REG_ALL_MODE, 1)[0]
-        except Exception:
-            readback = None
+        except Exception as exc:
+            self._exit_not_confirmed(f"read-back failed: {exc}")
+            return False
+        with self._lock:
+            self._last_exit_readback = readback
+        if readback in ALL_MODE_STUCK_VALUES:
+            self._exit_not_confirmed(f"register 92 still reads 0x{readback:02X}")
+            return False
         with self._lock:
             prior = self._exit_failures
             self._exit_pending = False
             self._exit_failures = 0
-        self._guard_since, self._guard_epoch = self._clock(), self._epoch
-        rb = f"0x{readback:02X}" if readback is not None else "unreadable"
-        if prior or not self._exit_announced:
+        released = self._hold_released
+        self._hold_released = False
+        if not self._stall_handled:
+            # A re-sent exit after a stall does not re-arm the guard.
+            self._guard_since, self._guard_epoch = self._clock(), self._epoch
+        if prior or released or not self._exit_announced:
             self._exit_announced = True
-            logger.warning("RTK GPS GSV: exit written (3 to register 92)%s; register 92 now reads %s",
-                           f" after {prior} failed attempts" if prior else "", rb)
+            logger.warning("RTK GPS GSV: exit confirmed (3 written to register 92%s); "
+                           "register 92 now reads 0x%02X",
+                           f", after {prior} unconfirmed attempts" if prior else "", readback)
         else:
-            logger.debug("RTK GPS GSV: exit written; register 92 reads %s", rb)
+            logger.debug("RTK GPS GSV: exit confirmed; register 92 reads 0x%02X", readback)
         return True
 
+    def _exit_not_confirmed(self, why: str) -> None:
+        with self._lock:
+            self._exit_failures += 1
+            n = self._exit_failures
+        if n == 1 or n % self._EXIT_LOG_EVERY == 0:
+            held = ("positions published again (hold cap passed)" if self._hold_released
+                    else "positions held")
+            logger.warning("RTK GPS GSV: exit not confirmed (%s), %d in a row; %s, "
+                           "retrying every %.0f s", why, n, held, self._EXIT_RETRY_S)
+
+    def _release_hold(self) -> None:
+        """The exit was not confirmed within _HOLD_CAP_S: holding GPS any
+        longer is worse than publishing. Publish again, GSV off, keep
+        retrying the exit."""
+        self._hold_released = True
+        rb = (f"0x{self._last_exit_readback:02X}" if self._last_exit_readback is not None
+              else "unread")
+        logger.error(
+            "RTK GPS GSV: register 92 not confirmed out of full-buffer mode %.0f s after the "
+            "request (last read-back %s, %d unconfirmed exits). Positions are published "
+            "again although the registers may be unreliable; GSV is off until the next "
+            "service restart; the exit is retried every %.0f s.",
+            self._HOLD_CAP_S, rb, self._exit_failures, self._EXIT_RETRY_S)
+        if self._state != _DISABLED:
+            self._disable(f"exit not confirmed within {self._HOLD_CAP_S:.0f} s")
+
     def _on_stall(self, i2c, addr, now) -> None:
-        """No epoch within _STALL_S after a request: a bus fault. Send the
-        exit again (the hold covers the wait), turn GSV off, and ask for one
-        bus reopen if the next epoch does not come within _STALL_REOPEN_S."""
-        self._exit_pending = True
+        """No epoch within _STALL_S after a confirmed exit: a bus fault.
+        Send the exit again (a new hold, with its cap), turn GSV off, and
+        ask for one bus reopen if the next epoch does not come within
+        _STALL_REOPEN_S. Runs once per process, also after a disable."""
+        self._guard_since = None
+        self._stall_handled = True
+        self._open_hold(now)
         self._attempt_exit(i2c, addr, now=now, force=True)
         self._reopen_due, self._reopen_epoch = now + self._STALL_REOPEN_S, self._epoch
-        self._disable(f"no new position epoch within {self._STALL_S:.0f} s after a GSV "
-                      f"request; exit sent again, bus reopen in {self._STALL_REOPEN_S:.0f} s "
-                      "if the next epoch does not come")
+        reason = (f"no new position epoch within {self._STALL_S:g} s after a GSV request; "
+                  f"exit sent again, bus reopen in {self._STALL_REOPEN_S:g} s if the next "
+                  "epoch does not come")
+        if self._state != _DISABLED:
+            self._disable(reason)
+        else:
+            with self._lock:
+                self._last_error = reason
+            logger.warning("RTK GPS GSV: %s (GSV already off)", reason)
 
     def _fail_counts(self, reason: str) -> None:
         with self._lock:
@@ -811,9 +887,9 @@ class GsvBufferReader:
                            reason, consecutive, interval)
 
     def _disable(self, reason: str) -> None:
-        """GSV off until restart. An open request keeps its exit retries."""
+        """GSV off until restart. An owed exit keeps its retries, and an
+        armed stall guard stays armed."""
         self._set_state(_DISABLED)
         with self._lock:
             self._last_error = reason
-        self._guard_since = None
         logger.warning("RTK GPS GSV: reading disabled until the next service restart (%s)", reason)

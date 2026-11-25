@@ -96,11 +96,14 @@ class FakeRoverBus(FakeI2C):
     """FakeI2C (position block, registers 0-32 and 93) plus the full-buffer
     registers 89-92. Every full-buffer transaction advances the fake clock
     by ``txn_s`` (bus time). ``exit_fail_left`` exit writes (3 to 92) raise
-    before one succeeds. ``events`` records exit attempts for order checks."""
+    before one succeeds; after an accepted exit write register 92 reads
+    ``after_exit_value`` (sticky: set it to 0x55 or 0xAA for a chip that
+    stays in the mode). ``readback_fail_left`` reads of 92 outside a request
+    raise. ``events`` records exit attempts for order checks."""
 
     def __init__(self, payload: str, *, clock=None, txn_s=0.0, ready_after=1,
                  ready_value=0x55, report_len=None, fail_regs=(), block=None,
-                 exit_fail_left=0, all_mode=3):
+                 exit_fail_left=0, all_mode=3, after_exit_value=3, readback_fail_left=0):
         super().__init__(block if block is not None else make_block())
         self.payload = payload.encode("latin-1")
         self.clock = clock
@@ -111,6 +114,8 @@ class FakeRoverBus(FakeI2C):
         self.fail_regs = set(fail_regs)
         self.exit_fail_left = exit_fail_left
         self.all_mode = all_mode
+        self.after_exit_value = after_exit_value
+        self.readback_fail_left = readback_fail_left
         self.requested = False
         self.ready_polls = 0
         self.all_offset = 0
@@ -129,6 +134,9 @@ class FakeRoverBus(FakeI2C):
                 raise OSError(121, "Remote I/O error")
             if reg == 92:
                 if not self.requested:
+                    if self.readback_fail_left > 0:
+                        self.readback_fail_left -= 1
+                        raise OSError(121, "Remote I/O error")
                     return [self.all_mode]
                 self.ready_polls += 1
                 return [self.ready_value] if self.ready_polls >= self.ready_after else [0x00]
@@ -149,7 +157,7 @@ class FakeRoverBus(FakeI2C):
                     self.exit_fail_left = max(0, self.exit_fail_left - 1)
                     raise OSError(121, "Remote I/O error")
                 self.requested = False
-                self.all_mode = 3
+                self.all_mode = self.after_exit_value
                 self.exits_ok += 1
                 self.on_exit()
                 return
@@ -514,7 +522,7 @@ class TestReadProtocol(unittest.TestCase):
         text = "\n".join(cm.output)
         self.assertIn("GSV yes (talkers GA 2, GB 2, GL 1, GP 2, GQ 2), with signal IDs", text)
         self.assertIn("register 92 read 0x03 before the first request", text)
-        self.assertIn("exit written (3 to register 92); register 92 now reads 0x03", text)
+        self.assertIn("exit confirmed (3 written to register 92); register 92 now reads 0x03", text)
         self.assertIn("GSV (sats with C/N0, mean dB-Hz): GPS L1 3 (41)", text)
 
     def test_startup_line_without_signal_ids(self):
@@ -531,7 +539,7 @@ class TestReadProtocol(unittest.TestCase):
             t.tick(60)  # a second read lands, under 5 min after the first
         self.assertEqual(reader.health()["gsv_reads"], 2)
         self.assertFalse(any("GSV (sats" in m for m in cm.output))
-        self.assertFalse(any("exit written (3" in m and "WARNING" in m for m in cm.output))
+        self.assertFalse(any("exit confirmed (3" in m and "WARNING" in m for m in cm.output))
         reader._last_journal_t -= 300.0
         with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
             t.tick(60)
@@ -586,25 +594,80 @@ class TestExitWrite(unittest.TestCase):
         self.assertFalse(reader.request_open())
         self.assertEqual(reader.health()["gsv_exit_failures"], 0)
         text = "\n".join(cm.output)
-        self.assertIn("exit write (3 to register 92) failed, 1 in a row", text)
-        self.assertIn("exit written (3 to register 92) after 1 failed attempts; "
-                      "register 92 now reads 0x03", text)
+        self.assertIn("exit not confirmed (write failed: [Errno 121] Remote I/O error), "
+                      "1 in a row; positions held", text)
+        self.assertIn("exit confirmed (3 written to register 92, after 1 unconfirmed "
+                      "attempts); register 92 now reads 0x03", text)
 
-    def test_failed_exit_never_clears_the_request(self):
+    def test_failed_exit_never_clears_the_request_and_the_hold_is_capped(self):
         bus = FakeRoverBus(EPOCH_411, clock=self.clock, fail_regs={91})
         reader = _gsv_reader(self.clock)
         t = Ticker(reader, bus, self.clock)
         t.until(lambda: reader.health()["gsv_failures"] == 1)
         bus.exit_fail_left = 10_000
         with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
-            t.tick(50)  # 10 s
+            t.tick(40)  # 8 s
         self.assertTrue(reader.request_open())
         tries = bus.exit_tries()
-        self.assertGreaterEqual(tries, 9)
-        self.assertLessEqual(tries, 11)  # about one per second
-        self.assertEqual(sum("exit write (3 to register 92) failed" in m for m in cm.output), 1)
-        # No new request while the last one is open.
-        self.assertEqual(sum(1 for w in bus.writes if w == (92, [0xAA])), 2)
+        self.assertGreaterEqual(tries, 7)
+        self.assertLessEqual(tries, 9)  # about one per second
+        self.assertEqual(sum("exit not confirmed" in m for m in cm.output), 1)
+        self.assertEqual(sum(1 for w in bus.writes if w == (92, [0xAA])), 2)  # no new request
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            t.tick(15)  # past the 10 s cap
+        self.assertFalse(reader.request_open())  # positions published again
+        self.assertTrue(reader.exit_owed())
+        h = reader.health()
+        self.assertEqual(h["gsv_state"], "disabled")
+        self.assertTrue(h["gsv_hold_released"])
+        self.assertTrue(any(m.startswith("ERROR") and "not confirmed out of full-buffer mode"
+                            in m for m in cm.output))
+        before = bus.exit_tries()
+        t.tick(25)  # 5 s
+        self.assertGreaterEqual(bus.exit_tries() - before, 4)  # still retried
+
+    def test_sticky_55_readback_holds_then_caps_then_confirms(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, after_exit_value=0x55)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_reads"] == 1)
+        self.assertTrue(reader.request_open())  # write ACKed, read-back 0x55
+        self.assertEqual(reader.health()["gsv_last_exit_readback"], 0x55)
+        t.until(lambda: not reader.request_open(), max_ticks=60)
+        self.assertLess(t.held_ticks, 56)  # released by the 10 s cap
+        self.assertTrue(reader.exit_owed())
+        self.assertEqual(reader.health()["gsv_state"], "disabled")
+        bus.after_exit_value = 0x00  # the chip leaves the mode (any value but 0x55/0xAA)
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            t.tick(6)
+        self.assertFalse(reader.exit_owed())
+        self.assertTrue(any("exit confirmed" in m and "register 92 now reads 0x00" in m
+                            for m in cm.output))
+
+    def test_sticky_aa_readback_is_not_confirmed(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, after_exit_value=0xAA)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_reads"] == 1)
+        self.assertTrue(reader.exit_owed())
+        self.assertTrue(reader.request_open())
+        self.assertEqual(reader.health()["gsv_last_exit_readback"], 0xAA)
+
+    def test_readback_throws_keeps_exit_owed(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_state"] == "waiting")
+        bus.readback_fail_left = 2
+        t.tick()  # ready, read, exit write ACKed, read-back raises
+        self.assertTrue(reader.request_open())
+        self.assertEqual(reader.health()["gsv_exit_failures"], 1)
+        t.tick(5)  # one retry, read-back raises again
+        self.assertTrue(reader.request_open())
+        self.assertEqual(reader.health()["gsv_exit_failures"], 2)
+        t.tick(5)
+        self.assertFalse(reader.request_open())
+        self.assertEqual(bus.exit_tries(), 3)
 
     def test_retries_continue_after_disable(self):
         bus = FakeRoverBus(EPOCH_411, clock=self.clock, fail_regs={91}, exit_fail_left=10_000)
@@ -628,7 +691,7 @@ class TestExitWrite(unittest.TestCase):
     def test_service_exit_is_rate_limited_and_exit_now_is_not(self):
         bus = FakeRoverBus(EPOCH_411, clock=self.clock, exit_fail_left=10_000)
         reader = _gsv_reader(self.clock)
-        reader.mark_exit_pending()
+        reader._open_hold(self.clock())
         reader.service_exit(bus, 0x20)
         reader.service_exit(bus, 0x20)
         self.assertEqual(bus.exit_tries(), 1)
@@ -706,26 +769,68 @@ class TestBackoffAndDisable(unittest.TestCase):
         self.assertEqual(len(bus.reads) + len(bus.writes), n_io)
         self.assertEqual(t.spent[-1], 0.0)
 
-    def test_two_position_errors_around_requests_disable(self):
+    def test_two_position_errors_in_one_window_disable(self):
         bus = FakeRoverBus(EPOCH_411, clock=self.clock, ready_after=3)
-        reader = _gsv_reader(self.clock, every=1.0)
+        reader = _gsv_reader(self.clock)
         t = Ticker(reader, bus, self.clock)
         reader.on_position_error(t.epoch)  # idle, no request around it: not counted
         self.assertEqual(reader.health()["gsv_position_errors"], 0)
         t.until(lambda: reader.health()["gsv_state"] == "waiting")
-        reader.on_position_error(t.epoch)
-        reader.service_exit(bus, 0x20)
-        self.assertEqual(reader.health()["gsv_position_errors"], 1)
+        reader.on_position_error(t.epoch)  # aborts the request; exit owed
         self.assertNotEqual(reader.health()["gsv_state"], "disabled")
-        t.until(lambda: reader.health()["gsv_state"] == "waiting", max_ticks=2000)
         with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
-            reader.on_position_error(t.epoch)
+            reader.on_position_error(t.epoch)  # same window
         self.assertEqual(reader.health()["gsv_state"], "disabled")
-        self.assertTrue(any("position poll errors" in m for m in cm.output))
+        self.assertTrue(any("2 position poll errors in one GSV request window" in m
+                            for m in cm.output))
         self.assertTrue(reader.request_open())
         t.tick()
         self.assertEqual(bus.writes[-1], (92, [3]))  # the owed exit still goes out
         self.assertFalse(reader.request_open())
+
+    def test_position_errors_in_separate_windows_do_not_disable(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, ready_after=3)
+        reader = _gsv_reader(self.clock, every=1.0)
+        t = Ticker(reader, bus, self.clock)
+        for _ in range(4):
+            t.until(lambda: reader.health()["gsv_state"] == "waiting", max_ticks=2000)
+            reader.on_position_error(t.epoch)
+            reader.service_exit(bus, 0x20)  # exit confirmed, guard armed
+            t.until(lambda: reader._guard_since is None, max_ticks=20)  # clean: epoch came
+        h = reader.health()
+        self.assertEqual(h["gsv_position_errors"], 4)
+        self.assertNotEqual(h["gsv_state"], "disabled")
+
+    def test_disable_keeps_an_armed_stall(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_reads"] == 1 and not reader.request_open())
+        reader._disable("test")
+        t.epochs = False
+        exits = bus.exit_tries()
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            t.tick(20)  # 4 s
+        self.assertTrue(any("no new position epoch" in m and "GSV already off" in m
+                            for m in cm.output))
+        self.assertEqual(bus.exit_tries(), exits + 1)
+        self.clock.advance(2.1)
+        self.assertTrue(reader.take_reopen_request(t.epoch))
+        t.tick(30)
+        self.assertEqual(bus.exit_tries(), exits + 1)  # the stall path ran once
+
+    def test_budget_counts_the_vendor_pause(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)  # no bus time: sleeps only
+        reader = _gsv_reader(self.clock, budget=0.12)  # 0.1 s pause + 46 ms of sleeps
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_failures"] == 1)
+        self.assertIn("over budget", reader.health()["gsv_last_error"])
+        clock2 = FakeClock()
+        bus2 = FakeRoverBus(EPOCH_411, clock=clock2)
+        reader2 = _gsv_reader(clock2, budget=0.2)
+        t2 = Ticker(reader2, bus2, clock2)
+        t2.until(lambda: reader2.health()["gsv_reads"] == 1)
+        self.assertGreater(reader2.health()["gsv_last_read_ms"], 100.0)
 
     def test_stall_after_request_resends_exit_and_asks_one_reopen(self):
         bus = FakeRoverBus(EPOCH_411, clock=self.clock)
@@ -811,7 +916,7 @@ class TestRtkGpsReaderIntegration(unittest.TestCase):
         bus = _EpochBus(EPOCH_411)
         bus.sentences = {83: "x" * 40, 87: "y" * 30}
         reader = _gps_reader(read_nmea_sentences=True)
-        reader._gsv.mark_exit_pending()  # a request is open
+        reader._gsv._open_hold(time.monotonic())  # a request is open
         reader._poll(bus, 0x20)
         reader._poll(bus, 0x20)
         self.assertIsNone(reader.get_reading())
@@ -841,25 +946,82 @@ class TestRtkGpsReaderIntegration(unittest.TestCase):
         self.assertEqual(first.timestamp, 500.0)
         self.assertGreater(now[0] - reader.get_reading().timestamp, 3.0)
 
-    def test_open_check_normal_value_reads_once_writes_nothing(self):
+    def test_open_check_normal_value_reads_once_logs_writes_nothing(self):
         for flag in (False, True):
             bus = FakeRoverBus(EPOCH_411, all_mode=3)
             reader = RtkGpsReader(GpsConfig(gsv_logging_enabled=flag, read_nmea_sentences=False))
-            reader._check_all_data_mode(bus, 0x20)
+            with self.assertLogs("pi_app.hardware.rtk_gps", level="WARNING") as cm:
+                reader._check_all_data_mode(bus, 0x20)
             self.assertEqual(bus.gsv_reads(), [(92, 1)])
             self.assertEqual(bus.gsv_writes(), [])
+            self.assertTrue(any("reads 0x03 at open" in m for m in cm.output))
             self.assertEqual(reader.get_health()["all_mode_register_at_open"], 3)
 
-    def test_open_check_stuck_values_write_the_exit_once(self):
-        for value in (0x55, 0xAA):
-            bus = FakeRoverBus(EPOCH_411, all_mode=value)
-            reader = RtkGpsReader(GpsConfig(read_nmea_sentences=False))  # flag off
+    def test_open_check_55_writes_nothing(self):
+        for flag in (False, True):
+            bus = FakeRoverBus(EPOCH_411, all_mode=0x55)
+            reader = RtkGpsReader(GpsConfig(gsv_logging_enabled=flag, read_nmea_sentences=False))
+            reader._check_all_data_mode(bus, 0x20)
+            self.assertEqual(bus.gsv_writes(), [])
+            self.assertFalse(reader.get_health()["open_exit_owed"])
+
+    def test_open_check_aa_writes_and_confirms(self):
+        for flag in (False, True):
+            bus = FakeRoverBus(EPOCH_411, all_mode=0xAA)
+            reader = RtkGpsReader(GpsConfig(gsv_logging_enabled=flag, read_nmea_sentences=False))
             with self.assertLogs("pi_app.hardware.rtk_gps", level="WARNING") as cm:
                 reader._check_all_data_mode(bus, 0x20)
             self.assertEqual(bus.gsv_writes(), [(92, [3])])
             self.assertEqual(bus.gsv_reads(), [(92, 1), (92, 1)])  # check, read-back
-            self.assertTrue(any(f"reads 0x{value:02X} at open" in m for m in cm.output))
-            self.assertTrue(any("now reads 0x03" in m for m in cm.output))
+            self.assertFalse(reader.get_health()["open_exit_owed"])
+            self.assertTrue(any("exit at open confirmed after 1 attempt(s); register 92 now "
+                                "reads 0x03" in m for m in cm.output))
+
+    def test_open_check_aa_sticky_retries_each_second_then_gives_up(self):
+        from unittest import mock
+        bus = FakeRoverBus(EPOCH_411, all_mode=0xAA, after_exit_value=0x55)
+        reader = RtkGpsReader(GpsConfig(read_nmea_sentences=False))  # flag off
+        now = [100.0]
+        fake_time = SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep)
+        with mock.patch("pi_app.hardware.rtk_gps.time", fake_time):
+            reader._check_all_data_mode(bus, 0x20)
+            self.assertTrue(reader.get_health()["open_exit_owed"])
+            reader._try_open_exit(bus, 0x20)  # same second: rate-limited
+            self.assertEqual(bus.exit_tries(), 1)
+            with self.assertLogs("pi_app.hardware.rtk_gps", level="WARNING") as cm:
+                for _ in range(140):  # 70 s in 0.5 s steps
+                    now[0] += 0.5
+                    reader._try_open_exit(bus, 0x20)
+        tries = bus.exit_tries()
+        self.assertGreaterEqual(tries, 59)
+        self.assertLessEqual(tries, 62)
+        self.assertFalse(reader.get_health()["open_exit_owed"])
+        self.assertTrue(any(m.startswith("ERROR") and "not confirmed after 60 s" in m
+                            for m in cm.output))
+        reader._try_open_exit(bus, 0x20)
+        self.assertEqual(bus.exit_tries(), tries)  # no further writes
+
+    def test_open_check_aa_failed_write_retried_then_confirmed(self):
+        from unittest import mock
+        bus = FakeRoverBus(EPOCH_411, all_mode=0xAA, exit_fail_left=2)
+        reader = RtkGpsReader(GpsConfig(read_nmea_sentences=False))
+        now = [100.0]
+        fake_time = SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep)
+        with mock.patch("pi_app.hardware.rtk_gps.time", fake_time):
+            reader._check_all_data_mode(bus, 0x20)
+            for _ in range(3):
+                now[0] += 1.0
+                reader._try_open_exit(bus, 0x20)
+        self.assertEqual(bus.exit_tries(), 3)
+        self.assertFalse(reader.get_health()["open_exit_owed"])
+
+    def test_open_check_aa_while_gsv_request_open_leaves_it_to_gsv(self):
+        bus = FakeRoverBus(EPOCH_411, all_mode=0xAA)
+        reader = _gps_reader()
+        reader._gsv._open_hold(time.monotonic())
+        reader._check_all_data_mode(bus, 0x20)
+        self.assertEqual(bus.gsv_writes(), [])
+        self.assertFalse(reader.get_health()["open_exit_owed"])
 
     def test_open_check_ff_and_read_error_write_nothing(self):
         bus = FakeRoverBus(EPOCH_411, all_mode=0xFF)
@@ -870,22 +1032,27 @@ class TestRtkGpsReaderIntegration(unittest.TestCase):
         reader._check_all_data_mode(bus, 0x20)  # must not raise
         self.assertEqual(bus.gsv_writes(), [])
 
-    def test_open_check_failed_exit_hands_over_to_gsv_when_on(self):
-        bus = FakeRoverBus(EPOCH_411, all_mode=0x55, exit_fail_left=1)
+    def test_owed_open_exit_blocks_a_new_gsv_request(self):
+        bus = _EpochBus(EPOCH_411)
         reader = _gps_reader()
-        reader._check_all_data_mode(bus, 0x20)
-        self.assertTrue(reader._gsv.request_open())  # retried, position held
-        off = RtkGpsReader(GpsConfig(read_nmea_sentences=False))
-        bus2 = FakeRoverBus(EPOCH_411, all_mode=0x55, exit_fail_left=1)
-        off._check_all_data_mode(bus2, 0x20)  # flag off: once, then nothing
-        self.assertEqual(bus2.exit_tries(), 1)
+        reader._gsv._FIRST_READ_DELAY_S = 0.0
+        reader._open_exit_since = time.monotonic()
+        for _ in range(5):
+            reader._poll(bus, 0x20)
+            reader._gsv_tick(bus, 0x20, True)
+        self.assertEqual(bus.gsv_writes(), [])
+        reader._open_exit_since = None
+        for _ in range(3):
+            reader._poll(bus, 0x20)
+            reader._gsv_tick(bus, 0x20, True)
+        self.assertIn((92, [0xAA]), bus.gsv_writes())
 
     def test_position_error_tick_tries_the_owed_exit(self):
         bus = _EpochBus(EPOCH_411)
         reader = _gps_reader()
         self.assertEqual(reader._gsv_tick(bus, 0x20, False), 0.0)
         self.assertEqual(bus.gsv_reads() + bus.gsv_writes(), [])  # nothing owed: no I/O
-        reader._gsv.mark_exit_pending()
+        reader._gsv._open_hold(time.monotonic())
         reader._gsv_tick(bus, 0x20, False)
         self.assertEqual(bus.exit_tries(), 1)
         self.assertFalse(reader._gsv.request_open())
@@ -972,11 +1139,40 @@ class TestReadLoop(unittest.TestCase):
         self.assertEqual(bus.gsv_reads(), [(92, 1)])  # the open check
         self.assertEqual(bus.gsv_writes(), [])
 
-    def test_flag_off_stuck_chip_gets_one_exit_at_open(self):
+    def test_flag_off_55_at_open_writes_nothing(self):
         bus = _EpochBus(EPOCH_411, all_mode=0x55)
+        reader, _ = self._run(bus, lambda r: False, timeout=0.4, gsv_logging_enabled=False)
+        self.assertEqual(bus.gsv_writes(), [])
+        self.assertEqual(bus.gsv_reads(), [(92, 1)])
+
+    def test_flag_off_aa_at_open_writes_once_and_confirms(self):
+        bus = _EpochBus(EPOCH_411, all_mode=0xAA)
         reader, _ = self._run(bus, lambda r: False, timeout=0.4, gsv_logging_enabled=False)
         self.assertEqual(bus.gsv_writes(), [(92, [3])])
         self.assertEqual(bus.gsv_reads(), [(92, 1), (92, 1)])
+        self.assertFalse(reader.get_health()["open_exit_owed"])
+        self.assertIsNotNone(reader.get_reading())  # flag off: no hold
+
+    def test_flag_off_read_failure_at_open_rechecked_after_a_reopen(self):
+        class _FlakyBus(_EpochBus):
+            pos_fail_left = 10
+
+            def read_i2c_block_data(self, addr, reg, n):
+                if reg == 32 and self.pos_fail_left > 0:
+                    self.pos_fail_left -= 1
+                    raise OSError(121, "Remote I/O error")
+                return super().read_i2c_block_data(addr, reg, n)
+
+        bus = _FlakyBus(EPOCH_411, readback_fail_left=1)  # the read at open fails
+        reader, ok = self._run(
+            bus, lambda r: r.get_health()["reconnect_count"] >= 1
+            and r.get_health()["all_mode_register_at_open"] is not None,
+            timeout=4.0, gsv_logging_enabled=False,
+            setup=lambda r: setattr(r, "_REOPEN_BACKOFF_S", 0.05))
+        self.assertTrue(ok)
+        self.assertEqual(bus.gsv_reads(), [(92, 1), (92, 1)])  # failed, then re-checked
+        self.assertEqual(bus.gsv_writes(), [])
+        self.assertEqual(reader.get_health()["all_mode_register_at_open"], 3)
 
     def test_stuck_chip_exit_retried_through_disable_and_reopen(self):
         """After 0xAA the position polls raise until an exit write succeeds,
