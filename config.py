@@ -1375,6 +1375,20 @@ class GpsConfig:
     # fix_quality != min_fix_quality check), so a blanket reader-side drop
     # just hid low-quality fixes from anything that might want to see them
     # (e.g. this logging work). Grepped for other readers first: none.
+    # Per-satellite signal logging (GSV, 2026-11-25; pi_app/hardware/rtk_gsv.py,
+    # docs/rtk_gps_module.md). Reads the co-processor's full NMEA buffer
+    # (registers 89-92) in the GPS thread, never in the control loop. OFF by
+    # default: the vendor read protocol WRITES register 92 (0xAA to request
+    # the buffer, 3 to leave "all data mode"), a co-processor mode write. The
+    # first run is the one-time probe of docs/rtk_test_plan_2026-11-25.md
+    # section 8, on Kevin's word.
+    gsv_logging_enabled: bool = False
+    gsv_read_every_s: float = 10.0     # doubles on each failure, up to 300 s
+    gsv_max_bytes: int = 4096          # a longer reported buffer is skipped
+    # Bus work for one read, summed over its slices. A 4 KB buffer at the
+    # Pi's 100 kHz takes about 0.75 s (with the vendor's 1 ms sleeps); more
+    # means a slow bus, so the read aborts and backs off.
+    gsv_read_budget_s: float = 1.0
 
 
 @dataclass(frozen=True)

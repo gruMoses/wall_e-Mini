@@ -44,6 +44,7 @@ without the vendor package installed.
 | 80 | Data-flush flag | vendor "new data available" flag — **not used for gating** here (see below) |
 | 83, 84 | RMC sentence length / data | see "Sentence read protocol" |
 | 87, 88 | VTG sentence length / data | course/speed fallback when RMC's course field is empty |
+| 89-92 | Full NMEA buffer: length (89-90), data (91), request/ready (92) | GSV logging only, off by default; see "Per-satellite signals" below |
 | 93 | Operation mode | `10` = LoRa. Written only when it does not already read `10`; read back to confirm |
 
 ## Read order: register 32 before 0-31
@@ -124,3 +125,95 @@ block gets `utc`/`cog_deg`/`sog_mps`/`nmea_mode`/`geoid_sep_m`/`age_s`;
 the 1 Hz slow line gets the whole `get_health()` dict as `gps_health`; and
 every fix-quality transition is logged separately at WARNING with UTC,
 satellite count, HDOP, differential age, and station ID.
+
+## Per-satellite signals: GSV from the full NMEA buffer (2026-11-25)
+
+Why: `docs/rtk_float_investigation.md` 2.3a and `docs/rtk_test_plan_2026-11-25.md`
+section 8 item 1. C/N0 per satellite with the NMEA 4.10+ signal ID shows
+whether the rover tracks one band or two (GPS L1 against L5, Galileo E1
+against E5a, BeiDou B1I against B2a) and how strong each one is.
+
+Code: `pi_app/hardware/rtk_gsv.py` (protocol, parser, band table, outputs),
+stepped by `RtkGpsReader` after each good position poll. Config:
+`GpsConfig.gsv_logging_enabled` (default **False**), `gsv_read_every_s`
+(10 s), `gsv_max_bytes` (4096), `gsv_read_budget_s` (1.0 s).
+
+WARNING: The read writes register 92. It is a co-processor mode write, not
+only an offset write. Enable it the first time as the one-time probe, on
+Kevin's word, with the robot disarmed.
+
+Protocol, from the vendor's `get_gnss_len()` / `get_all_gnss()` (Python)
+and `getGnssLen()` / `getAllGnss()` (Arduino):
+
+1. Write `0xAA` to register 92, twice ("enter all data mode").
+2. Read register 92 until it is `0x55` (ready); `0xFF` means no data. Give
+   up after 2.5 s.
+3. Read registers 89-90: the buffer length, big-endian. A length of 0 or
+   above `gsv_max_bytes` is skipped.
+4. Per 32-byte chunk: write the offset (2 bytes) to register 89, read the
+   chunk from register 91.
+5. Write `3` to register 92 (the Arduino driver does this after each
+   read; the Python driver does not).
+
+Bus safety. The read runs in the GPS thread, never in the control loop. It
+is cut into slices of at most 120 ms per poll tick (60 % of the tick), after
+the position poll; the slice time comes off the tick's wait, so the
+position poll keeps its 5 Hz schedule. GSV errors have their own counters;
+they never count toward the ten-error bus reopen. Each failure doubles the
+interval (up to 5 min). GSV turns off until the next service restart, with
+one journal line, after six failures in a row, after two position-poll
+errors during or just after GSV reads, or when no new position epoch
+arrives for 3 s around a read. A read starts only while position epochs
+arrive.
+
+Bus time. At the Pi's 100 kHz, one 32-byte chunk is about 3.6 ms of bus
+traffic plus the vendor's 2 ms of sleeps. A typical 1.5-2.2 KB buffer takes
+0.17-0.25 s of bus traffic (0.27-0.4 s with the sleeps) over 3-4 ticks; the
+4 KB cap takes about 0.46 s (0.75 s) over 7 ticks.
+
+Band table: NMEA 0183 v4.11 signal IDs (gpsd, "NMEA Revealed"). GPS 1 = L1,
+7/8 = L5; Galileo 7 = E1, 1 = E5a; BeiDou 1 = B1I, 5 = B2a, B (11) = B2I;
+QZSS 1 = L1, 7/8 = L5; GLONASS 1 = L1; NavIC 1/3 = L5. Signal 0 is "all";
+an ID not in the table is `sig<hex>`; a sentence without a signal ID is
+`unknown`. Talkers GP, GL, GA, GB and BD, GQ and PQ, GI; GN is `GNSS`
+(band unknown). GSA (with the 4.11 system ID) marks the satellites used.
+
+Outputs:
+
+- Run log, per tick: `gps.gsv` = `{"age_s", "in_view", "bands": {"GPS L1":
+  [count with C/N0, mean, max], ...}}`. It changes only when a read lands.
+  A band that is missing has 0 satellites with C/N0. `null` when GSV is off.
+- Slow line: `gps_health.gsv_state` (`off`, `idle`, `waiting`, `reading`,
+  `disabled`), `gsv_reads`, `gsv_failures`, `gsv_interval_s`,
+  `gsv_last_read_ms` (bus work of the last read), `gsv_last_bytes`,
+  `gsv_last_error`, `gsv_position_errors`.
+- `logs/gsv_YYYYMMDD.jsonl`: one line per read, pruned after 7 days with
+  the run logs. Keys: `ts`, `ts_iso`, `utc`, `fix`, `sats_used`, `hdop`,
+  `diff_age_s`, `station_id`, `bytes`, `read_ms`, `span_ms`, `sentences`
+  (count per type), `bad`, `sig_ids`, and `sats`: rows of `[system, sv,
+  elevation, azimuth, cn0, band, used]` (`used` is 1/0 from GSA, `null`
+  without GSA for that system).
+- Journal (`journalctl -u wall-e | grep GSV`): one line after the first
+  read (buffer size, sentence types, "GSV yes/no", with or without signal
+  IDs, the value of register 92 before the first request), then every
+  5 min a line such as `GSV (sats with C/N0, mean dB-Hz): GPS L1 9 (38) L5
+  4 (33); Galileo E1 7 (40) E5a 6 (36); BeiDou B1I 8 (37) B2a 0; GLONASS L1
+  6 (35); fix 5, 31 used, diff 1.0 s`.
+
+Reading the JSONL, for example the mean C/N0 per band over a day:
+
+```bash
+python3 -c 'import json,sys,collections as c
+d=c.defaultdict(list)
+for l in open(sys.argv[1]):
+    for s in json.loads(l)["sats"]:
+        if s[4]: d[s[0]+" "+s[5]].append(s[4])
+for k,v in sorted(d.items()): print(k, len(v), round(sum(v)/len(v),1))' logs/gsv_20261126.jsonl
+```
+
+Not known until the probe on the robot: whether the buffer carries GSV at
+all, whether it has signal IDs (the NMEA version of this firmware), its
+real length (the Arduino driver drops reads of 2200 bytes or more, so the
+co-processor buffer may cut the last GSV sentences), the idle value of
+register 92, and whether "all data mode" pauses the position registers
+(the stall guard turns GSV off if it does).

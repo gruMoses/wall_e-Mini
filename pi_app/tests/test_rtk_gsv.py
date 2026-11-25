@@ -1,0 +1,776 @@
+"""Tests for per-satellite GSV logging from the RTK rover's full NMEA buffer
+(pi_app/hardware/rtk_gsv.py, 2026-11-25): GSV/GSA parsing for every talker
+with and without NMEA 4.10+ signal IDs, bad checksums and cut buffers, the
+signal-ID band table, the time-sliced register 89-92 read protocol, the
+rate limit and backoff, the position-stall guard, and that a GSV failure
+never touches the position reading or the bus-reopen counter.
+
+No I2C hardware: a fake bus serves the position block (FakeI2C from
+test_rtk_gps.py) plus the full-buffer registers, and a fake clock stands in
+for time so bus time and the slice budget are deterministic.
+"""
+import json
+import os
+import sys
+import time
+import types
+import unittest
+from types import SimpleNamespace
+
+from config import GpsConfig
+from pi_app.app.log_gating import build_log_obj, cleanup_old_logs
+from pi_app.hardware.rtk_gps import RtkGpsReader
+from pi_app.hardware.rtk_gsv import (
+    GsvBufferReader,
+    band_for,
+    format_journal_line,
+    scan_nmea_buffer,
+    summarize,
+)
+from pi_app.tests.test_rtk_gps import FakeI2C, make_block
+from pi_app.tests.test_log_fields import _base_kwargs
+
+
+def _nmea(body: str) -> str:
+    c = 0
+    for ch in body:
+        c ^= ord(ch)
+    return f"${body}*{c:02X}\r\n"
+
+
+# An LC29HDA-like epoch in NMEA 4.11: one GSV sequence per signal, with the
+# signal ID as the last field; GSA with the system ID as the last field.
+EPOCH_411 = "".join(_nmea(b) for b in [
+    "GNGGA,153000.000,4807.0380,N,01131.0000,E,5,31,0.7,545.4,M,46.9,M,1.0,3335",
+    "GNRMC,153000.000,A,4807.0380,N,01131.0000,E,0.01,,251126,,,F,V",
+    "GNGSA,A,3,02,05,12,25,,,,,,,,,1.2,0.7,1.0,1",
+    "GNGSA,A,3,65,66,,,,,,,,,,,1.2,0.7,1.0,2",
+    "GNGSA,A,3,03,07,,,,,,,,,,,1.2,0.7,1.0,3",
+    # GPS L1 C/A (1): 02 and 05 and 12 tracked, 15 in view but not tracked
+    "GPGSV,1,1,04,02,45,123,38,05,30,210,41,12,67,045,45,15,12,300,,1",
+    # GPS L5-Q (8)
+    "GPGSV,1,1,02,05,30,210,33,25,20,100,30,8",
+    # GLONASS L1 (1)
+    "GLGSV,1,1,02,65,40,050,35,66,22,120,31,1",
+    # Galileo E1 = L1-BC (7), E5a (1)
+    "GAGSV,1,1,03,03,55,080,42,07,35,250,39,13,10,330,25,7",
+    "GAGSV,1,1,02,03,55,080,40,07,35,250,36,1",
+    # BeiDou B1I (1) and B2a (5)
+    "GBGSV,1,1,02,19,60,140,37,20,25,200,34,1",
+    "GBGSV,1,1,01,19,60,140,35,5",
+    # QZSS L1 (1) and L5 (7)
+    "GQGSV,1,1,01,193,62,150,40,1",
+    "GQGSV,1,1,01,193,62,150,38,7",
+    "GNVTG,,T,,M,0.01,N,0.02,K,F",
+])
+
+# The same receiver on NMEA 4.03: no signal ID field, BD talker for BeiDou.
+EPOCH_403 = "".join(_nmea(b) for b in [
+    "GNGGA,153000.000,4807.0380,N,01131.0000,E,5,20,0.7,545.4,M,46.9,M,1.0,3335",
+    "GPGSV,1,1,04,02,45,123,38,05,30,210,41,12,67,045,45,15,12,300,",
+    "BDGSV,1,1,02,19,60,140,37,20,25,200,34",
+])
+
+NO_GSV = "".join(_nmea(b) for b in [
+    "GNGGA,153000.000,4807.0380,N,01131.0000,E,5,20,0.7,545.4,M,46.9,M,1.0,3335",
+    "GNRMC,153000.000,A,4807.0380,N,01131.0000,E,0.01,,251126,,,F,V",
+])
+
+
+class FakeClock:
+    def __init__(self, t: float = 1000.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, dt: float) -> None:
+        self.t += dt
+
+    sleep = advance
+
+
+class FakeRoverBus(FakeI2C):
+    """FakeI2C (position block, registers 0-32 and 93) plus the full-buffer
+    registers 89-92. Every full-buffer transaction advances the fake clock
+    by ``txn_s`` (bus time)."""
+
+    def __init__(self, payload: str, *, clock=None, txn_s=0.0, ready_after=1,
+                 ready_value=0x55, report_len=None, fail_regs=(), block=None):
+        super().__init__(block if block is not None else make_block())
+        self.payload = payload.encode("latin-1")
+        self.clock = clock
+        self.txn_s = txn_s
+        self.ready_after = ready_after
+        self.ready_value = ready_value
+        self.report_len = report_len
+        self.fail_regs = set(fail_regs)
+        self.all_mode = 3
+        self.requested = False
+        self.ready_polls = 0
+        self.all_offset = 0
+
+    def _txn(self):
+        if self.clock is not None:
+            self.clock.advance(self.txn_s)
+
+    def read_i2c_block_data(self, addr, reg, n):
+        if reg in (89, 90, 91, 92):
+            self.reads.append((reg, n))
+            self._txn()
+            if reg in self.fail_regs:
+                raise OSError(121, "Remote I/O error")
+            if reg == 92:
+                if not self.requested:
+                    return [self.all_mode]
+                self.ready_polls += 1
+                return [self.ready_value] if self.ready_polls >= self.ready_after else [0x00]
+            if reg == 89:
+                length = len(self.payload) if self.report_len is None else self.report_len
+                return [(length >> 8) & 0xFF, length & 0xFF][:n]
+            if reg == 91:
+                return list(self.payload[self.all_offset:self.all_offset + n])
+        return super().read_i2c_block_data(addr, reg, n)
+
+    def write_i2c_block_data(self, addr, reg, data):
+        if reg in (89, 92):
+            self.writes.append((reg, list(data)))
+            self._txn()
+            if reg in self.fail_regs:
+                raise OSError(121, "Remote I/O error")
+            if reg == 92:
+                if list(data) == [0xAA]:
+                    self.requested, self.ready_polls = True, 0
+                elif list(data) == [3]:
+                    self.requested = False
+            else:
+                self.all_offset = (data[0] << 8) | data[1]
+            return
+        super().write_i2c_block_data(addr, reg, data)
+
+    def gsv_reads(self):
+        return [r for r in self.reads if r[0] in (89, 90, 91, 92)]
+
+
+def _gsv_reader(clock, *, every=10.0, budget=1.0, max_bytes=4096, log_dir=None,
+                poll_interval=0.2) -> GsvBufferReader:
+    cfg = GpsConfig(gsv_logging_enabled=True, gsv_read_every_s=every,
+                    gsv_read_budget_s=budget, gsv_max_bytes=max_bytes)
+    r = GsvBufferReader(cfg, poll_interval_s=poll_interval, log_dir=log_dir,
+                        clock=clock, sleep=clock.sleep, wall_clock=lambda: 1_795_000_000.0)
+    r._FIRST_READ_DELAY_S = 0.0
+    return r
+
+
+_READING = SimpleNamespace(fix_quality=5, satellites_used=31, hdop=0.7, diff_age_s=1.0,
+                           station_id=3335, utc_iso="2026-11-25T15:30:00Z")
+
+
+class Ticker:
+    """Drives GsvBufferReader.step() like RtkGpsReader's 5 Hz loop: each
+    tick is 0.2 s, a new position epoch every 5 ticks (1 Hz)."""
+
+    def __init__(self, reader, bus, clock, *, epochs=True, tick_s=0.2):
+        self.reader, self.bus, self.clock = reader, bus, clock
+        self.epochs = epochs
+        self.tick_s = tick_s
+        self.epoch = 1
+        self.last_epoch_t = clock()
+        self.k = 0
+        self.spent: list[float] = []
+
+    def tick(self, n=1):
+        for _ in range(n):
+            self.clock.advance(self.tick_s)
+            self.k += 1
+            if self.epochs and self.k % 5 == 0:
+                self.epoch += 1
+                self.last_epoch_t = self.clock()
+            self.spent.append(self.reader.step(
+                self.bus, 0x20, epoch_count=self.epoch,
+                last_epoch_t=self.last_epoch_t, reading=_READING))
+
+    def until(self, pred, max_ticks=500):
+        for _ in range(max_ticks):
+            if pred():
+                return True
+            self.tick()
+        return pred()
+
+
+# --- parsing ---------------------------------------------------------------
+
+
+class TestBandTable(unittest.TestCase):
+    def test_brief_mappings(self):
+        self.assertEqual(band_for("GPS", 1), "L1")
+        self.assertEqual(band_for("GPS", 7), "L5")
+        self.assertEqual(band_for("GPS", 8), "L5")
+        self.assertEqual(band_for("GAL", 1), "E5a")
+        self.assertEqual(band_for("GAL", 7), "E1")
+        self.assertEqual(band_for("BDS", 1), "B1I")
+        self.assertEqual(band_for("BDS", 5), "B2a")
+        self.assertEqual(band_for("QZSS", 1), "L1")
+        self.assertEqual(band_for("QZSS", 7), "L5")
+        self.assertEqual(band_for("GLO", 1), "L1")
+
+    def test_beidou_b_is_b2i_per_nmea_411(self):
+        self.assertEqual(band_for("BDS", 0xB), "B2I")
+
+    def test_missing_zero_and_unmapped(self):
+        self.assertEqual(band_for("GPS", None), "unknown")
+        self.assertEqual(band_for("GPS", 0), "all")
+        self.assertEqual(band_for("GPS", 0xD), "sigD")
+        self.assertEqual(band_for("GNSS", 1), "unknown")
+
+
+class TestScanBuffer(unittest.TestCase):
+    def _bands(self, scan):
+        return {(s.system, s.band, s.sv) for s in scan.satellites}
+
+    def test_all_talkers_with_signal_ids(self):
+        scan = scan_nmea_buffer(EPOCH_411)
+        self.assertEqual(scan.gsv_count, 9)
+        self.assertTrue(scan.has_signal_ids)
+        self.assertEqual(scan.bad, 0)
+        bands = self._bands(scan)
+        for key in [("GPS", "L1", 2), ("GPS", "L1", 15), ("GPS", "L5", 25),
+                    ("GLO", "L1", 65), ("GAL", "E1", 13), ("GAL", "E5a", 3),
+                    ("BDS", "B1I", 20), ("BDS", "B2a", 19), ("QZSS", "L1", 193),
+                    ("QZSS", "L5", 193)]:
+            self.assertIn(key, bands)
+        self.assertEqual(scan.sentence_counts["GSV"], 9)
+        self.assertEqual(scan.sentence_counts["GGA"], 1)
+        self.assertEqual(scan.sentence_counts["GSA"], 3)
+        self.assertEqual(scan.used["GPS"], {2, 5, 12, 25})
+        self.assertEqual(scan.used["GLO"], {65, 66})
+
+    def test_without_signal_ids_band_unknown(self):
+        scan = scan_nmea_buffer(EPOCH_403)
+        self.assertEqual(scan.gsv_count, 2)
+        self.assertFalse(scan.has_signal_ids)
+        self.assertEqual({s.band for s in scan.satellites}, {"unknown"})
+        self.assertIn(("BDS", "unknown", 19), self._bands(scan))
+        self.assertIsNone(scan.used)  # no GSA in this buffer
+
+    def test_missing_fields_are_none(self):
+        scan = scan_nmea_buffer(_nmea("GPGSV,1,1,02,07,,,,09,10,,22,1"))
+        by_sv = {s.sv: s for s in scan.satellites}
+        self.assertIsNone(by_sv[7].elevation_deg)
+        self.assertIsNone(by_sv[7].azimuth_deg)
+        self.assertIsNone(by_sv[7].cn0_dbhz)
+        self.assertEqual(by_sv[9].elevation_deg, 10)
+        self.assertIsNone(by_sv[9].azimuth_deg)
+        self.assertEqual(by_sv[9].cn0_dbhz, 22)
+
+    def test_zero_satellite_gsv_with_and_without_signal(self):
+        scan = scan_nmea_buffer(_nmea("GPGSV,1,1,00,1") + _nmea("GLGSV,1,1,00"))
+        self.assertEqual(scan.gsv_count, 2)
+        self.assertEqual(scan.satellites, [])
+
+    def test_bad_checksum_dropped(self):
+        good = _nmea("GPGSV,1,1,01,02,45,123,38,1")
+        ok = _nmea("GAGSV,1,1,01,03,55,080,42,7")
+        bad = ok[:-4] + ("11" if ok[-4:-2] != "11" else "22") + "\r\n"
+        scan = scan_nmea_buffer(good + bad)
+        self.assertEqual(scan.gsv_count, 1)
+        self.assertEqual(scan.bad, 1)
+        self.assertEqual({s.system for s in scan.satellites}, {"GPS"})
+
+    def test_truncated_buffer_drops_the_cut_sentence(self):
+        text = EPOCH_411
+        cut = text[: text.index("$GBGSV") + 20]  # first BeiDou GSV cut mid-way
+        scan = scan_nmea_buffer(cut)
+        self.assertNotIn("BDS", {s.system for s in scan.satellites})
+        self.assertIn("GAL", {s.system for s in scan.satellites})
+        self.assertEqual(scan.bad, 1)
+
+    def test_garbage_and_nul_bytes(self):
+        text = "\x00\x00\xff" + _nmea("GPGSV,1,1,01,02,45,123,38,1") + "\x00$GP\xffGSV,1*55"
+        scan = scan_nmea_buffer(text)
+        self.assertEqual(scan.gsv_count, 1)
+        self.assertGreaterEqual(scan.bad, 1)
+
+    def test_malformed_group_dropped(self):
+        scan = scan_nmea_buffer(_nmea("GPGSV,1,1,02,02,45,123,38,05,30"))
+        self.assertEqual(scan.gsv_count, 0)
+        self.assertEqual(scan.bad, 1)
+
+    def test_duplicate_satellite_counted_once(self):
+        s = _nmea("GPGSV,1,1,01,02,45,123,38,1")
+        scan = scan_nmea_buffer(s + s)
+        self.assertEqual(len(scan.satellites), 1)
+
+    def test_quectel_pq_talker_and_proprietary_sentences(self):
+        text = (_nmea("PQGSV,1,1,01,193,62,150,40,1")
+                + _nmea("PQTMEPE,2,1.0,1.0,2.0,1.4,2.4"))
+        scan = scan_nmea_buffer(text)
+        self.assertEqual(scan.satellites[0].system, "QZSS")
+        self.assertEqual(scan.sentence_counts.get("PQTMEPE"), 1)
+
+    def test_gn_talker_is_mixed_unknown_band(self):
+        scan = scan_nmea_buffer(_nmea("GNGSV,1,1,01,02,45,123,38,1"))
+        self.assertEqual(scan.satellites[0].system, "GNSS")
+        self.assertEqual(scan.satellites[0].band, "unknown")
+
+
+class TestSummaryAndJournal(unittest.TestCase):
+    def test_summary_shape(self):
+        s = summarize(scan_nmea_buffer(EPOCH_411).satellites)
+        self.assertEqual(set(s), {"in_view", "bands"})
+        self.assertEqual(s["bands"]["GPS L1"], [3, 41.3, 45])  # 15 has no C/N0
+        self.assertEqual(s["bands"]["GPS L5"], [2, 31.5, 33])
+        self.assertEqual(s["bands"]["BDS B2a"], [1, 35.0, 35])
+        self.assertEqual(list(s["bands"])[:2], ["GPS L1", "GPS L5"])
+        # in view: unique (system, sv): GPS 02 05 12 15 25, GLO 65 66,
+        # GAL 03 07 13, BDS 19 20, QZSS 193
+        self.assertEqual(s["in_view"], 13)
+
+    def test_zero_cn0_not_counted(self):
+        s = summarize(scan_nmea_buffer(_nmea("GPGSV,1,1,01,02,45,123,00,1")).satellites)
+        self.assertEqual(s["bands"], {})
+        self.assertEqual(s["in_view"], 1)
+
+    def test_journal_line_shows_missing_second_band(self):
+        text = (_nmea("GPGSV,1,1,01,02,45,123,38,1")
+                + _nmea("GBGSV,1,1,01,19,60,140,37,1"))
+        line = format_journal_line(summarize(scan_nmea_buffer(text).satellites), _READING)
+        self.assertIn("GPS L1 1 (38) L5 0", line)
+        self.assertIn("BeiDou B1I 1 (37) B2a 0", line)
+        self.assertIn("Galileo E1 0 E5a 0", line)
+        self.assertTrue(line.endswith("fix 5, 31 used, diff 1.0 s"))
+
+    def test_journal_line_full_epoch(self):
+        line = format_journal_line(summarize(scan_nmea_buffer(EPOCH_411).satellites))
+        self.assertTrue(line.startswith("GSV (sats with C/N0, mean dB-Hz): GPS L1 3 (41) L5 2 (32)"))
+        self.assertIn("QZSS L1 1 (40) L5 1 (38)", line)
+
+
+# --- the read protocol and its guards --------------------------------------
+
+
+class TestReadProtocol(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+
+    def _run_one_read(self, bus, reader=None, **kw):
+        reader = reader or _gsv_reader(self.clock, **kw)
+        t = Ticker(reader, bus, self.clock)
+        self.assertTrue(t.until(lambda: reader.get_summary() is not None
+                                or reader.health()["gsv_failures"] > 0))
+        return reader, t
+
+    def test_happy_path_writes_only_registers_92_and_89(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, txn_s=0.002)
+        reader, _ = self._run_one_read(bus)
+        n = len(EPOCH_411)
+        self.assertEqual(reader.health()["gsv_reads"], 1)
+        self.assertEqual({reg for reg, _ in bus.writes}, {89, 92})
+        self.assertEqual(bus.writes[0], (92, [0xAA]))
+        self.assertEqual(bus.writes[1], (92, [0xAA]))
+        self.assertEqual(bus.writes[-1], (92, [3]))
+        offsets = [(d[0] << 8) | d[1] for reg, d in bus.writes if reg == 89]
+        self.assertEqual(offsets, list(range(0, n, 32)))
+        sizes = [k for reg, k in bus.reads if reg == 91]
+        self.assertEqual(sum(sizes), n)
+        self.assertTrue(all(k == 32 for k in sizes[:-1]))
+        self.assertIn((89, 2), bus.reads)  # length read
+        s = reader.get_summary()
+        self.assertEqual(s["bands"]["GAL E5a"], [2, 38.0, 40])
+        self.assertIn("age_s", s)
+        self.assertEqual(reader.health()["gsv_last_bytes"], n)
+
+    def test_no_reads_from_position_registers(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+        self._run_one_read(bus)
+        self.assertEqual([r for r in bus.reads if r[0] not in (89, 90, 91, 92)], [])
+
+    def test_slices_stay_inside_the_tick(self):
+        # 1.5 KB: 46 chunks of about 6 ms each, so three slices.
+        bus = FakeRoverBus(EPOCH_411 * 2, clock=self.clock, txn_s=0.002)
+        reader, t = self._run_one_read(bus)
+        # Slice cap 0.12 s at 5 Hz; one chunk may finish past it (2 txns of
+        # 2 ms + 2 ms of vendor sleeps).
+        self.assertLessEqual(max(t.spent), 0.12 + 0.0061)
+        self.assertGreater(sum(1 for x in t.spent if x > 0.05), 1)  # spread over ticks
+
+    def test_rate_limit(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+        reader, t = self._run_one_read(bus)
+        strobes = lambda: sum(1 for w in bus.writes if w == (92, [0xAA]))
+        self.assertEqual(strobes(), 2)
+        t.tick(45)  # 9 s
+        self.assertEqual(strobes(), 2)
+        t.tick(10)  # past 10 s
+        self.assertEqual(strobes(), 4)
+
+    def test_no_start_while_position_not_flowing(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock, epochs=False)
+        t.last_epoch_t = None  # no epoch yet
+        t.tick(20)
+        t.last_epoch_t = self.clock() - 2.5  # the last epoch is too old
+        t.tick(20)
+        self.assertEqual(bus.writes, [])
+        self.assertEqual(bus.gsv_reads(), [])
+
+    def test_implausible_length_skipped(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, report_len=5000)
+        reader, _ = self._run_one_read(bus)
+        h = reader.health()
+        self.assertEqual(h["gsv_failures"], 1)
+        self.assertIn("implausible", h["gsv_last_error"])
+        self.assertEqual([r for r in bus.reads if r[0] == 91], [])
+        self.assertEqual(bus.writes[-1], (92, [3]))
+        self.assertEqual(h["gsv_interval_s"], 20.0)
+
+    def test_zero_length_skipped(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, report_len=0)
+        reader, _ = self._run_one_read(bus)
+        self.assertEqual(reader.health()["gsv_failures"], 1)
+
+    def test_no_data_ff(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, ready_value=0xFF)
+        reader, _ = self._run_one_read(bus)
+        self.assertIn("0xFF", reader.health()["gsv_last_error"])
+
+    def test_not_ready_times_out(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, ready_after=10_000)
+        reader, _ = self._run_one_read(bus)
+        self.assertIn("not ready", reader.health()["gsv_last_error"])
+        polls = sum(1 for r in bus.reads if r == (92, 1))
+        self.assertLessEqual(polls, 15)
+
+    def test_over_budget_aborts(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, txn_s=0.02)
+        reader, t = self._run_one_read(bus, budget=0.3)
+        h = reader.health()
+        self.assertEqual(h["gsv_reads"], 0)
+        self.assertIn("over budget", h["gsv_last_error"])
+        chunk_reads = sum(1 for r in bus.reads if r[0] == 91)
+        self.assertLess(chunk_reads * 32, len(EPOCH_411))
+        n_reads = len(bus.reads)
+        t.tick(5)
+        self.assertEqual(len(bus.reads), n_reads)  # backed off, no more I/O
+
+    def test_buffer_without_gsv_is_a_failure(self):
+        bus = FakeRoverBus(NO_GSV, clock=self.clock)
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            reader, _ = self._run_one_read(bus)
+        self.assertTrue(any("GSV no" in m for m in cm.output))
+        self.assertEqual(reader.health()["gsv_failures"], 1)
+        self.assertIsNone(reader.get_summary())
+
+    def test_startup_line_and_journal_line(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            self._run_one_read(bus)
+        text = "\n".join(cm.output)
+        self.assertIn("GSV yes, with signal IDs", text)
+        self.assertIn("register 92 read 0x03 before the first request", text)
+        self.assertIn("GSV (sats with C/N0, mean dB-Hz): GPS L1 3 (41)", text)
+
+    def test_startup_line_without_signal_ids(self):
+        bus = FakeRoverBus(EPOCH_403, clock=self.clock)
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            self._run_one_read(bus)
+        self.assertTrue(any("without signal IDs" in m for m in cm.output))
+
+    def test_journal_line_every_5_minutes_only(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+        reader, t = self._run_one_read(bus)
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="DEBUG") as cm:
+            t.tick(60)  # a second read lands, under 5 min after the first
+        self.assertEqual(reader.health()["gsv_reads"], 2)
+        self.assertFalse(any("GSV (sats" in m for m in cm.output))
+        reader._last_journal_t -= 300.0
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            t.tick(60)
+        self.assertTrue(any("GSV (sats" in m for m in cm.output))
+
+    def test_jsonl_line(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+            reader = _gsv_reader(self.clock, log_dir=d)
+            self._run_one_read(bus, reader=reader)
+            files = os.listdir(d)
+            self.assertEqual(len(files), 1)
+            self.assertRegex(files[0], r"^gsv_\d{8}\.jsonl$")
+            with open(os.path.join(d, files[0])) as fh:
+                lines = fh.read().splitlines()
+        self.assertEqual(len(lines), 1)
+        rec = json.loads(lines[0])
+        for key in ("ts", "ts_iso", "utc", "fix", "sats_used", "diff_age_s", "bytes",
+                    "read_ms", "sentences", "bad", "sig_ids", "sats"):
+            self.assertIn(key, rec)
+        self.assertEqual(rec["fix"], 5)
+        self.assertEqual(rec["sats_used"], 31)
+        self.assertTrue(rec["sig_ids"])
+        rows = {(r[0], r[1], r[5]): r for r in rec["sats"]}
+        self.assertEqual(rows[("GPS", 2, "L1")], ["GPS", 2, 45, 123, 38, "L1", 1])
+        self.assertEqual(rows[("GPS", 15, "L1")], ["GPS", 15, 12, 300, None, "L1", 0])
+        self.assertEqual(rows[("BDS", 19, "B2a")][6], None)  # no BeiDou GSA
+
+
+class TestBackoffAndDisable(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+
+    def test_interval_doubles_to_cap(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, report_len=9999)
+        reader = _gsv_reader(self.clock)
+        reader._DISABLE_AFTER = 100
+        t = Ticker(reader, bus, self.clock)
+        seen = []
+        for _ in range(7):
+            n = reader.health()["gsv_failures"]
+            t.until(lambda: reader.health()["gsv_failures"] > n, max_ticks=2000)
+            seen.append(reader.health()["gsv_interval_s"])
+        self.assertEqual(seen, [20.0, 40.0, 80.0, 160.0, 300.0, 300.0, 300.0])
+
+    def test_success_resets_interval(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, report_len=9999)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_failures"] == 1)
+        bus.report_len = None
+        t.until(lambda: reader.health()["gsv_reads"] == 1, max_ticks=2000)
+        self.assertEqual(reader.health()["gsv_interval_s"], 10.0)
+
+    def test_disabled_after_six_failures_then_silent(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, report_len=9999)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            t.until(lambda: reader.health()["gsv_state"] == "disabled", max_ticks=10_000)
+        self.assertEqual(reader.health()["gsv_failures"], 6)
+        self.assertEqual(sum("disabled until the next service restart" in m for m in cm.output), 1)
+        n_io = len(bus.reads) + len(bus.writes)
+        t.tick(3000)  # 10 min
+        self.assertEqual(len(bus.reads) + len(bus.writes), n_io)
+        self.assertEqual(t.spent[-1], 0.0)
+
+    def test_i2c_error_no_more_io_that_tick_exit_write_next_tick(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, fail_regs={91})
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_failures"] == 1)
+        self.assertIn("I2C error", reader.health()["gsv_last_error"])
+        # The failing chunk read was the last I/O of that tick.
+        self.assertEqual(bus.reads[-1][0], 91)
+        self.assertNotEqual(bus.writes[-1], (92, [3]))
+        t.tick()
+        self.assertEqual(bus.writes[-1], (92, [3]))
+
+    def test_position_error_aborts_without_io(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, txn_s=0.002)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_state"] == "reading")
+        n_io = len(bus.reads) + len(bus.writes)
+        reader.on_position_error(t.epoch)
+        self.assertEqual(len(bus.reads) + len(bus.writes), n_io)
+        self.assertEqual(reader.health()["gsv_failures"], 1)
+        t.tick()
+        self.assertEqual(bus.writes[-1], (92, [3]))
+
+    def test_two_position_errors_around_reads_disable(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, txn_s=0.002)
+        reader = _gsv_reader(self.clock, every=1.0)
+        t = Ticker(reader, bus, self.clock)
+        reader.on_position_error(t.epoch)  # idle, no read around it: not counted
+        self.assertEqual(reader.health()["gsv_position_errors"], 0)
+        t.until(lambda: reader.health()["gsv_state"] == "reading")
+        reader.on_position_error(t.epoch)
+        self.assertEqual(reader.health()["gsv_position_errors"], 1)
+        self.assertNotEqual(reader.health()["gsv_state"], "disabled")
+        t.until(lambda: reader.health()["gsv_state"] == "waiting", max_ticks=2000)
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            reader.on_position_error(t.epoch)
+        self.assertEqual(reader.health()["gsv_state"], "disabled")
+        self.assertTrue(any("position poll errors" in m for m in cm.output))
+        t.tick()
+        self.assertEqual(bus.writes[-1], (92, [3]))  # owed exit write still goes out
+
+    def test_position_stall_during_read_disables(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock, ready_after=10_000)
+        reader = _gsv_reader(self.clock)
+        reader._READY_TIMEOUT_S = 100.0
+        reader._READY_MAX_POLLS = 10_000
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_state"] == "waiting")
+        t.epochs = False  # position registers freeze after the request
+        with self.assertLogs("pi_app.hardware.rtk_gsv", level="WARNING") as cm:
+            t.until(lambda: reader.health()["gsv_state"] == "disabled", max_ticks=40)
+        self.assertTrue(any("no new position epoch" in m for m in cm.output))
+        self.assertEqual(bus.writes[-1], (92, [3]))
+
+    def test_position_stall_after_read_disables(self):
+        bus = FakeRoverBus(EPOCH_411, clock=self.clock)
+        reader = _gsv_reader(self.clock)
+        t = Ticker(reader, bus, self.clock)
+        t.until(lambda: reader.health()["gsv_state"] == "reading")
+        t.epochs = False
+        t.until(lambda: reader.health()["gsv_state"] == "disabled", max_ticks=40)
+        self.assertIn("no new position epoch", reader.health()["gsv_last_error"])
+
+
+# --- integration with RtkGpsReader -----------------------------------------
+
+
+class _EpochBus(FakeRoverBus):
+    """Each block read of registers 0-31 is a new UTC second (a new epoch)."""
+
+    def read_i2c_block_data(self, addr, reg, n):
+        if reg == 0 and n == 32:
+            self.block[6] = (self.block[6] + 1) % 60
+            if self.block[6] == 0:
+                self.block[5] = (self.block[5] + 1) % 60
+        return super().read_i2c_block_data(addr, reg, n)
+
+
+def _gps_reader(**kw) -> RtkGpsReader:
+    kw.setdefault("read_nmea_sentences", False)
+    return RtkGpsReader(GpsConfig(gsv_logging_enabled=True, **kw))
+
+
+class TestRtkGpsReaderIntegration(unittest.TestCase):
+    def test_default_config_gsv_off(self):
+        self.assertFalse(GpsConfig().gsv_logging_enabled)
+        self.assertEqual(GpsConfig().gsv_read_every_s, 10.0)
+        reader = RtkGpsReader(GpsConfig(read_nmea_sentences=False))
+        self.assertIsNone(reader._gsv)
+        self.assertEqual(reader.get_health()["gsv_state"], "off")
+        self.assertIsNone(reader.get_gsv_summary())
+        self.assertEqual(reader._gsv_tick(object(), 0x20, True), 0.0)
+
+    def test_gsv_failure_never_touches_position(self):
+        bus = _EpochBus(EPOCH_411, fail_regs={89, 90, 91, 92})
+        reader = _gps_reader()
+        reader._gsv._FIRST_READ_DELAY_S = 0.0
+        published = []
+        for _ in range(12):
+            reader._poll(bus, 0x20)
+            published.append(reader.get_reading().utc_iso)
+            reader._gsv._next_due = 0.0  # retry every tick
+            spent = reader._gsv_tick(bus, 0x20, True)
+            self.assertGreaterEqual(spent, 0.0)
+        self.assertEqual(len(set(published)), 12)  # every epoch published
+        h = reader.get_health()
+        self.assertEqual(h["gsv_state"], "disabled")
+        self.assertEqual(h["gsv_failures"], 6)
+        self.assertEqual(h["poll_error_count"], 0)
+        self.assertEqual(h["consecutive_i2c_errors"], 0)
+        self.assertEqual(h["reconnect_count"], 0)
+
+    def test_position_error_tick_does_no_gsv_io(self):
+        bus = _EpochBus(EPOCH_411)
+        reader = _gps_reader()
+        n_io = len(bus.gsv_reads())
+        self.assertEqual(reader._gsv_tick(bus, 0x20, False), 0.0)
+        self.assertEqual(len(bus.gsv_reads()), n_io)
+
+
+class TestReadLoop(unittest.TestCase):
+    """The real thread with a fake smbus2: GSV reads land, and a failing
+    GSV never reaches the position error or bus-reopen counters."""
+
+    def setUp(self):
+        self._had = "smbus2" in sys.modules
+        self._orig = sys.modules.get("smbus2")
+
+    def tearDown(self):
+        if self._had:
+            sys.modules["smbus2"] = self._orig
+        else:
+            sys.modules.pop("smbus2", None)
+
+    def _install(self, bus):
+        class _Bus:
+            def __init__(self, n):
+                pass
+
+            def read_i2c_block_data(self, addr, reg, n):
+                if reg == 50:
+                    return [addr]
+                return bus.read_i2c_block_data(addr, reg, n)
+
+            def write_i2c_block_data(self, addr, reg, data):
+                bus.write_i2c_block_data(addr, reg, data)
+
+            def close(self):
+                pass
+
+        mod = types.ModuleType("smbus2")
+        mod.SMBus = _Bus
+        sys.modules["smbus2"] = mod
+
+    def _run(self, bus, pred, timeout=5.0):
+        self._install(bus)
+        reader = _gps_reader(poll_hz=50.0, gsv_read_every_s=1.0)
+        reader._gsv._FIRST_READ_DELAY_S = 0.0
+        reader.start()
+        try:
+            deadline = time.monotonic() + timeout
+            while not pred(reader) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            return reader, pred(reader)
+        finally:
+            reader.stop()
+
+    def test_reads_land_in_the_loop(self):
+        reader, ok = self._run(_EpochBus(EPOCH_411),
+                               lambda r: r.get_gsv_summary() is not None)
+        self.assertTrue(ok)
+        h = reader.get_health()
+        self.assertEqual(h["poll_error_count"], 0)
+        self.assertEqual(h["reconnect_count"], 0)
+        self.assertIn("GPS L1", reader.get_gsv_summary()["bands"])
+
+    def test_failing_gsv_leaves_position_counters_alone(self):
+        bus = _EpochBus(EPOCH_411, fail_regs={89, 90, 91, 92})
+
+        reader, ok = self._run(bus, lambda r: r.get_health()["gsv_failures"] >= 1)
+        self.assertTrue(ok)
+        h = reader.get_health()
+        self.assertEqual(h["poll_error_count"], 0)
+        self.assertEqual(h["consecutive_i2c_errors"], 0)
+        self.assertEqual(h["reconnect_count"], 0)
+        self.assertIsNotNone(reader.get_reading())
+
+
+# --- run log and pruning ----------------------------------------------------
+
+
+class TestRunLog(unittest.TestCase):
+    def test_gps_block_gsv_default_none(self):
+        obj = build_log_obj(**_base_kwargs())
+        self.assertIn("gsv", obj["gps"])
+        self.assertIsNone(obj["gps"]["gsv"])
+
+    def test_gps_block_carries_summary(self):
+        summary = {"age_s": 3.2, **summarize(scan_nmea_buffer(EPOCH_411).satellites)}
+        obj = build_log_obj(**_base_kwargs(gps_gsv=summary))
+        self.assertEqual(obj["gps"]["gsv"]["bands"]["GPS L5"], [2, 31.5, 33])
+        self.assertEqual(obj["gps"]["gsv"]["age_s"], 3.2)
+        self.assertLess(len(json.dumps(obj["gps"]["gsv"])), 400)  # compact
+
+    def test_old_gsv_jsonl_pruned(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "gsv_20261101.jsonl"
+            new = Path(d) / "gsv_20261125.jsonl"
+            old.write_text("{}\n")
+            new.write_text("{}\n")
+            past = time.time() - 8 * 24 * 3600
+            os.utime(old, (past, past))
+            cleanup_old_logs(Path(d), days=7)
+            self.assertFalse(old.exists())
+            self.assertTrue(new.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

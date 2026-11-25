@@ -52,7 +52,8 @@ def should_log_tick(
 # Bulk telemetry logs that are safe to age out. Small saved tuning artifacts
 # (pid_*.json / pid_*.ndjson, tuned_pid.txt, bias_tune*.json, pid_latest.png)
 # are intentionally NOT matched here -- those are kept indefinitely.
-_PRUNABLE_LOG_GLOBS = ("run_*.log", "arm_*.log", "pid_*.csv")
+# gsv_*.jsonl: per-satellite GSV reads (pi_app/hardware/rtk_gsv.py, 2026-11-25).
+_PRUNABLE_LOG_GLOBS = ("run_*.log", "arm_*.log", "pid_*.csv", "gsv_*.jsonl")
 
 
 def cleanup_old_logs(log_dir: Path, days: int = 7) -> None:
@@ -408,6 +409,7 @@ def build_log_obj(
     oak_animals=None,
     vesc_bus_peaks=None,
     bms_link=None,
+    gps_gsv=None,
 ) -> dict:
     """Build the per-tick structured JSON log object.
 
@@ -584,6 +586,12 @@ def build_log_obj(
             "sog_mps": gps_reading.sog_mps if gps_reading else None,
             "nmea_mode": gps_reading.nmea_mode if gps_reading else None,
             "geoid_sep_m": round(gps_reading.geoid_sep_m, 1) if gps_reading and gps_reading.geoid_sep_m is not None else None,
+            # Per-band C/N0 summary of the last GSV read (2026-11-25,
+            # RtkGpsReader.get_gsv_summary): {"age_s", "in_view", "bands":
+            # {"GPS L1": [count, mean, max], ...}}. It changes only when a
+            # read lands (every gsv_read_every_s); the full per-satellite
+            # list is in logs/gsv_YYYYMMDD.jsonl. None when GSV is off.
+            "gsv": gps_gsv,
         },
         "waypoint_nav": round1({
             "wp_index": telem.get("wp_index"),

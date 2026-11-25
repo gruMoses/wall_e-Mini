@@ -8,6 +8,10 @@ raspberrypi/DFRobot_RTK_LoRa.py, fetched 2026-09-19). Runs on a background
 daemon thread and exposes a thread-safe ``get_reading()`` API.
 
 Receiver: Quectel LC29HDA behind an I2C co-processor at 0x20.
+
+Optional per-satellite GSV logging from the full NMEA buffer (registers
+89-92) lives in rtk_gsv.py; this thread steps it after each good position
+poll (GpsConfig.gsv_logging_enabled, off by default).
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from config import GpsConfig
+from pi_app.hardware.rtk_gsv import GsvBufferReader
 
 logger = logging.getLogger(__name__)
 
@@ -149,12 +154,24 @@ class RtkGpsReader:
     _DETECT_RETRY_S = 30.0
     _DETECT_LOG_EVERY = 10
 
-    def __init__(self, config: GpsConfig) -> None:
+    def __init__(self, config: GpsConfig, gsv_log_dir: Path | None = None) -> None:
         self._cfg = config
         self._reading: GpsReading | None = None
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+
+        # Per-satellite GSV logging from the full NMEA buffer (rtk_gsv.py).
+        # Stepped after each good position poll, with its own error
+        # counters; None when disabled in config. gsv_log_dir None means no
+        # JSONL file (the summary and journal lines still work).
+        self._gsv: GsvBufferReader | None = None
+        if getattr(config, "gsv_logging_enabled", False):
+            self._gsv = GsvBufferReader(
+                config,
+                poll_interval_s=1.0 / max(config.poll_hz, 0.1),
+                log_dir=gsv_log_dir,
+            )
 
         # Epoch dedup (poll-rate aliasing fix): only publish once per unique
         # UTC second, even though we poll faster than the GPS updates.
@@ -216,7 +233,7 @@ class RtkGpsReader:
         and the last-read operation-mode register value (93)."""
         with self._lock:
             last_ok = self._last_poll_ok_t
-            return {
+            health = {
                 "reconnect_count": self._reconnect_count,
                 "poll_error_count": self._poll_error_count,
                 "consecutive_i2c_errors": self._consecutive_i2c_errors,
@@ -226,6 +243,40 @@ class RtkGpsReader:
                 "rmc_errors": self._rmc_errors,
                 "mode_register_value": self._last_mode_value,
             }
+        if self._gsv is not None:
+            health.update(self._gsv.health())
+        else:
+            health["gsv_state"] = "off"
+        return health
+
+    def get_gsv_summary(self) -> dict | None:
+        """Compact per-band C/N0 summary of the last GSV read, with its age
+        (rtk_gsv.summarize). None when GSV is off or no read has landed."""
+        if self._gsv is None:
+            return None
+        return self._gsv.get_summary()
+
+    def _gsv_tick(self, i2c, addr: int, poll_ok: bool) -> float:
+        """One GSV slice after the position poll. Never raises; returns the
+        seconds spent, which the loop takes off its wait so the position
+        poll keeps its schedule. A GSV problem never touches the position
+        counters (_consecutive_i2c_errors, _poll_error_count)."""
+        if self._gsv is None:
+            return 0.0
+        try:
+            if not poll_ok:
+                self._gsv.on_position_error(self._epoch_count)
+                return 0.0
+            with self._lock:
+                reading = self._reading
+                last_epoch_t = self._last_poll_ok_t
+            return self._gsv.step(
+                i2c, addr, epoch_count=self._epoch_count,
+                last_epoch_t=last_epoch_t, reading=reading,
+            )
+        except Exception:
+            logger.debug("RTK GPS GSV step failed", exc_info=True)
+            return 0.0
 
     # -- Worker thread -------------------------------------------------------
 
@@ -296,10 +347,12 @@ class RtkGpsReader:
 
         try:
             while not self._stop_event.is_set():
+                poll_ok = False
                 try:
                     self._poll(i2c, addr)
                     with self._lock:
                         self._consecutive_i2c_errors = 0
+                    poll_ok = True
                 except Exception:
                     with self._lock:
                         self._consecutive_i2c_errors += 1
@@ -327,9 +380,15 @@ class RtkGpsReader:
                             logger.warning("RTK GPS: I2C bus reopened")
                         except Exception:
                             logger.exception("RTK GPS: failed to reopen I2C bus")
-                if self._stop_event.wait(interval):
+                # GSV slice: after the position poll and outside its try, so
+                # a GSV problem never counts toward the bus reopen. Its time
+                # comes off the wait (0 when GSV is off or idle).
+                gsv_spent = self._gsv_tick(i2c, addr, poll_ok)
+                if self._stop_event.wait(max(0.0, interval - gsv_spent)):
                     break
         finally:
+            if self._gsv is not None:
+                self._gsv.close(i2c, addr)
             try:
                 i2c.close()
             except Exception:

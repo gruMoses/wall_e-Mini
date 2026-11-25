@@ -386,7 +386,12 @@ def run() -> int:
             # controller is therefore built either way; its start gate
             # refuses a run while there is no GPS reading.
             detected_now = RtkGpsReader.detect(config.gps.i2c_bus, config.gps.i2c_addr)
-            gps_reader = RtkGpsReader(config.gps)
+            # GSV reads (if enabled) append to logs/gsv_YYYYMMDD.jsonl, the
+            # same directory and 7-day pruning as the run logs.
+            gps_reader = RtkGpsReader(
+                config.gps,
+                gsv_log_dir=Path(__file__).resolve().parents[2] / "logs",
+            )
             gps_reader.start()
             if detected_now:
                 print("RTK GPS detected and started")
@@ -1463,6 +1468,12 @@ def run() -> int:
                             _vesc_peaks_for_log = _take_peaks()
                         except Exception:
                             _vesc_peaks_for_log = None
+                    _gps_gsv_for_log = None
+                    if gps_reader is not None:
+                        try:
+                            _gps_gsv_for_log = gps_reader.get_gsv_summary()
+                        except Exception:
+                            _gps_gsv_for_log = None
                     log_obj = build_log_obj(
                         now_ts=now_ts,
                         src=src,
@@ -1486,6 +1497,7 @@ def run() -> int:
                         oak_animals=_oak_animals_for_log,
                         vesc_bus_peaks=_vesc_peaks_for_log,
                         bms_link=bms_link,
+                        gps_gsv=_gps_gsv_for_log,
                     )
                     line = json.dumps(log_obj)
                     # Do not print structured JSON to console; keep file logging only
