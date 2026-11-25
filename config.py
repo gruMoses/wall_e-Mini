@@ -1385,9 +1385,9 @@ class GpsConfig:
     gsv_logging_enabled: bool = False
     gsv_read_every_s: float = 10.0     # doubles on each failure, up to 300 s
     gsv_max_bytes: int = 4096          # a longer reported buffer is skipped
-    # Bus work for one read, summed over its slices. A 4 KB buffer at the
-    # Pi's 100 kHz takes about 0.75 s (with the vendor's 1 ms sleeps); more
-    # means a slow bus, so the read aborts and backs off.
+    # Bus work for one read. A 4 KB buffer at the Pi's 100 kHz takes about
+    # 0.75 s (with the vendor's 1 ms sleeps); more means a slow bus, so the
+    # read aborts and backs off. Positions are held while a request is open.
     gsv_read_budget_s: float = 1.0
 
 

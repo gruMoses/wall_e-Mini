@@ -155,21 +155,49 @@ and `getGnssLen()` / `getAllGnss()` (Arduino):
 5. Write `3` to register 92 (the Arduino driver does this after each
    read; the Python driver does not).
 
-Bus safety. The read runs in the GPS thread, never in the control loop. It
-is cut into slices of at most 120 ms per poll tick (60 % of the tick), after
-the position poll; the slice time comes off the tick's wait, so the
-position poll keeps its 5 Hz schedule. GSV errors have their own counters;
-they never count toward the ten-error bus reopen. Each failure doubles the
-interval (up to 5 min). GSV turns off until the next service restart, with
-one journal line, after six failures in a row, after two position-poll
-errors during or just after GSV reads, or when no new position epoch
-arrives for 3 s around a read. A read starts only while position epochs
-arrive.
+Open request and exit write (Grok review of 7488e96). A request is open
+from just before the first `0xAA` write until a write of `3` to register 92
+succeeds. A failed exit write never closes it. The exit is tried at once
+after a read or a failure, then at most once per second on every tick (good
+or failed position poll, and also after GSV turns off), before the bus is
+closed and right after it is reopened, and at service stop. Each success
+reads register 92 back; the first one, and one after failures, go to the
+journal.
+
+Position hold. While a request is open the reader still reads the position
+registers (bus errors still count), but publishes no new `GpsReading` and
+reads no RMC/VTG: the vendor code does not show that the position registers
+stay valid in "all data mode". The held reading ages through its timestamp,
+as in any other stall (waypoint nav: 3 s stale limit). To keep the hold
+short, a request starts only within 0.3 s of a new epoch, and once the
+buffer is ready the whole buffer is read in one step. A typical hold is
+0.5-1.2 s; a failing request (not ready for 2.5 s) holds for about 3 s.
+Run the probe parked, not during a waypoint run.
+
+Check at open (flag on or off). Each bus open reads register 92 once. Only
+if it reads `0x55` (ready) or `0xAA` (request), the chip was left in "all
+data mode" by an earlier run: the reader writes `3` once, reads back and
+logs it. Any other value (`0xFF` included, which could be a power-on value)
+writes nothing. With the flag off this read, and that conditional write,
+are the only access to registers 89-92. The value is in `gps_health` as
+`all_mode_register_at_open`.
+
+Bus safety. The work runs in the GPS thread after the position poll, never
+in the control loop; its time comes off the tick's wait. GSV errors have
+their own counters; they never count toward the ten-error bus reopen. Each
+failure doubles the interval (up to 5 min). GSV turns off until the next
+service restart, with one journal line, after six failures in a row, after
+two position-poll errors during or just after an open request, or when no
+new position epoch arrives within 3 s after a request closes. That last
+case is treated as a bus fault: the exit is sent again, and if the next
+epoch still does not come within 2 s, the reader closes and reopens the bus
+once.
 
 Bus time. At the Pi's 100 kHz, one 32-byte chunk is about 3.6 ms of bus
 traffic plus the vendor's 2 ms of sleeps. A typical 1.5-2.2 KB buffer takes
-0.17-0.25 s of bus traffic (0.27-0.4 s with the sleeps) over 3-4 ticks; the
-4 KB cap takes about 0.46 s (0.75 s) over 7 ticks.
+0.17-0.25 s of bus traffic (0.27-0.4 s with the sleeps, plus the vendor's
+0.1 s pause before the chunks); the 4 KB cap takes about 0.46 s (0.75 s).
+The thread is busy that long in one step; positions are held then anyway.
 
 Band table: NMEA 0183 v4.11 signal IDs (gpsd, "NMEA Revealed"). GPS 1 = L1,
 7/8 = L5; Galileo 7 = E1, 1 = E5a; BeiDou 1 = B1I, 5 = B2a, B (11) = B2I;
@@ -183,19 +211,23 @@ Outputs:
 - Run log, per tick: `gps.gsv` = `{"age_s", "in_view", "bands": {"GPS L1":
   [count with C/N0, mean, max], ...}}`. It changes only when a read lands.
   A band that is missing has 0 satellites with C/N0. `null` when GSV is off.
-- Slow line: `gps_health.gsv_state` (`off`, `idle`, `waiting`, `reading`,
-  `disabled`), `gsv_reads`, `gsv_failures`, `gsv_interval_s`,
-  `gsv_last_read_ms` (bus work of the last read), `gsv_last_bytes`,
-  `gsv_last_error`, `gsv_position_errors`.
+- Slow line: `gps_health.gsv_state` (`off`, `idle`, `waiting`,
+  `disabled`), `gsv_request_open`, `gsv_reads`, `gsv_failures`,
+  `gsv_interval_s`, `gsv_last_read_ms` (bus work of the last read),
+  `gsv_last_bytes`, `gsv_last_error`, `gsv_position_errors`,
+  `gsv_exit_failures`, `gsv_held_polls`, and (always)
+  `all_mode_register_at_open`.
 - `logs/gsv_YYYYMMDD.jsonl`: one line per read, pruned after 7 days with
   the run logs. Keys: `ts`, `ts_iso`, `utc`, `fix`, `sats_used`, `hdop`,
   `diff_age_s`, `station_id`, `bytes`, `read_ms`, `span_ms`, `sentences`
-  (count per type), `bad`, `sig_ids`, and `sats`: rows of `[system, sv,
+  (count per type), `bad`, `sig_ids`, `gsv_talkers` (GSV count per talker),
+  and `sats`: rows of `[system, sv,
   elevation, azimuth, cn0, band, used]` (`used` is 1/0 from GSA, `null`
   without GSA for that system).
 - Journal (`journalctl -u wall-e | grep GSV`): one line after the first
-  read (buffer size, sentence types, "GSV yes/no", with or without signal
-  IDs, the value of register 92 before the first request), then every
+  read (buffer size, sentence types, "GSV yes/no" with the GSV talkers,
+  with or without signal IDs, the value of register 92 before the first
+  request), then every
   5 min a line such as `GSV (sats with C/N0, mean dB-Hz): GPS L1 9 (38) L5
   4 (33); Galileo E1 7 (40) E5a 6 (36); BeiDou B1I 8 (37) B2a 0; GLONASS L1
   6 (35); fix 5, 31 used, diff 1.0 s`.
@@ -215,5 +247,9 @@ Not known until the probe on the robot: whether the buffer carries GSV at
 all, whether it has signal IDs (the NMEA version of this firmware), its
 real length (the Arduino driver drops reads of 2200 bytes or more, so the
 co-processor buffer may cut the last GSV sentences), the idle value of
-register 92, and whether "all data mode" pauses the position registers
-(the stall guard turns GSV off if it does).
+register 92, whether "all data mode" pauses the position registers (the
+hold covers it; the stall guard turns GSV off if position does not come
+back), and whether GSV uses per-constellation talkers (GP, GA, GB, ...) or
+the combined GN talker. A GN-only GSV carries no system, so it is logged as
+`GNSS unknown` and cannot answer L1 against L5; the first-read journal line
+lists the talkers.

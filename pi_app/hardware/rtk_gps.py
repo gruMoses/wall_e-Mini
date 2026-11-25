@@ -26,7 +26,12 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from config import GpsConfig
-from pi_app.hardware.rtk_gsv import GsvBufferReader
+from pi_app.hardware.rtk_gsv import (
+    ALL_MODE_EXIT,
+    ALL_MODE_STUCK_VALUES,
+    REG_ALL_MODE,
+    GsvBufferReader,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -167,11 +172,11 @@ class RtkGpsReader:
         # JSONL file (the summary and journal lines still work).
         self._gsv: GsvBufferReader | None = None
         if getattr(config, "gsv_logging_enabled", False):
-            self._gsv = GsvBufferReader(
-                config,
-                poll_interval_s=1.0 / max(config.poll_hz, 0.1),
-                log_dir=gsv_log_dir,
-            )
+            self._gsv = GsvBufferReader(config, log_dir=gsv_log_dir)
+        # Polls whose registers were read while a GSV request was open
+        # (not published), and register 92 as read at the last open.
+        self._gsv_held_polls: int = 0
+        self._all_mode_at_open: int | None = None
 
         # Epoch dedup (poll-rate aliasing fix): only publish once per unique
         # UTC second, even though we poll faster than the GPS updates.
@@ -242,8 +247,10 @@ class RtkGpsReader:
                 ),
                 "rmc_errors": self._rmc_errors,
                 "mode_register_value": self._last_mode_value,
+                "all_mode_register_at_open": self._all_mode_at_open,
             }
         if self._gsv is not None:
+            health["gsv_held_polls"] = self._gsv_held_polls
             health.update(self._gsv.health())
         else:
             health["gsv_state"] = "off"
@@ -257,15 +264,18 @@ class RtkGpsReader:
         return self._gsv.get_summary()
 
     def _gsv_tick(self, i2c, addr: int, poll_ok: bool) -> float:
-        """One GSV slice after the position poll. Never raises; returns the
-        seconds spent, which the loop takes off its wait so the position
-        poll keeps its schedule. A GSV problem never touches the position
-        counters (_consecutive_i2c_errors, _poll_error_count)."""
+        """GSV work after the position poll. Never raises; returns the
+        seconds spent, which the loop takes off its wait. A GSV problem
+        never touches the position counters (_consecutive_i2c_errors,
+        _poll_error_count)."""
         if self._gsv is None:
             return 0.0
         try:
             if not poll_ok:
                 self._gsv.on_position_error(self._epoch_count)
+                # An open request keeps trying its exit write (at most once
+                # per second), even while the position polls fail.
+                self._gsv.service_exit(i2c, addr)
                 return 0.0
             with self._lock:
                 reading = self._reading
@@ -307,7 +317,64 @@ class RtkGpsReader:
                 pass
             return None
         logger.warning("RTK GPS initialised on I2C bus %d addr 0x%02X", bus, addr)
+        self._check_all_data_mode(i2c, addr)
         return i2c
+
+    def _check_all_data_mode(self, i2c, addr: int) -> None:
+        """One read of register 92 at open, with GSV on or off. Only if it
+        reads 0x55 (ready) or 0xAA (request), the chip was left in the
+        full-buffer "all data mode" (by an earlier GSV run): write the exit
+        (3) once, read back, log. Never raises; never fails the open."""
+        try:
+            value = i2c.read_i2c_block_data(addr, REG_ALL_MODE, 1)[0]
+        except Exception as exc:
+            logger.warning("RTK GPS: register 92 read at open failed: %s", exc)
+            return
+        with self._lock:
+            self._all_mode_at_open = value
+        if value not in ALL_MODE_STUCK_VALUES:
+            logger.debug("RTK GPS: register 92 reads 0x%02X at open", value)
+            return
+        logger.warning(
+            "RTK GPS: register 92 reads 0x%02X at open: the chip was left in full-buffer "
+            "mode; writing 3 to leave it", value)
+        try:
+            i2c.write_i2c_block_data(addr, REG_ALL_MODE, [ALL_MODE_EXIT])
+        except Exception as exc:
+            logger.warning("RTK GPS: exit write to register 92 at open failed: %s", exc)
+            if self._gsv is not None:
+                self._gsv.mark_exit_pending()  # retried, position held meanwhile
+            return
+        try:
+            after = f"0x{i2c.read_i2c_block_data(addr, REG_ALL_MODE, 1)[0]:02X}"
+        except Exception:
+            after = "unreadable"
+        logger.warning("RTK GPS: exit written at open; register 92 now reads %s", after)
+
+    def _reopen_bus(self, smbus2, bus: int, addr: int, i2c):
+        """Close and reopen the SMBus (the ten-error path, and once after a
+        GSV stall). An open GSV request gets a forced exit write before the
+        close and right after the reopen. Returns (bus, stopped)."""
+        if self._gsv is not None:
+            self._gsv.exit_now(i2c, addr)
+        try:
+            i2c.close()
+        except Exception:
+            pass
+        if self._stop_event.wait(self._REOPEN_BACKOFF_S):
+            return i2c, True
+        try:
+            i2c = smbus2.SMBus(bus)
+            with self._lock:
+                self._reconnect_count += 1
+                self._consecutive_i2c_errors = 0
+            logger.warning("RTK GPS: I2C bus reopened")
+        except Exception:
+            logger.exception("RTK GPS: failed to reopen I2C bus")
+            return i2c, False
+        if self._gsv is not None:
+            self._gsv.exit_now(i2c, addr)
+        return i2c, False
 
     def _read_loop(self) -> None:
         try:
@@ -366,24 +433,20 @@ class RtkGpsReader:
                             "RTK GPS: %d consecutive I2C errors — closing and reopening bus",
                             consecutive,
                         )
-                        try:
-                            i2c.close()
-                        except Exception:
-                            pass
-                        if self._stop_event.wait(self._REOPEN_BACKOFF_S):
+                        i2c, stopped = self._reopen_bus(smbus2, bus, addr, i2c)
+                        if stopped:
                             break
-                        try:
-                            i2c = smbus2.SMBus(bus)
-                            with self._lock:
-                                self._reconnect_count += 1
-                                self._consecutive_i2c_errors = 0
-                            logger.warning("RTK GPS: I2C bus reopened")
-                        except Exception:
-                            logger.exception("RTK GPS: failed to reopen I2C bus")
-                # GSV slice: after the position poll and outside its try, so
-                # a GSV problem never counts toward the bus reopen. Its time
-                # comes off the wait (0 when GSV is off or idle).
+                # GSV: after the position poll and outside its try, so a GSV
+                # problem never counts toward the bus reopen. Its time comes
+                # off the wait (0 when GSV is off or idle).
                 gsv_spent = self._gsv_tick(i2c, addr, poll_ok)
+                if self._gsv is not None and self._gsv.take_reopen_request(self._epoch_count):
+                    logger.warning(
+                        "RTK GPS: no position epoch after a GSV stall — closing and reopening bus"
+                    )
+                    i2c, stopped = self._reopen_bus(smbus2, bus, addr, i2c)
+                    if stopped:
+                        break
                 if self._stop_event.wait(max(0.0, interval - gsv_spent)):
                     break
         finally:
@@ -424,6 +487,18 @@ class RtkGpsReader:
         # side of a device-side register update.
         difid_l = i2c.read_i2c_block_data(addr, _REG_DIFID_L, 1)[0]
         raw = i2c.read_i2c_block_data(addr, 0, 32)
+
+        if self._gsv is not None and self._gsv.request_open():
+            # Hold: a GSV request is open (between the 0xAA request and a
+            # good exit write), and the vendor code does not show that the
+            # position registers stay valid in "all data mode". The reads
+            # above still run, so bus errors still count; nothing is
+            # published, no RMC/VTG is read, and the UTC key is not used up,
+            # so the first poll after the exit publishes the current epoch.
+            # The held reading ages through its timestamp.
+            with self._lock:
+                self._gsv_held_polls += 1
+            return
 
         utc_key = (
             raw[_REG_YEAR_H], raw[_REG_YEAR_L], raw[_REG_MONTH], raw[_REG_DATE],

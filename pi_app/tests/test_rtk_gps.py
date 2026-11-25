@@ -54,11 +54,14 @@ class FakeI2C:
         self.writes: list[tuple[int, list[int]]] = []
         self._offsets: dict[int, int] = {}
         self.mode_reg_value = 10  # REG_OPERATION default: already LoRa
+        self.all_mode_reg_value = 3  # REG_ALL_MODE (92), read once at open
 
     def read_i2c_block_data(self, addr, reg, n):
         self.reads.append((reg, n))
         if reg == 93:
             return [self.mode_reg_value]
+        if reg == 92:
+            return [self.all_mode_reg_value]
         if reg in (83, 87):  # *_LEN register
             sentence = self.sentences.get(reg, "")
             return [len(sentence)]
