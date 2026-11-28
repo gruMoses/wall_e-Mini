@@ -27,6 +27,8 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 ### Person stop hold (2026-11-10, `pi_app/control/person_stop_hold.py`)
 - In FOLLOW_ME and WAYPOINT_NAV the 0.8 m stop has memory: after a trigger, forward stays at zero until the same object is seen beyond 1.0 m (3 polls, then 5 polls of evidence). The corridor is never release evidence.
 - Object lost for more than 0.6 s, or a second person/animal close: the hold becomes operator-only (arm switch off, FOLLOW_ME off and on, or stop and GO on the waypoint page).
+- Since 2026-11-28 (Kevin; Grok 40778791, 397260b7; Opus review): one close person split by YOLO into two side-by-side full-height boxes is one object (no range, never seen-beyond, at most 2 merge polls per hold). A release on a person seen far away, or on time, was rejected: the camera cannot see low bodies within ~1.3 m or the front corners.
+- The walk-up re-chain (`person_stop_hold_walkup_rechain`) stays False: a child moved to a front corner, or Kevin down in front with a helper at the nose, would be released. Do not turn it on without Kevin's word and a new independent review by a second model.
 - A hold active at a change to MANUAL stays until the sticks are at neutral for 0.25 s. MANUAL engages no new hold (`person_stop_hold_in_manual = False`).
 - Do not set `person_stop_hold_in_manual` to True, and do not add a timer release or a corridor release, without Kevin's word AND an independent safety review by a second model (Grok). Five reviews were needed (`docs/status_audit_2026-11-10.md` §9.4).
 - Not yet tested with a person on the robot.

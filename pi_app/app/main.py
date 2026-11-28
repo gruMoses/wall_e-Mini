@@ -793,6 +793,7 @@ def run() -> int:
                         ),
                         autonomous=telem.get("mode", "") != "MANUAL",
                         forward_neutral=_neutral,
+                        follow_me=telem.get("mode") == "FOLLOW_ME",
                     )
                     telem["person_stop_hold"] = oak_reader.get_person_stop_hold()
                 except Exception as _e:

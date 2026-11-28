@@ -1358,6 +1358,11 @@ class OakDepthReader:
             plausible_speed_mps=float(getattr(oc, "person_stop_hold_plausible_speed_mps", 1.5)),
             plausible_margin_m=float(getattr(oc, "person_stop_hold_plausible_margin_m", 0.25)),
             plausible_area_factor=float(getattr(oc, "person_stop_hold_plausible_area_factor", 1.5)),
+            split_merge=bool(getattr(oc, "person_stop_hold_split_merge", False)),
+            split_union_iou=float(getattr(oc, "person_stop_hold_split_union_iou", 0.75)),
+            walkup_rechain=bool(getattr(oc, "person_stop_hold_walkup_rechain", False)),
+            walkup_polls=int(getattr(oc, "person_stop_hold_walkup_polls", 3)),
+            max_rechains=int(getattr(oc, "person_stop_hold_max_rechains", 2)),
         )
         self._person_hold_levels_max_age_s = float(
             getattr(oc, "person_stop_hold_levels_max_age_s", 1.0)
@@ -1369,6 +1374,7 @@ class OakDepthReader:
         self._person_hold_release_req = False
         self._person_hold_autonomous = True
         self._person_hold_fwd_neutral = False
+        self._person_hold_follow_me = False   # strict: no walk-up re-chain
         self._person_hold_levels_ts: float | None = None
         self._person_hold_levels_warned = False  # vision worker only
         self._person_hold_error_logged = False   # vision worker only
@@ -1638,12 +1644,15 @@ class OakDepthReader:
             return self._person_hold_snapshot.as_dict()
 
     def set_person_stop_hold_inputs(self, release: bool, autonomous: bool,
-                                    forward_neutral: bool = False) -> None:
+                                    forward_neutral: bool = False,
+                                    follow_me: bool = False) -> None:
         """Control-loop inputs to the person-stop hold, written every tick.
 
         ``release``: the arm switch reads off with a live RC link.
         ``autonomous``: the mode is not MANUAL. ``forward_neutral``: MANUAL
         and no drive command for the neutral hold time (False when unknown).
+        ``follow_me``: the mode is FOLLOW_ME (walk-up re-chain; False when
+        unknown).
         Levels, not queued events. The vision worker reads them at its next
         depth poll; if they are older than
         ``person_stop_hold_levels_max_age_s`` it uses the strict values.
@@ -1653,6 +1662,7 @@ class OakDepthReader:
             self._person_hold_release_req = bool(release)
             self._person_hold_autonomous = bool(autonomous)
             self._person_hold_fwd_neutral = bool(forward_neutral)
+            self._person_hold_follow_me = follow_me is True
             self._person_hold_levels_ts = time.monotonic()
 
     def get_person_detections(self) -> list[PersonDetection]:
@@ -3856,6 +3866,7 @@ class OakDepthReader:
                     self._person_hold_autonomous,
                     self._person_hold_fwd_neutral,
                     self._person_hold_levels_ts,
+                    self._person_hold_follow_me,
                 )
             effective_min_mm, _stop_det = self._apply_safety_tier_override(
                 all_dets, corridor_p5_mm, safety_stop_radius,
@@ -3989,7 +4000,8 @@ class OakDepthReader:
         was_active = hold.active
         release_ok = False   # the operator release, once the levels are judged
         try:
-            release_req, autonomous, fwd_neutral, levels_ts = levels
+            release_req, autonomous, fwd_neutral, levels_ts = levels[:4]
+            follow_me = len(levels) > 4 and levels[4] is True
             levels_age = None if levels_ts is None else now - levels_ts
             if levels_age is None or levels_age > self._person_hold_levels_max_age_s:
                 if not self._person_hold_levels_warned:
@@ -4000,6 +4012,7 @@ class OakDepthReader:
                     )
                     self._person_hold_levels_warned = True
                 release_req, autonomous, fwd_neutral = False, True, False
+                follow_me = False
             elif self._person_hold_levels_warned:
                 logger.warning("Person stop hold: control-loop levels fresh again")
                 self._person_hold_levels_warned = False
@@ -4034,6 +4047,7 @@ class OakDepthReader:
                 operator_release=release_req,
                 autonomous=autonomous,
                 forward_neutral=fwd_neutral,
+                follow_me=follow_me,
             )
             snap = hold.snapshot()
         except Exception as e:  # noqa: BLE001 - the stateless stop must survive
@@ -4066,6 +4080,14 @@ class OakDepthReader:
                 "a FOLLOW_ME toggle, or stop then GO on the waypoint page",
                 snap.operator_only_reason,
             )
+        if held and snap.rechains > before.rechains:
+            logger.warning(
+                "Person stop HOLD re-chained (walk-up %d): operator-only cleared; "
+                "releases when that person is seen beyond %.1f m",
+                snap.rechains, self._person_hold._release_m,
+            )
+        if held and snap.split_merges > before.split_merges and before.split_merges == 0:
+            logger.warning("Person stop HOLD: one person split into two boxes, kept as one object")
         if was_active and not held:
             logger.warning("Person stop HOLD released: %s", snap.reason)
         return 0.0 if held else effective_min_mm

@@ -696,6 +696,31 @@ class ObstacleAvoidanceConfig:
     # A stick swept from forward to reverse crosses the band in one or two
     # 33 ms ticks; 0.25 s (~8 ticks) needs a real let-go.
     person_stop_hold_neutral_hold_s: float = 0.25
+    # Split merge (2026-11-28, Kevin; Grok 40778791). At 0.3-0.5 m YOLO split
+    # Kevin into two side-by-side full-height boxes for a poll (14:12:57 at a
+    # gate: union IoU 0.80-0.88 with his single box a poll earlier), which
+    # made the hold operator-only; he then walked out to 6.8 m as one box
+    # for 33 s and the robot never drove. Such a pair is now the chain, with
+    # no trusted range and never seen-beyond, judged against the last single
+    # box, at most 2 merge polls per hold (rules in person_stop_hold.py; Grok
+    # 397260b7, Opus review). False restores the "ambiguous" latch.
+    person_stop_hold_split_merge: bool = True
+    person_stop_hold_split_union_iou: float = 0.75
+    # Walk-up re-chain (2026-11-28, Kevin asked; Grok 40778791 / 397260b7).
+    # FOLLOW_ME only: an operator-only hold re-chains on one person who newly
+    # walks up to the robot's nose alone, then backs out. OFF: the
+    # independent review (Opus, 2026-11-28) found it drives into what the
+    # latch knew: (1) Kevin and a child close (second_trigger), the child
+    # moves to a front corner out of view, Kevin walks up and away: release,
+    # the track takes the corner; (2) Kevin falls in front ("lost"), a helper
+    # stands at the nose and steps back: release over Kevin. Anyone can do
+    # it without knowing. Do NOT set True without Kevin's word and a new
+    # independent review by a second model; at least block it after any
+    # latch but "lost", after any second box in the hold, and for "lost"
+    # when the chain was last seen centred inside 1.0 m.
+    person_stop_hold_walkup_rechain: bool = False
+    person_stop_hold_walkup_polls: int = 3
+    person_stop_hold_max_rechains: int = 2
 
 
 @dataclass(frozen=True)

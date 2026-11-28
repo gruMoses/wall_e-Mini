@@ -102,7 +102,65 @@ detection packet neither counts nor resets; time alone never releases):
   ``NeutralTimer`` (both commanded track bytes near centre for its hold
   time; reverse and pivot are drive commands; unknown is not neutral).
 
-``operator_only`` clears only when the hold ends (operator or manual_neutral).
+``operator_only`` clears only when the hold ends (operator or manual_neutral),
+or by a walk-up re-chain (below).
+
+Split merge (2026-11-28, Kevin; Grok 40778791)
+----------------------------------------------
+At 0.3-0.5 m YOLO can split ONE person into two side-by-side, full-height
+boxes for a poll (2026-11-28 14:12:57: x 0.32-0.64 and 0.56-0.81, pair IoU
+0.16, their union IoU 0.86 with his single box one poll earlier). Rule 1 made
+that "ambiguous", and he then walked out to 6.8 m as one box for 33 s with
+the robot held. Now exactly two candidates are ONE object (the chain) when
+the chain was present on the previous fresh poll, judged against the chain's
+last SINGLE-detection box (a union never widens the next allowance), both are person boxes,
+both run the full frame height (top <= ``SPLIT_TOP``, bottom >=
+``SPLIT_BOTTOM``), they sit side by side (each sticks out past the other on
+its own side by ``SPLIT_MIN_OFFSET``; neither contains the other, so a child
+in front of an adult is not merged), they touch or overlap, their widths
+add up to at most ``SPLIT_MAX_WIDTH_SUM`` times the chain's last box (two
+people, each one person wide, add up to ~2x), the union has IoU >=
+``split_union_iou`` with the chain's last box, and the union passes the
+plausibility test, and at most ``SPLIT_MAX_PER_HOLD`` (2) merge polls per
+hold in total (a third is a second object; the field holds needed 1 and 2).
+The
+merged box has NO trusted range and is never
+seen-beyond: it cannot release anything. The chain's range reference stays
+the last trusted single-box reading and its clock restarts on every merge
+poll, so the next trusted range must sit within one poll's reach of it: a
+false-far stereo match on the halves or on the next single box fails the
+plausibility test (Grok 397260b7). Any other pair goes
+to the rules above unchanged.
+
+Walk-up re-chain (2026-11-28, Kevin; Grok 40778791) -- OFF by default
+--------------------------------------------------------------------
+``person_stop_hold_walkup_rechain`` is False in config and in this class:
+the independent review (Opus, 2026-11-28) found it discards what the latch
+knew. Kevin and a child close (second_trigger), the child moves to a front
+corner out of view, Kevin walks up and away: released, the track takes the
+corner. Kevin falls in front ("lost"), a helper stands at the nose and steps
+back: released over Kevin. Anyone can do it without knowing. Not to be
+switched on without Kevin's word and a new independent review. What it does
+when on: an operator-only hold in FOLLOW_ME (never WAYPOINT_NAV) re-chains on a person
+who NEWLY walks up to the robot's nose. Arming: after the latch,
+``walkup_polls`` fresh polls in a row with nobody at the nose (a box that was
+already there when the other object vanished never walked up, and the one
+that vanished may be beside the robot or low; Grok 397260b7). Then, on
+``walkup_polls`` consecutive fresh polls: exactly one stop-tier box in view,
+a person, not side-clipped, not seen-beyond, no trusted range beyond the
+stop radius, and itself forcing the stateless stop (inside the stop radius,
+or the size backstop with no usable range). Then the chain is that box,
+``operator_only`` clears, and the normal seen_beyond release follows when
+that person backs out. The ground the robot
+first drives onto is ground that person just stood on, with their own eyes
+on the patch below the camera's view; that is the operator's check, done by
+walking up instead of reaching for the switch. A timed release, or a release
+on someone seen far away, was rejected (Grok 40778791): the camera cannot
+see a body lower than about 0.50 - 0.385 * d m at d metres in front, nor
+the front corners, and the scene goes stale while the robot waits.
+Never when ANY animal box was in view during this hold (a dog can lie down
+under the camera's view; a label flicker of the person to an animal also
+counts, failing closed). At most ``max_rechains`` per hold.
 
 Known and ACCEPTED consequences (owner's call; do not engineer around them):
 a second person or animal near the chain, a chain lost for more than
@@ -146,6 +204,12 @@ class PersonStopHoldSnapshot:
     beyond_streak: int = 0
     resolved: bool = False
     manual_carry: bool = False
+    # 2026-11-28 (split merge, walk-up re-chain). Per hold; 0/False with no hold.
+    split_merges: int = 0      # polls where a split pair was kept as the chain
+    rechains: int = 0          # walk-up re-chains done in this hold
+    walkup_polls: int = 0      # current walk-up streak
+    walkup_armed: bool = False  # seen away from the nose since the latch
+    animal_seen: bool = False  # an animal box was in view during this hold
 
     def as_dict(self) -> dict:
         return {
@@ -159,6 +223,11 @@ class PersonStopHoldSnapshot:
             "beyond_streak": self.beyond_streak,
             "resolved": self.resolved,
             "manual_carry": self.manual_carry,
+            "split_merges": self.split_merges,
+            "rechains": self.rechains,
+            "walkup_polls": self.walkup_polls,
+            "walkup_armed": self.walkup_armed,
+            "animal_seen": self.animal_seen,
         }
 
 
@@ -184,6 +253,19 @@ def _bbox(bb):
     if any(v is None for v in vals):
         return None
     return vals
+
+
+def box_iou(a, b) -> float:
+    """IoU of two normalized boxes; 0.0 when either is not usable."""
+    aa, bb = _bbox(a), _bbox(b)
+    if aa is None or bb is None:
+        return 0.0
+    ix = max(0.0, min(aa[2], bb[2]) - max(aa[0], bb[0]))
+    iy = max(0.0, min(aa[3], bb[3]) - max(aa[1], bb[1]))
+    inter = ix * iy
+    union = (max(0.0, aa[2] - aa[0]) * max(0.0, aa[3] - aa[1])
+             + max(0.0, bb[2] - bb[0]) * max(0.0, bb[3] - bb[1]) - inter)
+    return inter / union if union > 0.0 else 0.0
 
 
 def side_clipped(bbox, edge_margin: float) -> bool:
@@ -253,6 +335,8 @@ class _Box:
     clipped: bool             # within edge_margin of a side, or no box
     z: float | None           # trusted range (unclipped "ok"), else None
     beyond: bool              # seen-beyond
+    bbox: tuple | None = None  # (x1, y1, x2, y2), None: no usable box
+    dets: tuple = ()          # the detections this box stands for (2 for a split merge)
 
 
 @dataclass
@@ -269,6 +353,16 @@ class _Chain:
     area_exact: bool          # area_ref from an unclipped box
     beyond_streak: int = 0
     resolved: bool = False
+    bbox: tuple | None = None  # last box (the union for a split merge)
+    # Last box of ONE detection. A split is judged against it, never against
+    # a union a merge wrote, so merges cannot widen the next allowance (Grok
+    # 397260b7).
+    single_bbox: tuple | None = None
+
+
+def _covers(box: "_Box | None", det) -> bool:
+    """True when ``det`` is one of the detections ``box`` stands for."""
+    return box is not None and any(d is det for d in box.dets)
 
 
 class PersonStopHold:
@@ -278,6 +372,25 @@ class PersonStopHold:
     # is a third of chain_gate: a clipped person relabelled "horse" keeps its
     # place, and the plausibility test still has to pass.
     FLICKER_GATE = 0.10
+    # Split merge geometry (see the module docstring). Full height: the box
+    # reaches the top and the bottom of the frame. Side by side: each half
+    # sticks out past the other by at least SPLIT_MIN_OFFSET on its own side
+    # (the 2026-11-28 splits: 0.09-0.24). Touching: a gap of at most
+    # SPLIT_MAX_GAP between them (they overlapped 0.06-0.15).
+    SPLIT_TOP = 0.02
+    SPLIT_BOTTOM = 0.98
+    SPLIT_MIN_OFFSET = 0.05
+    SPLIT_MAX_GAP = 0.02
+    # The halves of one person: their widths add up to 1.15-1.29x the
+    # chain's last single box (the 2026-11-28 splits). Two people, each about
+    # one person wide, add up to ~2x; a second box riding in at 1.42x must
+    # latch (Grok 397260b7). A missed real split needs a walk-up.
+    SPLIT_MAX_WIDTH_SUM = 1.35
+    # Merge polls per hold, in total. The 2026-11-28 holds needed 1 and 2. A
+    # third is a second object, not a split: a child half hidden beside the
+    # operator stays two boxes for many polls, and a per-run cap was beaten
+    # by a box that drops out for one poll (Opus review 2026-11-28, probe4).
+    SPLIT_MAX_PER_HOLD = 2
 
     def __init__(
         self,
@@ -295,6 +408,11 @@ class PersonStopHold:
         plausible_margin_m: float = 0.25,
         plausible_area_factor: float = 1.5,
         plausible_min_range_m: float = 0.2,
+        split_merge: bool = False,
+        split_union_iou: float = 0.75,
+        walkup_rechain: bool = False,
+        walkup_polls: int = 3,
+        max_rechains: int = 2,
     ) -> None:
         self._release_mm = float(release_distance_m) * 1000.0
         self._release_m = float(release_distance_m)
@@ -311,7 +429,18 @@ class PersonStopHold:
         self._z_margin = float(plausible_margin_m)
         self._area_factor = max(1.0, float(plausible_area_factor))
         self._z_min = max(1e-3, float(plausible_min_range_m))
+        self._split_merge = bool(split_merge)
+        self._split_iou = float(split_union_iou)
+        self._walkup = bool(walkup_rechain)
+        self._walkup_polls_needed = max(1, int(walkup_polls))
+        self._max_rechains = max(0, int(max_rechains))
         # Hold state (all scalars + one chain).
+        self._split_merges = 0
+        self._rechains = 0
+        self._walkup_streak = 0
+        self._walkup_away = 0
+        self._walkup_armed = False
+        self._animal_seen = False
         self._active = False
         self._reason = ""
         self._evidence = 0
@@ -345,6 +474,11 @@ class PersonStopHold:
             beyond_streak=c.beyond_streak if (c is not None and self._active) else 0,
             resolved=bool(c is not None and self._active and c.resolved),
             manual_carry=self._manual_carry,
+            split_merges=self._split_merges if self._active else 0,
+            rechains=self._rechains if self._active else 0,
+            walkup_polls=self._walkup_streak if self._active else 0,
+            walkup_armed=bool(self._active and self._walkup_armed),
+            animal_seen=bool(self._active and self._animal_seen),
         )
 
     def seen_beyond(self, det) -> bool:
@@ -365,7 +499,7 @@ class PersonStopHold:
         group = "person" if name == "person" else "animal"
         bb = _bbox(getattr(det, "bbox", None))
         if bb is None:
-            return _Box(det, group, None, 0.0, True, None, False)
+            return _Box(det, group, None, 0.0, True, None, False, None, (det,))
         x1, y1, x2, y2 = bb
         cx = (x1 + x2) / 2.0
         area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
@@ -374,7 +508,52 @@ class PersonStopHold:
         ok = getattr(det, "depth_status", "ok") == "ok"
         trusted = (z if (ok and not clipped and z is not None and z > 0.0) else None)
         beyond = trusted is not None and trusted >= self._release_m
-        return _Box(det, group, cx, area, clipped, trusted, beyond)
+        return _Box(det, group, cx, area, clipped, trusted, beyond, bb, (det,))
+
+    def _split_pair(self, c: _Chain, cands: list, now: float) -> _Box | None:
+        """Two candidates that are one person split by YOLO, as one box.
+
+        None unless every condition in the module docstring ("Split merge")
+        holds. The merged box has no trusted range and is never seen-beyond.
+        """
+        if not self._split_merge or len(cands) != 2 or not self._chain_present:
+            return None
+        if self._split_merges >= self.SPLIT_MAX_PER_HOLD:
+            return None
+        ref = c.single_bbox
+        if ref is None:
+            return None
+        a, b = sorted(cands, key=lambda k: k.bbox[0] if k.bbox else 0.0)
+        if a.bbox is None or b.bbox is None:
+            return None
+        if a.group != "person" or b.group != "person":
+            return None
+        for k in (a, b):
+            if k.bbox[1] > self.SPLIT_TOP or k.bbox[3] < self.SPLIT_BOTTOM:
+                return None
+        # Side by side: b starts right of a's start and ends right of a's end,
+        # each by the offset; neither box contains the other.
+        if b.bbox[0] - a.bbox[0] < self.SPLIT_MIN_OFFSET:
+            return None
+        if b.bbox[2] - a.bbox[2] < self.SPLIT_MIN_OFFSET:
+            return None
+        if b.bbox[0] > a.bbox[2] + self.SPLIT_MAX_GAP:
+            return None
+        chain_w = ref[2] - ref[0]
+        if chain_w <= 0.0:
+            return None
+        if (a.bbox[2] - a.bbox[0]) + (b.bbox[2] - b.bbox[0]) > self.SPLIT_MAX_WIDTH_SUM * chain_w:
+            return None
+        union = (a.bbox[0], min(a.bbox[1], b.bbox[1]), b.bbox[2], max(a.bbox[3], b.bbox[3]))
+        if box_iou(union, ref) < self._split_iou:
+            return None
+        cx = (union[0] + union[2]) / 2.0
+        area = max(0.0, union[2] - union[0]) * max(0.0, union[3] - union[1])
+        clipped = union[0] < self._edge_margin or union[2] > 1.0 - self._edge_margin
+        merged = _Box(None, "person", cx, area, clipped, None, False, union, (a.det, b.det))
+        if abs(cx - c.cx) > self._gate or not self._plausible(c, merged, now):
+            return None
+        return merged
 
     def _reach(self, dt: float) -> float:
         """How far the range can change in ``dt`` seconds."""
@@ -434,16 +613,28 @@ class PersonStopHold:
             area_ref=b.area, area_ref_ts=seen_ts, area_exact=not b.clipped,
             beyond_streak=1 if b.beyond else 0,
             resolved=(1 if b.beyond else 0) >= self._resolve_polls,
+            bbox=b.bbox,
+            single_bbox=b.bbox,
         )
 
     def _continue(self, c: _Chain, b: _Box, now: float) -> None:
         c.cx = b.cx
         c.last_seen = now
         c.seed = False
-        if b.z is not None:
-            c.z_ref, c.z_ref_ts, c.z_trusted = b.z, now, True
-        if not b.clipped:
-            c.area_ref, c.area_ref_ts, c.area_exact = b.area, now, True
+        c.bbox = b.bbox
+        if len(b.dets) > 1:
+            # A split merge: the object is still the one at the nose. Keep
+            # the range reference and restart its clock, so the next trusted
+            # range must sit next to the last single-box reading; a clock left
+            # running would let a false-far single box in after ~0.25 s
+            # (Grok 397260b7). The area reference stays the single box's.
+            c.z_ref_ts = now
+        else:
+            c.single_bbox = b.bbox
+            if b.z is not None:
+                c.z_ref, c.z_ref_ts, c.z_trusted = b.z, now, True
+            if not b.clipped:
+                c.area_ref, c.area_ref_ts, c.area_exact = b.area, now, True
         c.beyond_streak = c.beyond_streak + 1 if b.beyond else 0
         c.resolved = c.beyond_streak >= self._resolve_polls
 
@@ -464,6 +655,12 @@ class PersonStopHold:
         self._other_prev = False
         self._manual_carry = False
         self._engaged_in_manual = False
+        self._split_merges = 0
+        self._rechains = 0
+        self._walkup_streak = 0
+        self._walkup_away = 0
+        self._walkup_armed = False
+        self._animal_seen = False
 
     def _engage(self, reason: str, box: _Box | None, seen_ts: float, seed: bool,
                 in_manual_mode: bool) -> None:
@@ -475,6 +672,14 @@ class PersonStopHold:
         self._other_prev = False
         self._manual_carry = False
         self._engaged_in_manual = in_manual_mode
+        self._split_merges = 0
+        self._rechains = 0
+        self._walkup_streak = 0
+        self._walkup_away = 0
+        self._walkup_armed = False
+        # The engage box counts (a carry-in seed included): an animal that
+        # forced the stop poisons the walk-up for this hold.
+        self._animal_seen = box is not None and box.group != "person"
         self._chain = self._new_chain(box, seen_ts, seed) if box is not None else None
         self._chain_present = False
         if self._chain is None:
@@ -504,6 +709,7 @@ class PersonStopHold:
         operator_release: bool = False,
         autonomous: bool = True,
         forward_neutral: bool = False,
+        follow_me: bool = False,
     ) -> bool:
         """Advance one depth poll. Returns True while the hold is applied.
 
@@ -517,6 +723,8 @@ class PersonStopHold:
         before the override (inf when rejected). ``autonomous``: FOLLOW_ME or
         WAYPOINT_NAV. ``forward_neutral``: MANUAL and no drive command for
         the neutral hold time (``NeutralTimer``; False when unknown).
+        ``follow_me``: the mode is FOLLOW_ME (the only mode with the walk-up
+        re-chain; False when unknown).
         """
         stop_dets = [d for d in (detections or ())
                      if getattr(d, "safety_tier", "") == "stop"]
@@ -566,6 +774,11 @@ class PersonStopHold:
             return True
 
         boxes = [self._parse(d) for d in stop_dets]
+        if any(b.group != "person" for b in boxes):
+            self._animal_seen = True
+        # Operator-only before this poll's checks: a latch made on this poll
+        # does not count toward arming the walk-up.
+        was_operator_only = self._operator_only
         c = self._chain
         cont: _Box | None = None
         if engaged_now:
@@ -590,7 +803,12 @@ class PersonStopHold:
                 if len(cands) == 1:
                     cont = cands[0]
                 elif len(cands) > 1:
-                    self._latch("ambiguous")
+                    merged = self._split_pair(c, cands, now)
+                    if merged is not None:
+                        cont = merged
+                        self._split_merges += 1
+                    else:
+                        self._latch("ambiguous")
             if cont is not None:
                 self._continue(c, cont, now)
             else:
@@ -600,7 +818,7 @@ class PersonStopHold:
                     self._latch("lost")
         self._chain_present = cont is not None
 
-        others = [b for b in boxes if b is not cont]
+        others = [b for b in boxes if not _covers(cont, b.det)]
         other_unresolved = any(not b.beyond for b in others)
         if other_unresolved and self._other_prev:
             self._latch("second_object")
@@ -609,8 +827,59 @@ class PersonStopHold:
             b.beyond and abs(b.cx - c.cx) <= self._gate for b in others
         ):
             self._latch("impostor_in_gate")
-        if any(cont is None or d is not cont.det for d in trigger_dets):
+        if any(not _covers(cont, d) for d in trigger_dets):
             self._latch("second_trigger")
+
+        # Walk-up re-chain (module docstring): FOLLOW_ME, operator-only, no
+        # animal in this hold, and one person who NEWLY comes up to the
+        # robot's nose alone. Arming: after the latch, walkup_polls fresh
+        # polls in a row with no arrival (nobody at the nose). Only then do
+        # arrivals count, walkup_polls in a row. A box already at the nose
+        # when the other object vanished never walked up (Grok 397260b7).
+        if self._operator_only and was_operator_only:
+            lone = boxes[0] if len(boxes) == 1 else None
+            arrived = (
+                lone is not None
+                and lone.group == "person"
+                and lone.cx is not None
+                and not lone.clipped
+                and not lone.beyond
+                and (lone.z is None or lone.z <= self._stop_radius_m)
+                and any(d is lone.det for d in trigger_dets)
+            )
+            eligible = (
+                follow_me and autonomous
+                and self._walkup
+                and not self._animal_seen
+                and self._rechains < self._max_rechains
+            )
+            if not self._walkup_armed:
+                self._walkup_away = 0 if arrived else self._walkup_away + 1
+                if self._walkup_away >= self._walkup_polls_needed:
+                    self._walkup_armed = True
+                self._walkup_streak = 0
+            elif eligible:
+                self._walkup_streak = self._walkup_streak + 1 if arrived else 0
+                if self._walkup_streak >= self._walkup_polls_needed:
+                    self._chain = self._new_chain(lone, now, False)
+                    c = self._chain
+                    cont = lone
+                    self._chain_present = True
+                    self._operator_only = False
+                    self._operator_only_reason = ""
+                    self._other_prev = False
+                    self._evidence = 0
+                    self._walkup_streak = 0
+                    self._walkup_away = 0
+                    self._walkup_armed = False
+                    self._rechains += 1
+                    self._reason = "walkup"
+            else:
+                self._walkup_streak = 0
+        else:
+            self._walkup_streak = 0
+            self._walkup_away = 0
+            self._walkup_armed = False
 
         # _num drops NaN and inf: the reader passes inf only for a rejected
         # corridor, and an unmeasured corridor is never clear.
