@@ -3044,6 +3044,13 @@ class OakWebViewer:
                     command_sink=FileCommandSink(),
                     rc_state_provider=make_recorder_rc_state_provider(self._recorder),
                 )
+                # The /drive E-STOP latch ends FOLLOW_ME / WAYPOINT_NAV and
+                # refuses them while it stands, checked by the controller on
+                # every tick (2026-11-28): in those modes the controller ignores
+                # the phone's override bytes, so the latch alone stopped neither.
+                set_getter = getattr(self._controller, "set_operator_estop_getter", None)
+                if callable(set_getter):
+                    set_getter(self._session_estopped)
                 register_teleop(
                     app, self._teleop_session,
                     token=os.environ.get("WALL_E_TELEOP_TOKEN", ""),

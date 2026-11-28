@@ -187,6 +187,8 @@ class Controller:
         self._rc_no_signal_monitor = RcNoSignalMonitor()
         # True while CH1 or CH2 has no signal and both tracks read neutral.
         self._rc_tracks_forced_neutral = False
+        # Was a fresh phone override present last tick (_ramp_after_phone_override_ends).
+        self._bt_override_was_present = False
         # FOLLOW_ME was on at the last check (_track_follow_me_exit).
         self._follow_me_was_on = False
         # Monotonic start of the current armed-idle stretch. None when this
@@ -260,6 +262,12 @@ class Controller:
         self._vision_fresh_cache: dict | None = None
         self._vision_getter_fail_logged = False
         self._vision_stale_episode_logged = False
+        # Operator e-stop latch of the /drive phone session (2026-11-28).
+        # None = no phone session (unit tests, web viewer off): no gate.
+        # While it reads True, FOLLOW_ME / WAYPOINT_NAV are refused and left
+        # on every tick; a getter that raises reads as latched (fail closed).
+        self._operator_estop_getter = None
+        self._operator_estop_fail_logged = False
         # Reason of the live-detections floor on the last obstacle tick
         # (_detections_floor_reason), for one journal line per change.
         self._det_floor_reason: Optional[str] = None
@@ -442,6 +450,65 @@ class Controller:
         stored but ignored, same as unset.
         """
         self._vision_freshness_getter = fn
+
+    def set_operator_estop_getter(self, fn) -> None:
+        """Register the /drive session's e-stop latch (``fn() -> bool``).
+
+        In FOLLOW_ME and WAYPOINT_NAV the controller ignores the phone's
+        override bytes, so the phone E-STOP needs this gate to stop them
+        (2026-11-28). A non-callable is stored but ignored, same as unset.
+        """
+        self._operator_estop_getter = fn
+
+    def _operator_estop_latched(self) -> bool:
+        fn = self._operator_estop_getter
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            if not self._operator_estop_fail_logged:
+                _logger.exception("operator e-stop getter failed; treating it as latched")
+                self._operator_estop_fail_logged = True
+            return True
+
+    def _leave_autonomy_on_operator_estop(self, telemetry: dict, mono_now: float) -> None:
+        """Drop FOLLOW_ME / WAYPOINT_NAV on this tick while the phone E-STOP is latched.
+
+        Checked every tick before any command is computed, so a start that
+        raced the latch (it passed a route's latch check just before the
+        E-STOP), a ch4 edge or a gesture cannot run under it. Same stop as
+        the pack-guard exit: mode MANUAL and the slew pinned at neutral
+        (_hold_slew_at_neutral), so the autonomous motion stops at once and
+        a held stick then ramps up from neutral at the MANUAL rates (never a
+        jump). FOLLOW_ME's exit sets the ch4 latch. Nothing resumes by
+        itself: the starts are refused until the latch is cleared, and the
+        operator restarts the mode by hand.
+        """
+        if self._mode not in ("FOLLOW_ME", "WAYPOINT_NAV"):
+            return
+        if not self._operator_estop_latched():
+            return
+        left_mode = self._mode
+        self._mode = "MANUAL"
+        self._hold_slew_at_neutral(mono_now)
+        if left_mode == "FOLLOW_ME":
+            self._safety_state.set_follow_me_active(False)
+            self._mark_follow_me_ended()
+            if self._follow_me is not None:
+                self._follow_me.stop_recorder()
+                reset = getattr(self._follow_me, "reset_tracking", None)
+                if callable(reset):
+                    reset()
+            if self._gesture is not None:
+                self._gesture.notify_external_deactivation()
+            telemetry["follow_me_exit_reason"] = "phone_estop"
+        else:
+            self._wp_align_since = None
+            self._wp_align_index = None
+            telemetry["waypoint_nav_exit_reason"] = "phone_estop"
+        _logger.warning("%s stopped: phone E-STOP latched; restart the mode by hand "
+                        "after clearing it", left_mode)
 
     def set_hand_data(self, data: HandData | None) -> None:
         """Feed latest hand landmark data from OakDepthReader."""
@@ -801,6 +868,9 @@ class Controller:
             and self._safety_state.is_armed
             and self._follow_me_target_present()
         ):
+            if self._operator_estop_latched():
+                _logger.warning("FOLLOW_ME start refused: phone E-STOP latched")
+                return False
             block, _ = self._pack_guard_autonomy_block()
             if block is not None:
                 _logger.warning("FOLLOW_ME start refused: pack guard %s", block)
@@ -935,6 +1005,8 @@ class Controller:
         nav = self._waypoint_nav
         if nav is None:
             return "waypoint_nav_unavailable"
+        if self._operator_estop_latched():
+            return "phone_estop"
         block, _ = self._pack_guard_autonomy_block()
         if block is not None:
             return "pack_guard"
@@ -2085,6 +2157,34 @@ class Controller:
         ):
             self._hold_slew_at_neutral(mono_now)
 
+    def _ramp_after_phone_override_ends(self, mono_now: float, bt_override_bytes) -> None:
+        """No snap when the phone override goes stale under a held RC stick.
+
+        A fresh neutral phone override takes the slew bypass, which marks
+        the slew "no motion seen" (_slew_seen_non_neutral False). When the
+        override then goes stale, the RC sticks take over, and
+        snap_first_command would pass a held stick in one tick. That is the
+        case after a phone E-STOP: it writes one last neutral, fresh for
+        0.6 s, and the phone E-STOP also ends FOLLOW_ME / WAYPOINT_NAV with
+        the slew pinned at neutral (Grok 9176eb9e, 2026-11-28). So on the
+        tick the override ends, armed in MANUAL with the slew output at
+        neutral, pin the slew at neutral: the held stick ramps at the MANUAL
+        rates. If the output is still moving it has seen motion and already
+        ramps from there. Same rule as _ramp_after_track_signal_returns;
+        the first command after a re-arm is not touched (Kevin's ruling).
+        """
+        was_present = self._bt_override_was_present
+        self._bt_override_was_present = bt_override_bytes is not None
+        if (
+            was_present
+            and bt_override_bytes is None
+            and self._safety_state.is_armed
+            and self._mode == "MANUAL"
+            and self._slew_last_left == CENTER_OUTPUT_VALUE
+            and self._slew_last_right == CENTER_OUTPUT_VALUE
+        ):
+            self._hold_slew_at_neutral(mono_now)
+
     def _sticks_within_auto_disarm_deadband(self, rc: RCInputs) -> bool:
         deadband = self._auto_disarm_stick_deadband_us()
         return (
@@ -2468,6 +2568,11 @@ class Controller:
         rc_no_signal_events = self._log_rc_no_signal(rc, mono_now)
         rc, tracks_forced = self._rc_with_neutral_tracks(rc)
         self._ramp_after_track_signal_returns(tracks_forced, mono_now, bt_override_bytes)
+        # Keep this BEFORE update_safety: on a re-arm tick it still sees the
+        # robot disarmed and does not hold, so the first command after a
+        # re-arm is untouched (Kevin's ruling; a live /drive override can be
+        # present across a disarm, so the ordering is what protects it).
+        self._ramp_after_phone_override_ends(mono_now, bt_override_bytes)
 
         # Auto-disarm before update_safety so this tick's DISARMED handling
         # (motor stop, relay off, slew reset, follow-me exit) still runs.
@@ -2651,6 +2756,10 @@ class Controller:
                     gesture_event = None  # cannot activate
                     gesture_status["event"] = None
                     gesture_status["event_reason"] = "blocked_pack_guard"
+                elif self._operator_estop_latched():
+                    gesture_event = None  # cannot activate
+                    gesture_status["event"] = None
+                    gesture_status["event_reason"] = "blocked_phone_estop"
                 else:
                     self._mode = "FOLLOW_ME"
                     self._safety_state.set_follow_me_active(True)
@@ -2669,6 +2778,9 @@ class Controller:
             self._relay.set_armed(False)
             self._shutdown.schedule_shutdown(delay_seconds=5.0)
 
+        # A latched phone E-STOP leaves FOLLOW_ME / WAYPOINT_NAV first, before
+        # any command is computed (2026-11-28).
+        self._leave_autonomy_on_operator_estop(telemetry, mono_now)
         # Stale vision leaves FOLLOW_ME before any command is computed, so
         # this tick takes the MANUAL (stick) path.
         self._leave_follow_me_if_vision_stale(telemetry, mono_now)
