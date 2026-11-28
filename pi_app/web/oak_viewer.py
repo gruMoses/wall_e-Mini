@@ -2711,6 +2711,35 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
 
     # -- /drive app status (read-only, 2026-11-28) ---------------------------
 
+    def _follow_refusal():
+        """Last refused RC FOLLOW_ME start (controller), or None. Never raises."""
+        fn = getattr(controller, "get_follow_me_refusal", None) if controller is not None else None
+        if not callable(fn):
+            return None
+        try:
+            r = fn()
+        except Exception:
+            return None
+        return r if isinstance(r, dict) else None
+
+    def _stop_hold_brief():
+        """Person stop hold, the fields the phone shows, or None. Never raises."""
+        fn = getattr(oak_reader, "get_person_stop_hold", None) if oak_reader is not None else None
+        if not callable(fn):
+            return None
+        try:
+            s = fn()
+        except Exception:
+            return None
+        if not isinstance(s, dict):
+            return None
+        return {
+            "active": bool(s.get("active")),
+            "operator_only": bool(s.get("operator_only")),
+            "operator_only_reason": s.get("operator_only_reason") or "",
+            "animal_seen": bool(s.get("animal_seen")),
+        }
+
     @app.route("/api/drive/robot")
     def api_drive_robot():
         """Small status for the /drive app's MORE panel: mode, follow-me,
@@ -2741,6 +2770,9 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                 "target_x_m": _finite_or_none(t.follow_target_x_m, 2),
             },
             "netting_mute": getattr(t, "netting_mute", None),
+            # Why FOLLOW_ME is not starting or not driving (2026-11-28).
+            "follow_refused": _follow_refusal(),
+            "stop_hold": _stop_hold_brief(),
             "gps": {
                 "fix": t.gps_fix,
                 "sats": t.gps_sats,

@@ -444,6 +444,9 @@ def build_log_obj(
         "vision_age_s": telem.get("vision_age_s"),
         "vision_stale": telem.get("vision_stale"),
         "follow_me_exit_reason": telem.get("follow_me_exit_reason"),
+        # A refused FOLLOW_ME start on this tick (no_target / vision_stale /
+        # pack_guard); the start event forces the line out (2026-11-28).
+        "follow_me_activation_blocked": telem.get("follow_me_activation_blocked"),
         "charger_inhibit": telem.get("charger_inhibit", False),
         "vesc_pack_low_latched": telem.get("vesc_pack_low_latched", False),
         # Pack-low latch detail (VescCanDriver.get_pack_guard_status): reason,

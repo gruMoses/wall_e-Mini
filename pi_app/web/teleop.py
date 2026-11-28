@@ -2418,6 +2418,19 @@ connect();
         if (nv.wp_distance_m != null) parts.push(num(nv.wp_distance_m, 1) + ' m to go');
       }
       if (robot.phone_estop_latched) parts.push('E-STOP latched');
+      /* Why it is not driving / not starting (2026-11-28). */
+      var sh = robot.stop_hold;
+      if (sh && sh.active) {
+        if (!sh.operator_only) parts.push('person stop: waits until you are past 1 m');
+        else parts.push('person stop (' + (sh.operator_only_reason || '?') + '): check around it, then flip FOLLOW_ME or the arm switch');
+      }
+      var fr = robot.follow_refused;
+      if (fr && mode !== 'FOLLOW_ME') {
+        var why = fr.reason === 'no_target' ? 'nobody in view'
+                : fr.reason === 'vision_stale' ? 'camera stale'
+                : fr.reason === 'pack_guard' ? 'battery guard' : fr.reason;
+        parts.push('start refused ' + num(fr.age_s, 0) + ' s ago: ' + why + ' (flip FOLLOW_ME off and on)');
+      }
     } else {
       parts.push('no status from the robot');
     }

@@ -268,6 +268,11 @@ class Controller:
         # on every tick; a getter that raises reads as latched (fail closed).
         self._operator_estop_getter = None
         self._operator_estop_fail_logged = False
+        # Last refused RC FOLLOW_ME start (2026-11-28): (reason, monotonic
+        # time). A refusal needs ch4 low and a new edge, and nothing told the
+        # operator: at a gate Kevin held ch4 up for 3 min with the start
+        # refused (nobody in view at the flip). Journal line + phone panel.
+        self._follow_me_refusal: Optional[tuple] = None
         # Reason of the live-detections floor on the last obstacle tick
         # (_detections_floor_reason), for one journal line per change.
         self._det_floor_reason: Optional[str] = None
@@ -823,6 +828,28 @@ class Controller:
             stuck_i,
         )
         self._vision_stale_episode_logged = True
+
+    # A refusal shows on the phone for this long after the flip.
+    FOLLOW_ME_REFUSAL_SHOW_S = 30.0
+
+    def _note_follow_me_refusal(self, reason: str, mono_now: float) -> None:
+        self._follow_me_refusal = (str(reason), float(mono_now))
+
+    def get_follow_me_refusal(self, mono_now: Optional[float] = None) -> Optional[dict]:
+        """The last refused RC FOLLOW_ME start, if it is recent.
+
+        ``{"reason": "no_target" | "vision_stale" | "pack_guard", "age_s"}``,
+        or None when there is none in the last FOLLOW_ME_REFUSAL_SHOW_S or
+        FOLLOW_ME has started since. Read-only; safe from any thread.
+        """
+        r = self._follow_me_refusal
+        if r is None or self._mode == "FOLLOW_ME":
+            return None
+        now = time.monotonic() if mono_now is None else float(mono_now)
+        age = now - r[1]
+        if age < 0.0 or age > self.FOLLOW_ME_REFUSAL_SHOW_S:
+            return None
+        return {"reason": r[0], "age_s": round(age, 1)}
 
     def _mark_follow_me_ended(self) -> None:
         """Every FOLLOW_ME exit sets the ch4 latch (Kevin, 2026-11-13).
@@ -2704,6 +2731,7 @@ class Controller:
                     # needs ch4 held low and a new edge (Kevin, 2026-11-13).
                     self._mark_follow_me_ended()
                     telemetry["follow_me_activation_blocked"] = "pack_guard"
+                    self._note_follow_me_refusal("pack_guard", mono_now)
                     _logger.warning(
                         "FOLLOW_ME start refused: pack guard %s", self._pack_guard_block
                     )
@@ -2719,9 +2747,16 @@ class Controller:
                     self._safety_state.set_follow_me_active(False)
                     self._mark_follow_me_ended()
                     if self._vision_is_stale():
-                        telemetry["follow_me_activation_blocked"] = "vision_stale"
+                        why = "vision_stale"
                     else:
-                        telemetry["follow_me_activation_blocked"] = "no_target"
+                        why = "no_target"
+                    telemetry["follow_me_activation_blocked"] = why
+                    self._note_follow_me_refusal(why, mono_now)
+                    _logger.warning(
+                        "FOLLOW_ME start refused: %s; flip FOLLOW_ME off and on "
+                        "with the person in front of the robot",
+                        "camera stream stale" if why == "vision_stale" else "no person in view",
+                    )
             elif ev in (SafetyEvent.FOLLOW_ME_EXITED, SafetyEvent.EMERGENCY_TRIGGERED):
                 if self._follow_me is not None:
                     self._follow_me.stop_recorder()
@@ -2771,6 +2806,11 @@ class Controller:
                     self._mark_follow_me_ended()
                     if self._follow_me is not None:
                         self._follow_me.stop_recorder()
+
+        # A start (RC, web or gesture) ends the refusal note, so an old
+        # "start refused" does not reappear on the phone after the next exit.
+        if self._mode == "FOLLOW_ME":
+            self._follow_me_refusal = None
 
         # Emergency triggered: stop motors, disarm, schedule shutdown
         if any(e is SafetyEvent.EMERGENCY_TRIGGERED for e in events):
