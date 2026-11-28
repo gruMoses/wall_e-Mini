@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -653,6 +654,38 @@ TELEOP_TOKEN_ENV = "WALL_E_TELEOP_TOKEN"
 DEFAULT_TOKEN_PATH = "~/.config/wall_e/teleop_token"
 
 
+_TOKEN_IN_QUERY = re.compile(r"""([?&]token=)[^&\s"']+""", re.IGNORECASE)
+
+
+class RedactTokenFilter(logging.Filter):
+    """Keep the drive token out of the journal (2026-11-28).
+
+    The browser has to send the token as ``?token=`` (a WebSocket cannot set
+    headers), and werkzeug's access log writes the full request line, so
+    every phone connect put the token in the wall-e journal in plain text.
+    This rewrites ``token=<value>`` to ``token=REDACTED`` in the formatted
+    message. It never drops a record.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        if "token=" in msg.lower():
+            record.msg = _TOKEN_IN_QUERY.sub(r"\1REDACTED", msg)
+            record.args = ()
+        return True
+
+
+def install_token_redaction(logger_names: Tuple[str, ...] = ("werkzeug",)) -> None:
+    """Attach RedactTokenFilter to the access loggers, once each."""
+    for name in logger_names:
+        lg = logging.getLogger(name)
+        if not any(isinstance(f, RedactTokenFilter) for f in lg.filters):
+            lg.addFilter(RedactTokenFilter())
+
+
 def resolve_teleop_token(
     explicit: Optional[str] = None,
     *,
@@ -743,6 +776,7 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
     # legacy oak_viewer call) defers to env/file resolution; a non-empty string
     # is an explicit override.
     token = resolve_teleop_token(token, token_path=token_path)
+    install_token_redaction()
 
     bp = Blueprint("teleop", __name__)
 
