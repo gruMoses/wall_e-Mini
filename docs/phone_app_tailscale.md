@@ -25,6 +25,17 @@ The drive page (`/drive`) already has an app manifest (name "WALL-E Drive", stan
 3. Menu (three dots), then "Install app" (or "Add to Home screen", then "Install").
 4. The first start asks for the drive token one time, because a new address has its own storage. It is the same token as before. It is in `/home/pi/.config/wall_e/teleop_token` on the robot. Never put it in the URL of the home-screen icon.
 
+## The MORE panel (2026-11-28)
+
+MORE (top left of the drive page) replaces the stick with the everyday controls, so the drive session, HOLD TO ARM and the E-STOP stay live underneath. Opening it releases a held stick and sends neutral; the stick ignores touches while it is open. DRIVE closes it.
+
+- Follow-me: status, HOLD TO START (0.8 s hold; needs the robot armed and a person in view), STOP. During a waypoint run, STOP WAYPOINT RUN. With no fresh status both stops show.
+- Netting mute, charger (HOLD 50 %, CHARGE FULL, PLUG ON, PLUG OFF, CLEAR FAULT), GPS / RTK status.
+- Pages: Waypoints, Map, Calibrate, Dashboard, Debug. Opening one ends the drive session (the phone disarms).
+- The MODE chip in the header shows MANUAL, FOLLOW or NAV.
+- The E-STOP also ends FOLLOW_ME and a waypoint run, and refuses both (and a ch4 or gesture start) until it is cleared. It needs the RC ch3 cycle, then two taps.
+- Status comes from `GET /api/drive/robot` (read-only, no SSE slot). Follow-me starts and stops send `{"on": true|false}` to `/api/follow_me`, so a stale screen never turns a stop into a start.
+
 CAUTION: Tailscale makes the drive page reachable from anywhere on the tailnet, also off the home network. MANUAL assumes that the operator sees the robot (he stops it by letting go of the stick). Drive only with the robot in sight.
 
 ## Undo

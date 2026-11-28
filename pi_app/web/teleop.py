@@ -1521,6 +1521,40 @@ button{cursor:pointer;font-family:inherit;}
   0%,100%{box-shadow:0 0 0 3px var(--red),0 4px 22px var(--red-md);}
   50%{box-shadow:0 0 0 7px var(--red),0 6px 32px var(--red-md);}
 }
+/* ---- MORE panel (2026-11-28): replaces the stick zone while open; the ARM
+   row and the E-STOP stay below it, live. ---- */
+.appnav button.more-tab{
+  flex:1;font:800 10px/1 inherit;letter-spacing:.12em;color:var(--blue);
+  border:1px solid var(--blue-bd);border-radius:var(--r-chip);
+  background:var(--blue-lo);padding:7px 4px;
+}
+body.more-open .appnav button.more-tab{background:var(--blue);color:#fff;}
+.more{display:none;flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;
+  padding:8px 12px 4px;flex-direction:column;gap:8px;font-weight:600;}
+body.more-open .more{display:flex;}
+body.more-open .sticks,body.more-open .spd-seg{display:none;}
+.mcard{background:var(--s1);border:1px solid var(--bd);border-radius:var(--r-panel);padding:10px;}
+.mcard h3{margin:0 0 7px;font:800 10px/1 inherit;letter-spacing:.12em;color:var(--t2);
+  display:flex;align-items:center;gap:6px;}
+.mcard h3 .mb{margin-left:auto;font-size:9px;padding:3px 6px;border-radius:var(--r-chip);
+  border:1px solid var(--bd);color:var(--t2);letter-spacing:.06em;}
+.mcard h3 .mb.ok{border-color:var(--green);color:var(--green);}
+.mcard h3 .mb.warn{border-color:var(--amber);color:var(--amber);}
+.mcard h3 .mb.bad{border-color:var(--red);color:var(--red);}
+.mline{font-size:12px;line-height:1.35;color:var(--text);font-weight:600;}
+.mhint{font-size:11px;line-height:1.35;color:var(--t2);font-weight:500;margin-top:6px;min-height:1em;}
+.mbtns{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;}
+.mbtn{border:1px solid var(--bd);border-radius:var(--r-seg);background:var(--s2);color:var(--text);
+  font:800 11px/1 inherit;letter-spacing:.08em;padding:12px 6px;position:relative;overflow:hidden;}
+.mbtn.wide{grid-column:1/-1;}
+.mbtn.sel{border-color:var(--blue);background:var(--blue-lo);color:var(--blue);}
+.mbtn.stop{border-color:var(--red);background:var(--red-lo);color:var(--red);}
+.mbtn.go{border-color:var(--green);color:var(--green);}
+.mbtn:disabled{opacity:.35;}
+.mbtn .hold{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--green-md);}
+.mlinks{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;}
+.mlinks a{text-align:center;text-decoration:none;font:800 10px/1 inherit;letter-spacing:.1em;color:var(--t2);
+  border:1px solid var(--bd);border-radius:var(--r-chip);background:var(--s2);padding:10px 4px;}
 /* ---- landscape compact ---- */
 @media(orientation:landscape)and(max-height:480px){
   .hud{padding:5px 14px;}
@@ -1555,9 +1589,10 @@ button{cursor:pointer;font-family:inherit;}
 
 <!-- App navigation (links only; leaving /drive ends the session as before) -->
 <nav class="appnav" id="appnav">
-  <a href="/">HOME</a>
+  <button type="button" class="more-tab" id="more-tab">MORE</button>
   <a href="/navigate">NAVIGATE</a>
   <a href="/map">MAP</a>
+  <a href="/">DASHBOARD</a>
 </nav>
 
 <!-- HUD — link status + CAM toggle in header, compact chip rows below -->
@@ -1577,6 +1612,7 @@ button{cursor:pointer;font-family:inherit;}
     <span class="chip" id="c-cap">CAP &mdash;</span>
     <span class="chip" id="c-dm">DM &mdash;</span>
     <span class="chip" id="c-rc">RC &mdash;</span>
+    <span class="chip" id="c-mode">MODE &mdash;</span>
   </div>
 </div>
 
@@ -1585,6 +1621,55 @@ button{cursor:pointer;font-family:inherit;}
   <div class="cam-img-wrap" id="cam-wrap" style="display:none">
     <img id="cam-img" alt="camera feed">
     <span class="cam-hint" id="cam-hint"></span>
+  </div>
+</div>
+
+<!-- MORE panel (2026-11-28): everyday controls without leaving /drive, so the
+     drive session, ARM and E-STOP stay live. Replaces the stick zone while open. -->
+<div class="more" id="more">
+  <div class="mcard">
+    <h3>FOLLOW-ME <span class="mb" id="m-fm-badge">&mdash;</span></h3>
+    <div class="mline" id="m-fm-line">&hellip;</div>
+    <div class="mbtns">
+      <button type="button" class="mbtn wide go" id="m-fm-start"><span class="hold" id="m-fm-hold"></span><span id="m-fm-start-l">HOLD TO START FOLLOW-ME</span></button>
+      <button type="button" class="mbtn wide stop" id="m-fm-stop" style="display:none">STOP FOLLOW-ME</button>
+      <button type="button" class="mbtn wide stop" id="m-nav-stop" style="display:none">STOP WAYPOINT RUN</button>
+    </div>
+    <div class="mhint" id="m-fm-hint">Needs the robot armed and a person in view. The E-STOP below also ends follow-me and waypoint runs.</div>
+  </div>
+  <div class="mcard">
+    <h3>NETTING MUTE <span class="mb" id="m-net-badge">&mdash;</span></h3>
+    <div class="mbtns">
+      <button type="button" class="mbtn wide" id="m-net-btn">NETTING LOADED: MUTE CORRIDOR</button>
+    </div>
+    <div class="mhint" id="m-net-hint">Netting over the lens, armed, MANUAL. Drops by itself when the corridor sees past it, on a person or animal, on disarm or after 15 min. The 0.8 m stop stays on.</div>
+  </div>
+  <div class="mcard">
+    <h3>CHARGER <span class="mb" id="m-ch-badge">&mdash;</span></h3>
+    <div class="mline" id="m-ch-line">&hellip;</div>
+    <div class="mbtns">
+      <button type="button" class="mbtn" data-cm="hold">HOLD 50 %</button>
+      <button type="button" class="mbtn" data-cm="full">CHARGE FULL</button>
+      <button type="button" class="mbtn" data-cm="on">PLUG ON</button>
+      <button type="button" class="mbtn" data-cm="off">PLUG OFF</button>
+      <button type="button" class="mbtn wide stop" id="m-ch-clear" style="display:none">CLEAR FAULT</button>
+    </div>
+    <div class="mhint" id="m-ch-hint">Hold keeps the pack near 50 % by rested cell voltage. Charge Full fills it once and returns to Hold after the next drive.</div>
+  </div>
+  <div class="mcard">
+    <h3>GPS / RTK <span class="mb" id="m-gps-badge">&mdash;</span></h3>
+    <div class="mline" id="m-gps-line">&hellip;</div>
+  </div>
+  <div class="mcard">
+    <h3>PAGES</h3>
+    <div class="mlinks">
+      <a href="/navigate">WAYPOINTS</a>
+      <a href="/map">MAP</a>
+      <a href="/calibrate">CALIBRATE</a>
+      <a href="/">DASHBOARD</a>
+      <a href="/debug">DEBUG</a>
+    </div>
+    <div class="mhint">Opening a page ends this drive session (the phone disarms). Use Back, or the Drive link on that page, to return.</div>
   </div>
 </div>
 
@@ -1981,8 +2066,20 @@ function bindStick(padId, knobId) {
     paintGauges();
   }
 
+  /* MORE panel (2026-11-28): opening it releases a held stick at once, and
+     the pad ignores input while the panel is open, so a finger left on the
+     stick cannot keep a command running under the panel. */
+  window.__stickRelease = function() {
+    if (ptr !== null) { try { pad.releasePointerCapture(ptr); } catch(_) {} }
+    ptr = null;
+    stickX = stickY = 0; leftV = rightV = 0;
+    spring();
+  };
+  function moreOpen() { return document.body.classList.contains('more-open'); }
+
   pad.addEventListener('pointerdown', function(e) {
     e.preventDefault();
+    if (moreOpen()) return;
     pad.setPointerCapture(e.pointerId);
     ptr = e.pointerId;
     knob.classList.add('drag');
@@ -1993,6 +2090,7 @@ function bindStick(padId, knobId) {
   });
   pad.addEventListener('pointermove', function(e) {
     if (ptr !== e.pointerId) return;
+    if (moreOpen()) { window.__stickRelease(); return; }
     var xy = calcXY(e);
     stickX = xy[0]; stickY = xy[1];
     applyArcadeMix();
@@ -2210,6 +2308,250 @@ function updateCamFromStatus(s) {
 
 /* ---- start ---- */
 connect();
+</script>
+<script>
+/* MORE panel (2026-11-28): read-only polls of /api/drive/robot and
+   /api/charger, and operator POSTs to the same routes the dashboard uses.
+   It never writes drive commands itself: opening the panel only releases the
+   stick and sends one neutral, through the page's own functions. */
+(function () {
+  'use strict';
+  var HOLD_MS = 800;
+  var bodyEl = document.body;
+  var isOpen = false;
+  var robot = null, robotOkAt = 0, charger = null, tickN = 0;
+
+  function $(id) { return document.getElementById(id); }
+  function badge(el, text, cls) { el.textContent = text; el.className = 'mb' + (cls ? ' ' + cls : ''); }
+  function num(v, d) { return (v == null || !isFinite(v)) ? null : Number(v).toFixed(d); }
+  function post(url, obj) {
+    return fetch(url, {method: 'POST', cache: 'no-store',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify(obj || {})})
+      .then(function (r) {
+        return r.json().catch(function () { return {}; })
+          .then(function (d) { d = d || {}; d.__ok = r.ok; return d; });
+      });
+  }
+  function replyText(d) {
+    var why = d.reason || d.error || d.action || '';
+    return (d.__ok && d.ok !== false ? 'OK' : 'Refused') + (why ? ': ' + why : '');
+  }
+
+  /* ---- open / close ---- */
+  function setOpen(v) {
+    isOpen = !!v;
+    if (isOpen) {
+      if (window.__stickRelease) window.__stickRelease();
+      if (typeof sendNeutral === 'function') sendNeutral();
+    }
+    bodyEl.classList.toggle('more-open', isOpen);
+    $('more-tab').textContent = isOpen ? 'DRIVE' : 'MORE';
+    if (isOpen) { pollRobot(); pollCharger(); }
+  }
+  $('more-tab').addEventListener('click', function () { setOpen(!isOpen); });
+
+  /* ---- robot status ---- */
+  function renderRobot() {
+    var chip = $('c-mode');
+    var stale = !robot || !robot.available || (performance.now() - robotOkAt) > 4000
+                || (robot.age_s != null && robot.age_s > 3);
+    var mode = robot && robot.mode;
+    if (stale) {
+      chip.textContent = 'MODE ?'; chip.className = 'chip warn';
+    } else if (mode === 'FOLLOW_ME') {
+      chip.textContent = 'FOLLOW'; chip.className = 'chip warn';
+    } else if (mode === 'WAYPOINT_NAV') {
+      chip.textContent = 'NAV'; chip.className = 'chip warn';
+    } else {
+      chip.textContent = mode || 'MODE —'; chip.className = 'chip';
+    }
+    if (!isOpen) return;
+
+    var fm = (robot && robot.follow) || {};
+    var n = fm.num_persons || 0;
+    if (stale) badge($('m-fm-badge'), 'NO STATUS', 'warn');
+    else if (mode === 'FOLLOW_ME') badge($('m-fm-badge'), fm.tracking ? 'FOLLOWING' : 'ACTIVE', 'ok');
+    else if (mode === 'WAYPOINT_NAV') badge($('m-fm-badge'), 'WAYPOINT RUN', 'warn');
+    else badge($('m-fm-badge'), n ? (fm.tracking ? 'TARGET' : n + ' PERSON' + (n > 1 ? 'S' : '')) : 'NO PERSON', '');
+    var parts = [];
+    if (robot && robot.available) {
+      parts.push(mode || '?');
+      parts.push(robot.is_armed ? 'armed' : 'disarmed');
+      if (fm.target_z_m != null) parts.push('target ' + num(fm.target_z_m, 1) + ' m');
+      if (mode === 'WAYPOINT_NAV' && robot.nav) {
+        var nv = robot.nav;
+        if (nv.wp_index != null && nv.wp_total != null) parts.push('waypoint ' + (nv.wp_index + 1) + '/' + nv.wp_total + (nv.wp_name ? ' ' + nv.wp_name : ''));
+        if (nv.wp_distance_m != null) parts.push(num(nv.wp_distance_m, 1) + ' m to go');
+      }
+      if (robot.phone_estop_latched) parts.push('E-STOP latched');
+    } else {
+      parts.push('no status from the robot');
+    }
+    $('m-fm-line').textContent = parts.join(' · ');
+
+    /* Stops are always safe to send (a stop for a mode that is not running is
+       a no-op), so with no fresh status both stops show. */
+    var start = $('m-fm-start'), stop = $('m-fm-stop'), navStop = $('m-nav-stop');
+    start.style.display = (mode === 'FOLLOW_ME' || mode === 'WAYPOINT_NAV') ? 'none' : '';
+    stop.style.display = (stale || mode === 'FOLLOW_ME') ? '' : 'none';
+    navStop.style.display = (stale || mode === 'WAYPOINT_NAV') ? '' : 'none';
+    if (!fmHolding) {
+      var block = stale ? 'NO STATUS' : robot.phone_estop_latched ? 'CLEAR E-STOP FIRST'
+                : !robot.is_armed ? 'ARM FIRST' : null;
+      start.disabled = !!block;
+      $('m-fm-start-l').textContent = block || 'HOLD TO START FOLLOW-ME';
+    }
+
+    var nm = robot && robot.netting_mute;
+    var on = !!(nm && (nm.engaged || nm.active));
+    if (on) badge($('m-net-badge'), 'ACTIVE ' + Math.round(nm.since_s || 0) + ' s', 'bad');
+    else if (nm && nm.refusal) badge($('m-net-badge'), 'refused: ' + nm.refusal, 'warn');
+    else if (nm && nm.drop_reason) badge($('m-net-badge'), 'off (' + nm.drop_reason + ')', '');
+    else badge($('m-net-badge'), 'off', '');
+    var nb = $('m-net-btn');
+    nb.dataset.on = on ? '1' : '0';
+    nb.textContent = on ? 'NETTING OFF: RESTORE CORRIDOR' : 'NETTING LOADED: MUTE CORRIDOR';
+    nb.classList.toggle('stop', on);
+
+    var g = (robot && robot.gps) || {};
+    var st = g.fix === 4 ? ['RTK FIXED', 'ok'] : g.fix === 5 ? ['RTK FLOAT', 'warn']
+           : (g.fix != null && g.fix >= 1) ? ['GPS ONLY', 'warn'] : ['NO FIX', 'bad'];
+    badge($('m-gps-badge'), st[0], st[1]);
+    var gl = [];
+    if (g.sats != null) gl.push(g.sats + ' satellites');
+    gl.push(g.diff_age_s != null && g.diff_age_s > 0 ? 'corrections ' + num(g.diff_age_s, 1) + ' s old' : 'no corrections');
+    if (g.hdop != null) gl.push('HDOP ' + num(g.hdop, 1));
+    $('m-gps-line').textContent = gl.join(' · ');
+  }
+  function pollRobot() {
+    fetch('/api/drive/robot', {cache: 'no-store'})
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) { if (d) { robot = d; robotOkAt = performance.now(); } renderRobot(); })
+      .catch(function () { renderRobot(); });
+  }
+
+  /* ---- follow-me: hold to start, tap to stop ---- */
+  var fmHolding = false, fmTmr = null, fmRaf = null, fmT0 = 0;
+  var startBtn = $('m-fm-start'), holdBar = $('m-fm-hold');
+  function fmCancel() {
+    fmHolding = false;
+    if (fmTmr) { clearTimeout(fmTmr); fmTmr = null; }
+    if (fmRaf) { cancelAnimationFrame(fmRaf); fmRaf = null; }
+    holdBar.style.width = '0';
+    renderRobot();
+  }
+  function fmAnim() {
+    holdBar.style.width = Math.min(100, 100 * (performance.now() - fmT0) / HOLD_MS).toFixed(0) + '%';
+    fmRaf = requestAnimationFrame(fmAnim);
+  }
+  startBtn.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    if (startBtn.disabled || fmHolding) return;
+    fmHolding = true; fmT0 = performance.now();
+    $('m-fm-start-l').textContent = 'HOLD…';
+    fmRaf = requestAnimationFrame(fmAnim);
+    fmTmr = setTimeout(function () {
+      fmTmr = null;
+      if (fmRaf) { cancelAnimationFrame(fmRaf); fmRaf = null; }
+      holdBar.style.width = '100%';
+      $('m-fm-start-l').textContent = 'STARTING…';
+      if (navigator.vibrate) navigator.vibrate([25, 15, 25]);
+      post('/api/follow_me', {on: true})
+        .then(function (d) { $('m-fm-hint').textContent = replyText(d); })
+        .catch(function (err) { $('m-fm-hint').textContent = 'Error: ' + err; })
+        .then(function () { fmCancel(); pollRobot(); });
+    }, HOLD_MS);
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (ev) {
+    startBtn.addEventListener(ev, function () { if (fmTmr) fmCancel(); });
+  });
+  /* E-STOP cancels a follow-me hold still in progress (the server also
+     refuses the start under the latch, and the controller leaves it). */
+  $('estop').addEventListener('pointerdown', function () { if (fmTmr) fmCancel(); });
+  $('m-fm-stop').addEventListener('click', function () {
+    post('/api/follow_me', {on: false})
+      .then(function (d) { $('m-fm-hint').textContent = replyText(d); })
+      .catch(function (err) { $('m-fm-hint').textContent = 'Error: ' + err; })
+      .then(pollRobot);
+  });
+  $('m-nav-stop').addEventListener('click', function () {
+    post('/api/nav/stop', {})
+      .then(function (d) { $('m-fm-hint').textContent = replyText(d); })
+      .catch(function (err) { $('m-fm-hint').textContent = 'Error: ' + err; })
+      .then(pollRobot);
+  });
+
+  /* ---- netting mute (explicit on/off, never a blind toggle) ---- */
+  $('m-net-btn').addEventListener('click', function () {
+    var b = $('m-net-btn');
+    b.disabled = true;
+    post('/api/manual/netting_mute', {on: b.dataset.on !== '1'})
+      .then(function (d) { $('m-net-hint').textContent = replyText(d); })
+      .catch(function (err) { $('m-net-hint').textContent = 'Error: ' + err; })
+      .then(function () { setTimeout(function () { b.disabled = false; }, 500); pollRobot(); });
+  });
+
+  /* ---- charger ---- */
+  var MODE_LABEL = {hold: 'HOLD 50 %', full: 'CHARGE FULL', on: 'PLUG ON (manual)', off: 'PLUG OFF (manual)'};
+  function renderCharger() {
+    var d = charger;
+    if (!d || d.available === false) {
+      badge($('m-ch-badge'), 'N/A', 'warn');
+      $('m-ch-line').textContent = (d && d.reason) || 'charger plug not available';
+      return;
+    }
+    if (d.fault) badge($('m-ch-badge'), 'FAULT', 'bad');
+    else if (d.plug_on == null) badge($('m-ch-badge'), 'PLUG ?', 'warn');
+    else badge($('m-ch-badge'), d.plug_on ? 'PLUG ON' : 'PLUG OFF', d.plug_on ? 'ok' : '');
+    var l = [MODE_LABEL[d.mode] || d.mode];
+    if (d.pack_v != null) l.push(num(d.pack_v, 1) + ' V' + (d.pack_a != null ? ' ' + num(d.pack_a, 1) + ' A' : ''));
+    if (d.soc_by_voltage != null) l.push('≈' + Math.round(d.soc_by_voltage) + ' %');
+    if (d.reason) l.push(d.reason);
+    $('m-ch-line').textContent = l.join(' · ');
+    document.querySelectorAll('[data-cm]').forEach(function (b) { b.classList.toggle('sel', b.dataset.cm === d.mode); });
+    $('m-ch-clear').style.display = d.fault ? '' : 'none';
+    if (d.alerts && d.alerts.length) {
+      $('m-ch-hint').textContent = 'Alert: ' + d.alerts.map(function (a) {
+        return typeof a === 'string' ? a : (a.text || a.message || a.kind || JSON.stringify(a));
+      }).join('; ');
+    }
+  }
+  function pollCharger() {
+    fetch('/api/charger', {cache: 'no-store'})
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d) return;
+        charger = d; renderCharger();
+        if (d.soc_by_voltage != null && isFinite(d.soc_by_voltage)) {
+          window.__battPct = ' · ≈' + Math.round(d.soc_by_voltage) + '%';
+        }
+      })
+      .catch(function () {});
+  }
+  document.querySelectorAll('[data-cm]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      post('/api/charger/mode', {mode: b.dataset.cm})
+        .then(function (d) { $('m-ch-hint').textContent = replyText(d); })
+        .catch(function (err) { $('m-ch-hint').textContent = 'Error: ' + err; })
+        .then(function () { setTimeout(pollCharger, 1500); });
+    });
+  });
+  $('m-ch-clear').addEventListener('click', function () {
+    post('/api/charger/clear_fault', {})
+      .then(function (d) { $('m-ch-hint').textContent = replyText(d); })
+      .catch(function (err) { $('m-ch-hint').textContent = 'Error: ' + err; })
+      .then(function () { setTimeout(pollCharger, 1500); });
+  });
+
+  /* ---- polling: robot 1 s open / 2 s closed (the MODE chip), charger 3 s open ---- */
+  setInterval(function () {
+    if (document.hidden) return;
+    tickN++;
+    if (isOpen || tickN % 2 === 0) pollRobot(); else renderRobot();
+    if (isOpen && tickN % 3 === 0) pollCharger();
+  }, 1000);
+  pollRobot();
+})();
 </script>
 <script>
 /* Battery percentage: read-only poll of the dashboard API; never touches the drive loop. */

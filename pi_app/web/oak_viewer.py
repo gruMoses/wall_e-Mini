@@ -672,6 +672,7 @@ function drawRadar(detections, targetX, targetZ, tracking, mode) {
 sse.onmessage = function(e) {
   const d = JSON.parse(e.data);
   document.getElementById('t-mode').textContent = d.mode || '—';
+  window.__dashMode = d.mode;
   const dist = d.obstacle_distance_m;
   document.getElementById('t-dist').textContent = dist != null ? dist.toFixed(2) + 'm' : '—';
   const scl = d.throttle_scale;
@@ -969,7 +970,11 @@ function updateNettingBadge(d) {
 function toggleFollowMe() {
   const btn = document.getElementById('follow-btn');
   btn.disabled = true;
-  fetch('/api/follow_me', {method: 'POST'})
+  /* Explicit intent from the shown mode: a stale view makes a tap a no-op,
+     never the opposite action (2026-11-28). */
+  fetch('/api/follow_me', {method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({on: window.__dashMode !== 'FOLLOW_ME'})})
     .then(r => r.json())
     .then(d => {
       if (d.error) { document.getElementById('follow-hint').textContent = d.error; }
@@ -2656,26 +2661,101 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
 
     @app.route("/api/follow_me", methods=["POST"])
     def api_follow_me_toggle():
+        """Start or stop FOLLOW_ME.
+
+        JSON {"on": true|false} states the intent (the /drive page and the
+        dashboard send it): a stop never starts FOLLOW_ME, and a start never
+        stops it, whatever the shown mode was when the button was tapped. No
+        body keeps the old toggle. A stop is never refused (not even under the
+        /drive e-stop latch); a start needs MANUAL and no latched e-stop.
+        """
         if controller is None:
             return Response(json.dumps({"error": "no controller"}), status=503,
                             content_type="application/json")
-        if _teleop_estopped():
-            return Response(
-                json.dumps({"error": "teleop session e-stop latched", "mode": "MANUAL"}),
-                status=409, content_type="application/json")
+        payload = request.get_json(silent=True)
+        want = payload.get("on") if isinstance(payload, dict) else None
+        if want is not None and not isinstance(want, bool):
+            return Response(json.dumps({"error": 'JSON body {"on": true|false} required'}),
+                            status=400, content_type="application/json")
         t = recorder.get_latest_telemetry() if recorder is not None else None
         mode = t.mode if t else "MANUAL"
-        if mode == "FOLLOW_ME":
-            controller.deactivate_follow_me()
-            return Response(json.dumps({"mode": "MANUAL", "action": "deactivated"}),
-                            content_type="application/json")
-        else:
-            ok = controller.activate_follow_me()
-            if ok:
-                return Response(json.dumps({"mode": "FOLLOW_ME", "action": "activated"}),
+        live_mode = getattr(controller, "_mode", None)
+        if isinstance(live_mode, str):
+            mode = live_mode  # the controller's own mode, not a recorder snapshot
+        if want is None:
+            want = mode != "FOLLOW_ME"
+        if not want:
+            if mode == "FOLLOW_ME":
+                controller.deactivate_follow_me()
+                return Response(json.dumps({"mode": "MANUAL", "action": "deactivated"}),
                                 content_type="application/json")
-            return Response(json.dumps({"error": "must be armed with target present", "mode": mode}),
-                            status=400, content_type="application/json")
+            return Response(json.dumps({"mode": mode, "action": "none"}),
+                            content_type="application/json")
+        if mode == "FOLLOW_ME":
+            return Response(json.dumps({"mode": mode, "action": "none"}),
+                            content_type="application/json")
+        if _teleop_estopped():
+            return Response(
+                json.dumps({"error": "teleop session e-stop latched", "mode": mode}),
+                status=409, content_type="application/json")
+        if mode != "MANUAL":
+            return Response(
+                json.dumps({"error": "stop %s first" % mode, "mode": mode}),
+                status=409, content_type="application/json")
+        ok = controller.activate_follow_me()
+        if ok:
+            return Response(json.dumps({"mode": "FOLLOW_ME", "action": "activated"}),
+                            content_type="application/json")
+        return Response(json.dumps({"error": "must be armed with target present", "mode": mode}),
+                        status=400, content_type="application/json")
+
+    # -- /drive app status (read-only, 2026-11-28) ---------------------------
+
+    @app.route("/api/drive/robot")
+    def api_drive_robot():
+        """Small status for the /drive app's MORE panel: mode, follow-me,
+        netting mute, GPS/RTK, waypoint run. Read-only; no SSE slot used."""
+        t = recorder.get_latest_telemetry() if recorder is not None else None
+        if t is None:
+            return Response(json.dumps({"available": False}), content_type="application/json")
+        ts = getattr(t, "timestamp", None)
+        age = None
+        if isinstance(ts, (int, float)):
+            age = _finite_or_none(max(0.0, time.time() - float(ts)), 1)
+        mode = t.mode
+        live_mode = getattr(controller, "_mode", None) if controller is not None else None
+        if isinstance(live_mode, str):
+            mode = live_mode  # the controller's own mode; the snapshot can lag a tick
+        body = {
+            "available": True,
+            "age_s": age,
+            "mode": mode,
+            "is_armed": bool(t.is_armed),
+            "emergency_active": getattr(t, "emergency_active", None),
+            "charger_inhibit": getattr(t, "charger_inhibit", None),
+            "phone_estop_latched": _teleop_estopped(),
+            "follow": {
+                "tracking": bool(t.follow_tracking),
+                "num_persons": len(t.person_detections or []),
+                "target_z_m": _finite_or_none(t.follow_target_z_m, 2),
+                "target_x_m": _finite_or_none(t.follow_target_x_m, 2),
+            },
+            "netting_mute": getattr(t, "netting_mute", None),
+            "gps": {
+                "fix": t.gps_fix,
+                "sats": t.gps_sats,
+                "hdop": _finite_or_none(t.gps_hdop, 2),
+                "diff_age_s": _finite_or_none(t.gps_diff_age_s, 2),
+            },
+            "nav": {
+                "state": getattr(t, "nav_state", None),
+                "wp_index": getattr(t, "wp_index", None),
+                "wp_total": getattr(t, "wp_total", None),
+                "wp_name": getattr(t, "wp_name", None),
+                "wp_distance_m": _finite_or_none(getattr(t, "wp_distance_m", None), 1),
+            },
+        }
+        return Response(json.dumps(body), content_type="application/json")
 
     @app.route("/api/manual/netting_mute", methods=["POST"])
     def api_netting_mute():
