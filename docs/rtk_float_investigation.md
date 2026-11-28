@@ -178,6 +178,25 @@ Same spot outside, robot disarmed except for the drive. The TinySA whip lay righ
 
 So `max_usb_speed = "HIGH"` stays. USB 3 (wanted for VIO, which costs a third of the depth frame rate on USB 2) would need a fix and then this same A/B before the cap moves: rover satellites, fix quality and correction age on USB 2, then USB 3, then USB 2 again. Candidates: a shielded USB 3 cable with ferrites at both ends, a shield over the OAK's hub and connector, and the GNSS and LoRa antennas farther from the hub (under 30 cm now).
 
+### 2.3f Where the USB 3 noise comes out (2026-11-28 morning)
+
+Same spot outside, robot disarmed, the old camera cable (no hub: the OAK is on a Pi USB 3 port; Kevin needs about 6 ft for a new cable, not bought yet, no ferrites yet). Kevin held the TinySA whip about 2 cm from four spots for 45-60 s each, first on USB 2, then on USB 3 (cap SUPER on the Pi only, under `.deploy_hold`; on at 10:51:53, back to `HIGH` at 11:42:45). Logger `sniff.py`: one row every 2-2.5 s, the median of one 600-1000 MHz sweep (400 points) per band, and the median of one 914.5-915.5 MHz sweep. Data: `/home/tiny/sweeps/sniff_20261128_1047.csv`. Medians in dBm:
+
+| Spot | 900-975 MHz, USB 2 | USB 3 | Rise | 915 MHz floor, USB 2 | USB 3 | Rise |
+|---|---|---|---|---|---|---|
+| Camera, at the USB-C plug | -106.9 | -98.4 | **+8.5** | -124.2 | -115.2 | **+9.0** |
+| Middle of the cable | -106.4 | -99.2 | **+7.2** | -123.7 | -116.3 | **+7.4** |
+| Pi, at the USB-A plug | -96.4 | -94.7 | +1.7 | -113.8 | -110.4 | +3.4 |
+| Over the GNSS antenna | -106.9 | -101.4 | +5.5 | -123.8 | -116.7 | +7.1 |
+
+Rover: on USB 2 before the switch, 29 satellites median (27-30), RTK fixed on 60 of 92 lines, corrections 1 s old. On USB 3, 19 satellites after one minute, then 14 median (10-21) and q2 with no corrections on 592 of 593 lines for 50 min. Back on USB 2: float with 1 s corrections at once, 22-24 satellites in the first minute and rising.
+
+1. The extra USB 3 noise comes out at the camera end and along the cable, not at the Pi. The Pi end is the loudest spot on both speeds (its own noise, about 10 dB above the rest at 915 MHz), but USB 3 adds only 2-3 dB there, against 7-9 dB at the camera and on the cable.
+2. Camera and cable differ by about 1-2 dB, which is inside the error of a hand-held whip. So this test cannot say whether the camera's board or the cable and its plug radiate. The spot that would separate them (the camera body on the side away from the plug) was not done.
+3. Next, when the new cable and the ferrites arrive: the same walk plus the body spot, then the outdoor USB 2 / USB 3 / USB 2 test of 2.3e. A better cable and ferrites help only if the cable and plug are the source. If the body spot reads as loud as the plug, the camera itself radiates, and the remedy is distance or a shield between the camera and the antennas.
+
+The TinySA Pi lost power at 10:44:40 when the kit was moved (the battery-bank lead). It rebooted and the logger was restarted at 10:47:36. The camera spot on USB 2 was taken after that.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
