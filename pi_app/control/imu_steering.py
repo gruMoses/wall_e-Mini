@@ -28,6 +28,11 @@ logger = logging.getLogger(__name__)
 # A dead IMU is retried this often instead of staying dead for the session.
 IMU_RECOVERY_RETRY_S = 5.0
 
+# Longest step one update() adds to the MANUAL capture wait
+# (ImuSteeringConfig.manual_capture_max_wait_s). The controller's dt spans
+# the whole time since the last update, e.g. a FOLLOW_ME session.
+CAPTURE_WAIT_MAX_STEP_S = 0.1
+
 
 @runtime_checkable
 class ImuReaderLike(Protocol):
@@ -174,6 +179,17 @@ class ImuSteeringCompensator:
         # Stale-heading episodes (2026-11-06: the OAK IMU stream stopped for
         # 38.8 h and the hold kept steering from the frozen heading).
         self._stale_episodes: int = 0
+        # MANUAL: a target capture that waits for the rotation to stop
+        # (config manual_capture_max_yaw_rate_dps). None = no capture is
+        # waiting; otherwise the seconds waited so far. Control thread only.
+        # While a capture waits, target_heading_deg is still the OLD target
+        # (from before the turn) and must never reach the PID: every path
+        # that ends the wait either captures the current heading or is
+        # followed by a capture before the next PID tick.
+        self._capture_pending_s: Optional[float] = None
+        # Direction of the rotation the wait started on (+1 / -1). A yaw
+        # rate of the other sign means that rotation has stopped.
+        self._capture_wait_sign: float = 0.0
 
         # Initialize IMU if provided
         if self.imu_reader is not None:
@@ -253,7 +269,12 @@ class ImuSteeringCompensator:
             return False
 
 
-    def update(self, steering_input: float, dt: float) -> Optional[float]:
+    def update(
+        self,
+        steering_input: float,
+        dt: float,
+        defer_capture_while_rotating: bool = False,
+    ) -> Optional[float]:
         """
         Update IMU state and compute steering compensation.
 
@@ -261,6 +282,13 @@ class ImuSteeringCompensator:
             steering_input: Current steering input from RC/BT (-1.0 to 1.0, 0.0 = neutral)
             dt: Time delta in seconds since the previous update.
                 Must be positive; non-positive values skip compensation.
+            defer_capture_while_rotating: MANUAL passes True. A return to
+                neutral while the robot still rotates faster than
+                ``manual_capture_max_yaw_rate_dps`` does not capture the
+                target yet: the hold gives yaw-rate damping only until the
+                rotation has stopped (or ``manual_capture_max_wait_s`` has
+                passed), then captures. False (WAYPOINT_NAV, every other
+                caller): the capture is immediate, as it always was.
 
         Returns:
             Steering correction in byte units (-max_correction to +max_correction),
@@ -289,6 +317,18 @@ class ImuSteeringCompensator:
                     # Reset error counter after a successful read
                     self.state.error_count = 0
             
+            defer = bool(defer_capture_while_rotating)
+            if not defer and self._capture_pending_s is not None:
+                # Only MANUAL defers. A wait left over from MANUAL (mode
+                # change during the coast) ends here WITH a capture: the
+                # target is still the heading from before the turn, and a
+                # PID tick on it would be a pull of up to max_correction
+                # (Grok review db9763a5, 2026-11-30). WAYPOINT_NAV DRIVE
+                # never comes here with a wait: set_target_heading, which
+                # it calls first in the tick, has already ended it.
+                with self.lock:
+                    self._capture_target(False)
+
             # Determine neutral vs active steering with hysteresis
             neutral_enter = getattr(self.config, 'steering_neutral_enter', 0.10)
             neutral_exit = getattr(self.config, 'steering_neutral_exit', 0.10)
@@ -306,6 +346,10 @@ class ImuSteeringCompensator:
                 with self.lock:
                     self.state.integral_error = 0.0
                 self._neutral_since = None
+            if not is_neutral:
+                # The operator steers: a waiting capture is dropped. The
+                # next return to neutral asks again.
+                self._capture_pending_s = None
 
             # On entering neutral, capture timestamp and optionally dwell before locking target
             if is_neutral and not was_neutral:
@@ -313,8 +357,7 @@ class ImuSteeringCompensator:
                 dwell = getattr(self.config, 'neutral_dwell_s', 0.0)
                 if dwell <= 0.0:
                     with self.lock:
-                        self.state.target_heading_deg = self.state.heading_deg
-                        self.state.integral_error = 0.0
+                        self._capture_target(defer)
 
             self.state.last_steering_input = steering_input
 
@@ -322,6 +365,10 @@ class ImuSteeringCompensator:
             # correction from it is a constant push that nothing can null,
             # up to max_correction. Return none; _note_sample_age re-captures
             # the target when fresh samples resume.
+            # A waiting capture stays waiting through a stale episode (short
+            # drops come every few seconds): the stale -> fresh edge
+            # re-captures the target, and the wait then goes on until the
+            # rotation has stopped.
             if self.state.heading_stale:
                 with self.lock:
                     self._last_pid = {k: 0.0 for k in self._last_pid}
@@ -334,11 +381,26 @@ class ImuSteeringCompensator:
                 if dwell > 0.0 and self._neutral_since is not None:
                     if (time.monotonic() - self._neutral_since) >= dwell:
                         with self.lock:
-                            self.state.target_heading_deg = self.state.heading_deg
-                            self.state.integral_error = 0.0
+                            self._capture_target(defer)
                         self._neutral_since = None
+                # A capture that waits for the rotation to stop: until then
+                # no target exists, so the hold gives yaw-rate damping only.
+                rate_only = False
+                if self._capture_pending_s is not None:
+                    # One late tick must not use up the whole wait.
+                    self._capture_pending_s += min(dt, CAPTURE_WAIT_MAX_STEP_S)
+                    max_wait = float(getattr(self.config, 'manual_capture_max_wait_s', 1.0))
+                    with self.lock:
+                        if (
+                            not self._still_rotating()
+                            or self._rotation_reversed()
+                            or self._capture_pending_s >= max_wait
+                        ):
+                            self._capture_target(False)
+                        else:
+                            rate_only = True
                 with self.lock:
-                    correction = self._compute_heading_hold_correction(dt)
+                    correction = self._compute_heading_hold_correction(dt, rate_only=rate_only)
                 # Honor optional config inversion for steering output
                 if correction is not None and getattr(self.config, 'invert_output', False):
                     correction = -correction
@@ -362,8 +424,70 @@ class ImuSteeringCompensator:
                 )
             return None
     
-    def _compute_heading_hold_correction(self, dt: float) -> float:
-        """Compute PID-based heading hold correction."""
+    def _still_rotating(self) -> bool:
+        """True when the yaw rate is above the MANUAL capture limit.
+
+        A limit of 0 (or less) switches the wait off. A yaw rate that is
+        not a finite number never counts as rotating (capture at once).
+        """
+        limit = float(getattr(self.config, 'manual_capture_max_yaw_rate_dps', 0.0))
+        if limit <= 0.0:
+            return False
+        try:
+            rate = abs(float(self.state.yaw_rate_dps))
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(rate) and rate > limit
+
+    def _rotation_reversed(self) -> bool:
+        """True when the yaw rate has the opposite sign to the rotation the
+        wait started on: that rotation has stopped, whatever the rate is
+        now. The damping then never works against a reversed rotation
+        without a target (Grok review db9763a5, 2026-11-30)."""
+        try:
+            rate = float(self.state.yaw_rate_dps)
+        except (TypeError, ValueError):
+            return False
+        return self._capture_wait_sign * rate < 0.0
+
+    def _capture_target(self, defer_while_rotating: bool) -> bool:
+        """Capture the hold target from the current heading, or start the
+        wait for the rotation to stop. The caller holds the lock.
+
+        Returns True when the target was captured. With
+        ``defer_while_rotating`` and the robot still rotating, nothing is
+        captured: ``update`` captures later (see ``_capture_pending_s``). A
+        wait that already runs keeps its elapsed time. A stale heading
+        (frozen, yaw rate reported as 0) says nothing about the rotation,
+        so it starts the wait too; the stale -> fresh edge sets the target.
+        """
+        if defer_while_rotating and (self.state.heading_stale or self._still_rotating()):
+            if self._capture_pending_s is None:
+                self._capture_pending_s = 0.0
+                rate = self.state.yaw_rate_dps
+                self._capture_wait_sign = 1.0 if rate > 0 else (-1.0 if rate < 0 else 0.0)
+                # Nothing of the old target's integral survives the wait.
+                self.state.integral_error = 0.0
+            return False
+        self.state.target_heading_deg = self.state.heading_deg
+        self.state.integral_error = 0.0
+        self._capture_pending_s = None
+        self._capture_wait_sign = 0.0
+        return True
+
+    @property
+    def capture_pending(self) -> bool:
+        """True while a MANUAL target capture waits for the rotation to stop."""
+        return self._capture_pending_s is not None
+
+    def _compute_heading_hold_correction(self, dt: float, rate_only: bool = False) -> float:
+        """Compute PID-based heading hold correction.
+
+        ``rate_only``: the target is not captured yet (the robot still
+        rotates after a turn). The heading error counts as zero and the
+        integral is not touched, so only the yaw-rate damping (the D-term)
+        is left. It opposes the rotation; it never drives toward a heading.
+        """
         assert self.lock.locked()
         with self.lock:
             # Compute heading error (normalized to [-180, 180])
@@ -372,10 +496,12 @@ class ImuSteeringCompensator:
                 error_deg -= 360
             while error_deg < -180:
                 error_deg += 360
-            
+            if rate_only:
+                error_deg = 0.0
+
             # Integral term (with anti-windup) -- update only when not saturated
             # to prevent integral windup during output clamping.
-            if not self._last_saturated:
+            if not self._last_saturated and not rate_only:
                 self.state.integral_error += error_deg * dt
             self.state.integral_error = max(-self.config.max_integral,
                                          min(self.config.max_integral, self.state.integral_error))
@@ -390,7 +516,7 @@ class ImuSteeringCompensator:
             p_term = self.config.kp * p_error
 
             # Integral term
-            i_term = self.config.ki * self.state.integral_error
+            i_term = 0.0 if rate_only else self.config.ki * self.state.integral_error
             
             # Derivative term (yaw rate damping). Optional EMA filter is disabled by default.
             d_yaw = self.state.yaw_rate_dps
@@ -411,7 +537,11 @@ class ImuSteeringCompensator:
             correction = max(-max_corr, min(max_corr, raw))
 
             # Update saturation flag for next iteration's anti-windup
-            self._last_saturated = (correction != raw) or (abs(raw) >= max_corr)
+            # Rate-only ticks have no integral to protect; the first tick
+            # after the capture integrates normally.
+            self._last_saturated = (not rate_only) and (
+                (correction != raw) or (abs(raw) >= max_corr)
+            )
 
             # Store last PID components for debugging/telemetry
             self._last_pid = {
@@ -484,6 +614,8 @@ class ImuSteeringCompensator:
         if stale and not was_stale:
             self._stale_episodes += 1
         elif was_stale and not stale:
+            # A capture that waits (MANUAL, rotation not stopped) keeps
+            # waiting; with this target it can do no harm meanwhile.
             self.state.target_heading_deg = self.state.heading_deg
         self.state.heading_stale = stale
 
@@ -542,11 +674,15 @@ class ImuSteeringCompensator:
         self._last_pid = {k: 0.0 for k in self._last_pid}
         return self.state.heading_deg
 
-    def reset_target_heading(self) -> None:
-        """Reset target heading to current heading."""
+    def reset_target_heading(self, defer_while_rotating: bool = False) -> None:
+        """Reset target heading to current heading.
+
+        ``defer_while_rotating`` (MANUAL straight-drive entry): while the
+        robot still rotates, the capture waits as in ``update``. Every
+        other caller captures at once, which also ends a waiting capture.
+        """
         with self.lock:
-            self.state.target_heading_deg = self.state.heading_deg
-            self.state.integral_error = 0.0
+            self._capture_target(bool(defer_while_rotating))
     
     def set_target_heading(self, heading_deg: float, reset_integral_jump_deg: float = 30.0) -> None:
         """Set a specific target heading.
@@ -560,5 +696,8 @@ class ImuSteeringCompensator:
             prev = self.state.target_heading_deg
             diff = ((heading_deg - prev + 180.0) % 360.0) - 180.0
             self.state.target_heading_deg = heading_deg
+            # An explicit target wins over a capture that still waits.
+            self._capture_pending_s = None
+            self._capture_wait_sign = 0.0
             if abs(diff) >= reset_integral_jump_deg:
                 self.state.integral_error = 0.0

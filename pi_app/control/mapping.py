@@ -88,17 +88,67 @@ def apply_stick_expo_pair(left: int, right: int, expo: float) -> tuple[int, int]
     near full stick it amplified a small stick difference about 2x (1.5x
     the turn at 1900/1800 us, at up to 1.6 m/s).
     """
+    return shape_stick_pair(left, right, expo, 1.0)
+
+
+# Below 0.5 the turn would get WEAKER as the sticks move further apart
+# (see shape_stick_pair), so a smaller pivot_scale is clamped to this.
+MIN_PIVOT_SCALE = 0.5
+
+
+def turn_share(xl: float, xr: float) -> float:
+    """Share of a track pair's command that is turn, in [0, 1].
+
+    0 = both tracks equal (straight), 0.5 = one track stopped, 1 = equal
+    and opposite (pivot in place). With m = the larger deflection this is
+    |xl - xr| / (2 m), because |xl + xr| / 2 + |xl - xr| / 2 = m.
+    """
+    m = max(abs(xl), abs(xr))
+    if m <= 0.0:
+        return 0.0
+    return min(1.0, abs(xl - xr) / (2.0 * m))
+
+
+def shape_stick_pair(
+    left: int, right: int, expo: float, pivot_scale: float
+) -> tuple[int, int]:
+    """
+    Stick expo and turn slow-down for a tank-drive pair, in one rounding.
+
+    Both tracks are multiplied by the same factor k * s, so the L:R ratio
+    (the turn radius) never changes; only the speed along the path does.
+
+    - k = (1 - e) + e * m**2 is the expo of apply_stick_expo_pair (m = the
+      larger track deflection).
+    - s = 1 - (1 - p) * t slows turns: t is turn_share() and p is
+      ``pivot_scale``. Straight (t = 0) is not changed, one track stopped
+      (t = 0.5) gets (1 + p) / 2, a pivot in place (t = 1) gets p.
+
+    Why (2026-11-30, Kevin: "in tight corners ... we rotate way too fast"):
+    a pivot used the whole track range, 126 deg/s measured at full opposite
+    sticks, and the expo gave no relief because a turn pushes the larger
+    stick far out, where k is close to 1.
+
+    The turn part of the output is d * s with d = |xl - xr| / 2. With m
+    fixed its slope in d is 1 - 2 (1 - p) d / m, which stays >= 0 up to a
+    pivot (d = m) only for p >= 0.5. So p is clamped to
+    [MIN_PIVOT_SCALE, 1]: more stick difference never gives less turn.
+    p = 1 is off. s <= 1 and k <= 1: the output is never larger than the
+    linear sticks, and neutral and the sign of each track do not change.
+    """
     e = min(1.0, max(0.0, float(expo)))
+    p = min(1.0, max(MIN_PIVOT_SCALE, float(pivot_scale)))
     left = clamp(int(left), MIN_OUTPUT, MAX_OUTPUT)
     right = clamp(int(right), MIN_OUTPUT, MAX_OUTPUT)
-    if e <= 0.0:
+    if e <= 0.0 and p >= 1.0:
         return left, right
     xl, xr = _deflection(left), _deflection(right)
     m = max(abs(xl), abs(xr))
     if m <= 0.0:
         return left, right
     k = (1.0 - e) + e * m * m
-    return _from_deflection(xl * k), _from_deflection(xr * k)
+    s = 1.0 - (1.0 - p) * turn_share(xl, xr)
+    return _from_deflection(xl * k * s), _from_deflection(xr * k * s)
 
 
 def map_pulse_to_byte_saturated(

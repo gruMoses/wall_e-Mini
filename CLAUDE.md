@@ -53,6 +53,8 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 - Do not restore `imu_source = "auto"` (opposite yaw-rate sign) or `oak_yaw_rate_scale` 0.46.
 - Never bypass the slew limiter on a mode exit or a stop release: a held stick would jump to the motors.
 - Never re-apply a heading target every tick in MANUAL (it dragged the robot back toward old headings, 2026-09-27).
+- Do not capture the MANUAL heading-hold target while the robot still rotates (`manual_capture_max_yaw_rate_dps`, 2026-11-30): the robot coasts on and the hold drives it back (80 of 254 engagements that day). While a capture waits, the old target must never reach the PID: every path that ends the wait captures first (Grok db9763a5, f47f7ab9).
+- `rc_map.pivot_scale` (0.5, 2026-11-30) slows RC MANUAL turns and keeps the turn radius. Below 0.5 the turn gets weaker as the sticks move apart, so it is clamped. Phone teleop is not scaled.
 - Do not move the charger hold to the BMS percentage: it undercounts the idle drain by about 16 % and the pack walks down about 20 points a day (2026-11-16). No automatic full charge either: the robot flags, Kevin taps CHARGE FULL.
 - Accepted residual risk: with the transmitter switched off, the receiver failsafe reads like switch-off on ch3, so the robot re-arms when the transmitter comes back with the switch up.
 

@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 from pi_app.control.controller import Controller, RCInputs, MotorDriver, ArmRelay, ShutdownScheduler, RC_STALE_TIMEOUT_S
-from pi_app.control.mapping import MIN_PULSE_WIDTH_US, MAX_PULSE_WIDTH_US, MAX_OUTPUT, MIN_OUTPUT, CENTER_OUTPUT_VALUE
+from pi_app.control.mapping import MIN_PULSE_WIDTH_US, MAX_PULSE_WIDTH_US, MAX_OUTPUT, MIN_OUTPUT, CENTER_OUTPUT_VALUE, shape_stick_pair
 from pi_app.control.safety import SafetyEvent, SafetyParams
 from pi_app.hardware.rtk_gps import GpsReading
 from config import config as default_config
@@ -73,7 +73,15 @@ class TestController(unittest.TestCase):
             last_update_mono_s=0.0,
         )
         cmd, events, _ = c.process(rc, now_epoch_s=0.6)
-        self.assertEqual(motor.commands[-1], (MAX_OUTPUT, MIN_OUTPUT))
+        # Full opposite sticks are a pivot: since 2026-11-30 it runs at
+        # rc_map.pivot_scale of the track speed (was the full range).
+        self.assertEqual(
+            motor.commands[-1],
+            shape_stick_pair(MAX_OUTPUT, MIN_OUTPUT,
+                             default_config.rc_map.stick_expo,
+                             default_config.rc_map.pivot_scale),
+        )
+        self.assertNotEqual(motor.commands[-1], (MAX_OUTPUT, MIN_OUTPUT))
         self.assertTrue(cmd.is_armed)
 
     def test_emergency_triggers_shutdown_and_stop(self):

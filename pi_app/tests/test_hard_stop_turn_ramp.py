@@ -15,6 +15,7 @@ more forward (or reverse) than the target. The pivot still passes (Kevin,
 """
 
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from config import ObstacleAvoidanceConfig, FollowMeConfig, config as default_config
@@ -431,10 +432,40 @@ class TestManualHardStop(unittest.TestCase):
         out, _, _, _ = h.tick(1500, 1500, dt=0.5)
         self.assertEqual(out, (C, C))
 
+    def test_rails_at_the_production_pivot_scale_give_a_half_speed_pivot(self):
+        """Sticks at the rails with the shipped pivot_scale (2026-11-30):
+        the pair is a half-speed pivot, so the 0.8 m stop leaves no forward
+        part at all. The pivot still passes, ramped, and never crosses."""
+        self.assertEqual(default_config.rc_map.pivot_scale, 0.5)
+        for sticks, want in (((2000, 1000), (190, 62)), ((1000, 2000), (62, 190))):
+            h = _Harness(self)
+            h.tick()  # arm at rest
+            h.dist = 0.0
+            prev = (C, C)
+            out = None
+            for _ in range(30):
+                out, telem, _, _ = h.tick(*sticks)
+                self.assertEqual((telem["slew_in_left"], telem["slew_in_right"]), want)
+                self.assertLessEqual(_net(out), 0, (sticks, out))
+                for p, o in zip(prev, out):
+                    self.assertFalse(_crossed(p, o))
+                    self.assertLessEqual(abs(o - C) - abs(p - C), MANUAL_STEP + 1)
+                prev = out
+            self.assertEqual(out, want)
+
     def test_rail_clip_plus_one_target_through_process(self):
         """Sticks at the rails: the 0.8 m stop gives (253, 0) or (0, 253),
         net forward +1 from the clip at 0. The output never exceeds it and
-        the pivot reaches it."""
+        the pivot reaches it.
+
+        Runs with pivot_scale 1.0 (off): at the shipped 0.5 the rails no
+        longer reach the clip (test above), but the knob can be switched
+        off, so the clip case stays covered."""
+        no_pivot_scale = replace(
+            default_config, rc_map=replace(default_config.rc_map, pivot_scale=1.0))
+        cfg_patch = patch("pi_app.control.controller.config", no_pivot_scale)
+        cfg_patch.start()
+        self.addCleanup(cfg_patch.stop)
         for sticks, want in (((2000, 1000), (253, 0)), ((1000, 2000), (0, 253))):
             h = _Harness(self)
             h.tick()  # arm at rest

@@ -13,7 +13,7 @@ _logger = logging.getLogger(__name__)
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from pi_app.control.mapping import (
-    map_pulse_to_byte, map_pulse_to_byte_saturated, apply_stick_expo_pair,
+    map_pulse_to_byte, map_pulse_to_byte_saturated, shape_stick_pair,
     CENTER_OUTPUT_VALUE, CENTER_PULSE_WIDTH_US, MAX_OUTPUT, MIN_OUTPUT,
 )
 from pi_app.control.safety import (
@@ -2870,8 +2870,9 @@ class Controller:
                 f_full = int(getattr(config.rc_map, 'forward_full_us', 1950))
                 r_full = int(getattr(config.rc_map, 'reverse_full_us', 1050))
                 expo = float(getattr(config.rc_map, 'stick_expo', 0.0))
+                pivot_scale = float(getattr(config.rc_map, 'pivot_scale', 1.0))
             except Exception:
-                f_full, r_full, expo = 1950, 1050, 0.0
+                f_full, r_full, expo, pivot_scale = 1950, 1050, 0.0, 1.0
 
             left_lin = map_pulse_to_byte_saturated(rc.ch1_us, f_full, r_full)
             right_lin = map_pulse_to_byte_saturated(rc.ch2_us, f_full, r_full)
@@ -2882,9 +2883,11 @@ class Controller:
             # 2026-09-27 review: 64-120 deg turns became 4-8 deg).
             steering_input = self._bytes_to_steering_input(left_lin, right_lin)
             rc_stick_linear = (left_lin, right_lin)
-            # Expo: gentle near the centre, full scale at the edge, turn
-            # radius unchanged (mapping.apply_stick_expo_pair).
-            left, right = apply_stick_expo_pair(left_lin, right_lin, expo)
+            # Expo: gentle near the centre, full scale at the edge. Turn
+            # slow-down: a pivot runs at pivot_scale of the track speed,
+            # straight is unchanged (2026-11-30). Both keep the turn radius
+            # (mapping.shape_stick_pair).
+            left, right = shape_stick_pair(left_lin, right_lin, expo, pivot_scale)
 
         telemetry["autonomy_source"] = autonomy_cmd.source if autonomy_cmd is not None else "MANUAL_OR_BT"
 
@@ -3000,7 +3003,9 @@ class Controller:
             # a GPS heading lock. Lock the target at straight-drive entry;
             # after that the compensator re-captures it each time the
             # steering returns to neutral, so the target is always the
-            # heading the operator last chose.
+            # heading the operator last chose. While the robot still
+            # rotates (the turn just ended), the capture waits for the
+            # rotation to stop (manual_capture_max_yaw_rate_dps, 2026-11-30).
             #
             # 2026-09-27: with the GPS offset locked, this block re-applied a
             # true-frame target, captured at straight entry, on EVERY tick.
@@ -3013,7 +3018,7 @@ class Controller:
             # A relocked offset would also have turned the robot by the
             # change. Waypoint nav sets its own true-frame target elsewhere.
             try:
-                self._imu_compensator.reset_target_heading()
+                self._imu_compensator.reset_target_heading(defer_while_rotating=True)
             except Exception:
                 pass
         # Only a MANUAL tick counts as "already straight". The straight latch
@@ -3463,7 +3468,14 @@ class Controller:
 
         try:
             dt = now_s - self._last_imu_update
-            correction = self._imu_compensator.update(steering_input, dt)
+            # MANUAL only: the hold target is not captured while the robot
+            # still rotates. WAYPOINT_NAV sets its own target every tick
+            # and keeps the full PID.
+            correction = self._imu_compensator.update(
+                steering_input,
+                dt,
+                defer_capture_while_rotating=(self._mode == "MANUAL"),
+            )
             self._last_imu_update = now_s
             
             if config.imu_steering.log_steering_corrections and correction is not None:

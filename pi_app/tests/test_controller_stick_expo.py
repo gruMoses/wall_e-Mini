@@ -40,9 +40,12 @@ ARMED_RC = RCInputs(ch1_us=1500, ch2_us=1500, ch3_us=1900, ch4_us=1000, ch5_us=1
 
 
 def _cfg(expo):
+    # pivot_scale 1.0 (off): this file tests the expo alone. The turn
+    # slow-down has its own file (test_turn_scale_20261130.py).
     no_slew = replace(default_config.slew_limiter, enabled=False)
     return replace(default_config, slew_limiter=no_slew,
-                   rc_map=replace(default_config.rc_map, stick_expo=expo))
+                   rc_map=replace(default_config.rc_map, stick_expo=expo,
+                                  pivot_scale=1.0))
 
 
 def _first_cmd(expo, ch1, ch2, bt=None):

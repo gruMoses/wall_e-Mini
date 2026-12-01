@@ -100,6 +100,22 @@ class ImuSteeringConfig:
     straight_disengage_hysteresis_s: float = 0.80
     # Steering-blend: corrections scale down as absolute steering_input grows; zero at this magnitude
     correction_zero_at_steering: float = 0.50
+    # MANUAL: do not capture the hold target while the robot still rotates
+    # (2026-11-30). The target was captured the instant the sticks evened
+    # out. After a turn the robot coasts on (10 to 15 deg from 60 deg/s),
+    # so the hold then drove it BACK to the captured heading with up to
+    # max_correction per side: a second swing the operator did not ask
+    # for. Drive of 2026-11-30: 80 of 254 hold engagements started at
+    # 20 deg/s or more (18:09:31: sticks even at 116 deg/s, the hold went
+    # straight to the 35-byte cap). Now, above this yaw rate, the capture
+    # waits; until then the hold gives only its yaw-rate damping (the
+    # D-term, which opposes the leftover rotation; no P, no I). After
+    # manual_capture_max_wait_s it captures anyway, so a robot that keeps
+    # turning with even sticks (side slope, one wheel dragging) still gets
+    # the hold. RC MANUAL only: WAYPOINT_NAV sets its own target and is
+    # not changed. 0.0 = capture at once (the old behaviour).
+    manual_capture_max_yaw_rate_dps: float = 10.0
+    manual_capture_max_wait_s: float = 1.0
     
     # Debug and logging
     log_steering_corrections: bool = False  # Enable debug logging of steering corrections
@@ -212,6 +228,20 @@ class RcMapConfig:
     # unchanged. The straight-intent and arming checks still read the raw
     # pulses. 0.0 = linear.
     stick_expo: float = 0.6
+    # Turn slow-down (2026-11-30, Kevin: "in tight corners and I'm
+    # maneuvering slowly, we rotate way too fast"). Both tracks are
+    # multiplied by s = 1 - (1 - pivot_scale) * t, with t the turn share of
+    # the stick pair (mapping.turn_share: 0 straight, 0.5 one track
+    # stopped, 1 pivot in place). The left:right ratio, and so the turn
+    # radius, is unchanged; straight driving is unchanged. At 0.5 a pivot
+    # runs at half the track speed and a one-stick turn at 0.75.
+    # Drive of 2026-11-30 (10.5 min of RC MANUAL): full opposite sticks
+    # gave 126 deg/s; the counter-rotating turns ran 22 (median) to 63
+    # (p90) deg/s, and the expo gave no relief there because the larger
+    # stick sat near 0.85 (k = 0.83). Values below 0.5 are clamped
+    # (mapping.MIN_PIVOT_SCALE): the turn would get weaker as the sticks
+    # move apart. RC MANUAL only, like the expo. 1.0 = off.
+    pivot_scale: float = 0.5
 
 
 @dataclass(frozen=True)
