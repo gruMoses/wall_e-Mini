@@ -27,7 +27,7 @@ flagged. Set up 2026-11-16. The measurements behind every number are in
 | Mode | What the plug does | Ends |
 |---|---|---|
 | `hold` (default) | On when the rested cell voltage is 3.70 V or less (about 43 %). The top-up is sized to 57 % from the pack's rest curve and counted in amp-hours: about 1 Ah, 17 min, six times a day with the main switch on. Charges start at least 30 min apart. | never |
-| `full` | On until the pack is full by voltage (54.3 V, or a cell at 4.17 V) and the charge current is under 0.3 A for 2 min. A top-up when the rested cells fall to 4.08 V. | by itself: when the cells were above 4.00 V and rest at 3.80 V or less (a drive), or 48 h after the command |
+| `full` | On until the pack is full by voltage (54.3 V, or a cell at 4.17 V) and the charge current is under 0.3 A for 2 min, or under 0.5 A after the plug has been on 5 min (the usual end: see "Other behaviour"). A top-up when the rested cells fall to 4.08 V. | by itself: when the cells were above 4.00 V and rest at 3.80 V or less (a drive), or 48 h after the command |
 | `on`, `off` | Manual. While the robot is armed, `on` follows the rules in "Armed". | never |
 
 WARNING: Do not change the hold trigger to the BMS percentage. The BMS
@@ -227,6 +227,15 @@ lead off before you arm.
   with the plug on at 53.9 V and no charge current, charger and lead in
   place (Kevin). CHARGE FULL on a pack above about 53 V can therefore do
   nothing until the pack has come down.
+- The usual end of a full charge is the no-current rule, not the 0.3 A
+  rule: the charger tapers to 0.4 A at 54.4 to 54.5 V, which is already
+  under the 0.5 A no-current level (2026-11-28: 3.6 A to 0.4 A in 22 min,
+  cells at 4.19 V). At full voltage (54.3 V, or a cell at 4.17 V) with a
+  charge current of 0 A or more, that end counts as a completed full charge
+  and sets the "days since full" date. Before 2026-12-03 it did not: none of
+  the 36 ends between 2026-11-16 and 11-30 was logged as complete (all as
+  "the charger does not start"), and the date stayed at 2026-11-16. With the lead off (-0.3 A) or
+  below full voltage it is still "the charger does not start".
 - Charge current with the plug off for 2 min (the charger is on another
   outlet, or the plug's relay is stuck): warning. The robot cannot stop that
   charge.

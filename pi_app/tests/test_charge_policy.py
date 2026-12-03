@@ -526,6 +526,45 @@ class Full(unittest.TestCase):
         d = p.decide(inp(cell=4.14, spread=6.0), REST + 330)    # no on/off cycling near the top
         self.assertIs(d.want_on, False)
 
+    def test_the_taper_seen_on_the_robot_ends_as_a_completed_full_charge(self):
+        # 2026-11-28: 3.6 A, then a taper to 0.5 A and 0.4 A at 54.4 to 54.5 V.
+        # 0.4 A is under no_current_a before it is under full_done_current_a.
+        p = settled("full")
+        self.assertIs(p.decide(inp(cell=3.75), REST).want_on, True)
+        t = REST + 10
+        self.assertIs(p.decide(inp(cell=4.10, spread=8.0, a=3.6, plug_on=True), t).want_on, True)
+        self.assertIs(p.decide(inp(cell=4.185, spread=8.0, a=1.0, plug_on=True), t + 3600).want_on, True)
+        d = p.decide(inp(cell=4.19, spread=8.0, a=0.5, plug_on=True), t + 4200)
+        self.assertIs(d.want_on, True)
+        self.assertFalse(d.full_completed)
+        d = p.decide(inp(cell=4.19, spread=8.0, a=0.4, plug_on=True), t + 4260)
+        self.assertIs(d.want_on, False)
+        self.assertTrue(d.full_completed)
+        self.assertIn("charge complete", d.reason)
+        self.assertTrue(p.topped)
+        self.assertNotIn("no_current", codes(d))
+        d = p.decide(inp(cell=4.18, spread=6.0), t + 4270)      # resting: no retry
+        self.assertIs(d.want_on, False)
+        self.assertFalse(d.full_completed)
+
+    def test_a_small_current_below_full_voltage_is_not_a_completed_charge(self):
+        p = settled("full")
+        p.decide(inp(cell=4.10, spread=6.0), REST)
+        p.decide(inp(cell=4.10, spread=6.0, a=0.4, plug_on=True), REST + 10)
+        d = p.decide(inp(cell=4.10, spread=6.0, a=0.4, plug_on=True), REST + 311)   # 53.3 V
+        self.assertIs(d.want_on, False)
+        self.assertIn("does not start", d.reason)
+        self.assertFalse(d.full_completed)
+
+    def test_the_lead_off_at_full_voltage_is_not_a_completed_charge(self):
+        p = settled("full")
+        p.decide(inp(cell=4.19, spread=8.0), REST)
+        p.decide(inp(cell=4.19, spread=8.0, a=-0.3, plug_on=True), REST + 10)
+        d = p.decide(inp(cell=4.19, spread=8.0, a=-0.3, plug_on=True), REST + 311)
+        self.assertIs(d.want_on, False)
+        self.assertIn("does not start", d.reason)
+        self.assertFalse(d.full_completed)
+
     def test_idle_drain_on_a_full_pack_is_not_a_taper(self):
         p = ChargePolicy(cfg(full_done_hold_s=0.0), "full")
         d = p.decide(inp(cell=4.19, spread=8.0, a=-0.3, plug_on=True), 0.0)   # lead off, pack full

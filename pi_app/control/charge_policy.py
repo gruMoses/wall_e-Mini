@@ -577,6 +577,16 @@ class ChargePolicy:
                 self._latch("charge_overrun", f"the full charge did not finish in {limit / 3600.0:.0f} h")
                 return False, f"FAULT: {self.fault['text']}", "fault", False
             if self._no_current(now, a, cell_mid, alerts):
+                if at_full and a >= -0.05:
+                    # The XM2703 tapers through no_current_a (0.5 A) before it
+                    # reaches full_done_current_a (0.3 A), so this rule ends
+                    # a full charge before the rule above can (on the robot,
+                    # 2026-11-16 to 11-30, none of 36 ends was "complete" and
+                    # the last full charge was never stamped). At full voltage
+                    # a small CHARGE current is the normal end. The idle load
+                    # alone (-0.3 A, lead off) is not: that case falls through.
+                    self.topped = True
+                    return False, f"full: charge complete ({cell_mid:.2f} V per cell)", "idle", True
                 if cell_mid >= cfg.full_retop_cell_v:
                     # Many chargers do not start on a pack that is nearly full.
                     # Call it the top; the top-up rule tries again lower down.

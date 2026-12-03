@@ -1520,7 +1520,9 @@ class ChargerPlugConfig:
     charge_time_margin_s: float = 600.0
 
     # full: done when the pack is full AND the current has tapered, held for
-    # full_done_hold_s; a top-up when the rested cells fall to full_retop_cell_v;
+    # full_done_hold_s, or when the no-current rule (no_current_a) ends the
+    # charge at full voltage with a charge current of 0 A or more (the usual
+    # end: the charger tapers to 0.4 A, 2026-11-28); a top-up when the rested cells fall to full_retop_cell_v;
     # back to hold once the cells were above full_seen_cell_v and rest at or
     # under full_return_cell_v (a drive).
     full_done_soc_pct: float = 100.0
