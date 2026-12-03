@@ -936,7 +936,9 @@ class TestStaleDetectionsFloor(unittest.TestCase):
 
             def tick():
                 clock["t"] += 1.0 / 30.0
-                ctrl.set_obstacle_data(0.41, 0.0, near_share=0.95)
+                # Nothing beyond the netting band (2026-11-30: the mute
+                # ignores that band only).
+                ctrl.set_obstacle_data(0.41, 0.0, near_share=0.95, beyond_band_m=float("inf"))
                 ctrl.set_detection_present(False)
                 rc = RCInputs(ch1_us=1800, ch2_us=1800, ch3_us=1900, ch4_us=1000,
                               ch5_us=1000, last_update_mono_s=clock["t"])

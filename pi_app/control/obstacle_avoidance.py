@@ -36,6 +36,8 @@ class ObstacleAvoidanceController:
         is_manual: bool = False,
         corridor_muted: bool = False,
         detections_unseen: bool = False,
+        muted_distance_m: float | None = None,
+        muted_scale_cap: float | None = None,
     ) -> float:
         """Return a throttle multiplier between 0.0 (full stop) and 1.0 (no limit).
 
@@ -58,10 +60,17 @@ class ObstacleAvoidanceController:
         ``distance_m`` <= ``stop_distance_m`` (forced upstream in the depth
         poll), so it naturally yields scale 0.0.
 
-        ``corridor_muted`` (the operator's netting mute, 2026-10-08) ignores
-        the depth corridor in MANUAL only: scale 1.0 for any corridor
-        reading. It never applies to a stale depth (blind is blind), to the
-        autonomous modes, or to the YOLO stop channel (distance 0.0 exactly).
+        ``corridor_muted`` (the operator's netting mute, 2026-10-08) applies
+        in MANUAL only. Since 2026-11-30 it ignores only the netting band:
+        the scale follows ``muted_distance_m``, the corridor reading beyond
+        netting_mute_band_m (inf = nothing there), so the open part of the
+        view still slows the robot. ``muted_distance_m`` None (not measured
+        this poll) mutes nothing: the full corridor reading is used.
+        ``muted_scale_cap`` caps the muted scale (netting_mute_partial_cap
+        while the netting covers only part of the lens; None = no cap), never
+        below the unmuted scale. It never
+        applies to a stale depth (blind is blind), to the autonomous modes,
+        or to the YOLO stop channel (distance 0.0 exactly).
         """
         if self._cfg.stale_policy == "stop":
             stale_floor = self._cfg.manual_stale_throttle_scale if is_manual else 0.0
@@ -72,19 +81,44 @@ class ObstacleAvoidanceController:
             return self._last_scale
 
         self._last_distance_m = distance_m
-        scale = self._fresh_depth_scale(distance_m, is_manual, corridor_muted)
+        scale = self._fresh_depth_scale(
+            distance_m, is_manual, corridor_muted, muted_distance_m, muted_scale_cap
+        )
         if detections_unseen:
             scale = min(scale, stale_floor)
         self._last_scale = scale
         return self._last_scale
 
     def _fresh_depth_scale(
-        self, distance_m: float, is_manual: bool, corridor_muted: bool
+        self, distance_m: float, is_manual: bool, corridor_muted: bool,
+        muted_distance_m: float | None = None, muted_scale_cap: float | None = None,
     ) -> float:
         """The scale for a fresh depth reading (body of compute_throttle_scale)."""
-        if corridor_muted and is_manual and distance_m > 0.0:
-            return 1.0
+        scale = self._distance_scale(distance_m, is_manual)
+        if corridor_muted and is_manual and distance_m > 0.0 and muted_distance_m is not None:
+            # Netting mute: judge the view beyond the netting band. Never
+            # nearer than the full corridor reading (max), so a bad far value
+            # cannot slow the robot more than the unmuted law, and NaN keeps
+            # the full reading.
+            try:
+                far = float(muted_distance_m)
+            except (TypeError, ValueError):
+                far = float("nan")
+            if not math.isnan(far):
+                muted = self._distance_scale(max(float(distance_m), far), is_manual)
+                if muted_scale_cap is not None:
+                    try:
+                        cap = float(muted_scale_cap)
+                    except (TypeError, ValueError):
+                        cap = 0.0
+                    if math.isnan(cap):
+                        cap = 0.0
+                    muted = min(muted, max(0.0, min(1.0, cap)))
+                scale = max(scale, muted)
+        return scale
 
+    def _distance_scale(self, distance_m: float, is_manual: bool) -> float:
+        """The corridor law for one distance (MANUAL curve + creep floor, or the old law)."""
         manual_curve = self._manual_curve_points() if is_manual and distance_m > 0.0 else None
         if manual_curve is not None:
             scale = self._manual_curve_scale(distance_m, *manual_curve)

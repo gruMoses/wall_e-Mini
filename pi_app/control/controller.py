@@ -248,8 +248,16 @@ class Controller:
             max_distance_m=float(getattr(_oa_cfg, "netting_mute_max_distance_m", 0.55)),
             min_near_share=float(getattr(_oa_cfg, "netting_mute_min_near_share", 0.85)),
             hold_near_share=float(getattr(_oa_cfg, "netting_mute_hold_near_share", 0.70)),
+            full_cover_share=float(getattr(_oa_cfg, "netting_mute_full_cover_share", 0.85)),
+            full_cover_hold_share=float(getattr(_oa_cfg, "netting_mute_full_cover_hold_share", 0.70)),
+            band_watch_m=float(getattr(_oa_cfg, "netting_mute_band_watch_m", 0.90)),
+            band_entry_jump_m=float(getattr(_oa_cfg, "netting_mute_band_entry_jump_m", 0.25)),
+            band_entry_confirm_s=float(getattr(_oa_cfg, "netting_mute_band_entry_confirm_s", 0.15)),
+            band_watch_memory_s=float(getattr(_oa_cfg, "netting_mute_band_watch_memory_s", 1.0)),
         )
+        self._netting_partial_cap = float(getattr(_oa_cfg, "netting_mute_partial_cap", 0.60))
         self._obstacle_near_share: float | None = None
+        self._obstacle_beyond_band_m: float | None = None
         self._detection_present = False
         self._gps_reading: GpsReading | None = None
         self._person_detections: list[PersonDetection] = []
@@ -400,7 +408,8 @@ class Controller:
         self._last_imu_update = now
 
     def set_obstacle_data(
-        self, distance_m: float, age_s: float, near_share: float | None = None
+        self, distance_m: float, age_s: float, near_share: float | None = None,
+        beyond_band_m: float | None = None,
     ) -> None:
         """Feed latest depth reading from OakDepthReader.
 
@@ -408,10 +417,14 @@ class Controller:
         over its valid pixels in total (None when unknown). With the
         distance it decides whether the dense near field of mesh netting
         is in view (pi_app/control/netting_mute.py).
+        ``beyond_band_m``: the corridor reading beyond netting_mute_band_m
+        from the SAME depth poll as ``distance_m`` (None when unknown or
+        from another poll): what MANUAL slows on while the mute is engaged.
         """
         self._obstacle_distance_m = distance_m
         self._obstacle_age_s = age_s
         self._obstacle_near_share = near_share
+        self._obstacle_beyond_band_m = beyond_band_m
 
     def set_detection_present(self, present: bool) -> None:
         """Any person or stop/slow-tier animal in view this tick (drops the netting mute)."""
@@ -3153,8 +3166,24 @@ class Controller:
             _nm_dist,
             _nm_share,
             self._detection_present,
+            beyond_band_m=self._obstacle_beyond_band_m,
         )
         telemetry["netting_mute"] = netting.as_dict()
+        # What MANUAL slows on while muted: the far reading, or the range of
+        # a watched object that just vanished from it (until the drop).
+        _muted_dist = self._obstacle_beyond_band_m
+        if _muted_dist is not None and netting.hold_distance_m is not None:
+            _muted_dist = min(float(_muted_dist), float(netting.hold_distance_m))
+        _muted_cap = None if netting.full_cover else self._netting_partial_cap
+        _bb = self._obstacle_beyond_band_m
+        # None = not measured this poll (the mute then uses the full
+        # corridor); clear = nothing supported beyond the netting band.
+        telemetry["netting_mute"]["beyond_band_m"] = (
+            None if _bb is None or not math.isfinite(_bb) else round(float(_bb), 2)
+        )
+        telemetry["netting_mute"]["beyond_band_clear"] = bool(
+            _bb is not None and math.isinf(_bb) and _bb > 0
+        )
         if self._obstacle_avoidance is not None and self._obstacle_distance_m is not None:
             _det_floor = self._detections_floor_reason()
             self._note_detections_floor(_det_floor)
@@ -3165,6 +3194,8 @@ class Controller:
                 is_manual=(self._mode == "MANUAL"),
                 corridor_muted=netting.active,
                 detections_unseen=_det_floor is not None,
+                muted_distance_m=_muted_dist,
+                muted_scale_cap=_muted_cap,
             )
             if is_forward_motion:
                 # Scale only the common-mode (forward) component; preserve the

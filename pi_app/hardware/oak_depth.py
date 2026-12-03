@@ -187,6 +187,10 @@ class DepthStats:
     timestamp: float = 0.0
     corridor_speckle_px: int = 0  # near pixels dropped by the speckle filter
     corridor_speckle_fallback: bool = False  # filter left too few pixels; unfiltered reading used
+    # Netting mute (2026-11-30): the support-backed near reading of the
+    # corridor pixels beyond netting_mute_band_m, in metres. None = not
+    # measured (band off, corridor rejected); inf = nothing beyond the band.
+    beyond_band_m: float | None = None
 
 
 def _corridor_near_distance_mm(valid_depths, min_support_px: int) -> float | None:
@@ -214,6 +218,22 @@ def _corridor_near_distance_mm(valid_depths, min_support_px: int) -> float | Non
     kth = k - 1
     partitioned = np.partition(valid_depths, kth)
     return float(partitioned[kth])
+
+
+def _beyond_band_near_mm(valid_depths, band_mm: float, min_support_px: int) -> float:
+    """Support-backed near depth (mm) of the pixels beyond ``band_mm``; inf if too few.
+
+    The netting mute (2026-11-30) ignores the mesh over the lens, which reads
+    at 0.35-0.65 m, and keeps slowing for the open part of the view: the
+    same k-th-smallest estimate and support floor as the corridor reading
+    (_corridor_near_distance_mm), over the pixels farther than the band.
+    Fewer supported pixels than the floor means nothing measurable beyond
+    the band (inf), as for a clear corridor.
+    """
+    import numpy as np
+    far = valid_depths[valid_depths > band_mm] if getattr(valid_depths, "size", 0) else valid_depths
+    near = _corridor_near_distance_mm(np.asarray(far), min_support_px)
+    return float("inf") if near is None else float(near)
 
 
 def _mask_person_boxes(band, person_boxes, y0: int, h: int, w: int,
@@ -1715,6 +1735,22 @@ class OakDepthReader:
         """Return rich depth ROI statistics. Thread-safe."""
         with self._lock:
             return self._depth_state.stats
+
+    def get_depth_reading(self) -> tuple[float, float, "DepthStats | None"]:
+        """(min_distance_m, age_s, stats of THAT poll or None), in one lock. Thread-safe.
+
+        The stats are returned only when they come from the same depth poll
+        as the distance (the poll writes both with one timestamp; a clear
+        corridor writes the distance alone). The netting mute's beyond-band
+        reading must never be paired with another poll's distance (Grok
+        aaae734d, 2026-11-30).
+        """
+        with self._lock:
+            ts = self._depth_state.timestamp
+            age = (time.monotonic() - ts) if ts else float("inf")
+            st = self._depth_state.stats
+            same = st if (ts and st is not None and st.timestamp == ts) else None
+            return self._depth_state.min_distance_m, age, same
 
     def get_latest_depth_frame(self):
         """Return the most recent raw depth frame (uint16 mm) or None. Thread-safe."""
@@ -3739,6 +3775,10 @@ class OakDepthReader:
             speckle_min_n = int(getattr(self._obs_cfg, "corridor_speckle_min_neighbours", 0))
             speckle_max_near = int(getattr(self._obs_cfg, "corridor_speckle_max_near_px", 0))
             min_valid_pct = float(getattr(self._obs_cfg, "min_valid_pct", 8.0))
+            netting_band_mm = float(getattr(self._obs_cfg, "netting_mute_band_m", 0.0) or 0.0) * 1000.0
+            # None = not measured this poll (MANUAL's netting mute then uses
+            # the full corridor); inf = nothing supported beyond the band.
+            beyond_band_mm = None
             p50 = None
             valid_pct = None
 
@@ -3848,6 +3888,17 @@ class OakDepthReader:
                         # stop-tier detection stays immediate.
                         corridor_raw_mm = float(near_mm)
                         corridor_p5_mm = self._corridor_persistence.update(near_mm)
+                        # Netting mute: the reading of the open view beyond the
+                        # netting band, from the same pixels as near_mm. RAW, no
+                        # persistence: the mute's band-entry watch must see the
+                        # nearest sample of an approaching object (a max() over
+                        # polls can hide it, Grok aaae734d), and a phantom here
+                        # only slows the robot.
+                        if netting_band_mm > 0.0:
+                            beyond_band_mm = _beyond_band_near_mm(
+                                valid_raw if speckle_fallback else valid_depths,
+                                netting_band_mm, min_support_px,
+                            )
 
             if corridor_rejected:
                 self._corridor_persistence.reset()
@@ -3939,6 +3990,7 @@ class OakDepthReader:
                 timestamp=now,
                 corridor_speckle_px=int(speckle_px),
                 corridor_speckle_fallback=bool(speckle_fallback),
+                beyond_band_m=None if beyond_band_mm is None else beyond_band_mm / 1000.0,
             )
             with self._lock:
                 self._depth_state.min_distance_m = effective_min_m

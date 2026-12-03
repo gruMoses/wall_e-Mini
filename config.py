@@ -607,6 +607,16 @@ class ObstacleAvoidanceConfig:
     # and a stale depth are never muted. FOLLOW_ME and WAYPOINT_NAV never
     # use it. Review (Grok 2026-10-08): the cap sits ON the data, not above
     # it, because a real wall inside the cap is indistinguishable.
+    # 2026-11-30 (Kevin wants the inhibitor to stop as soon as loading
+    # starts): the corridor slows the robot once about 5 percent of it is
+    # close (the reading is the nearest 5 percent), but the tap needed 85
+    # percent. On 2026-11-29 MANUAL was held at 0.2-0.4 for ~5 min of
+    # loading below that; the one tap (16:27:44, share 0.78) was refused.
+    # The share counts every valid pixel inside slow_distance_m, so a close
+    # wall or ground counts as cover too. The tap now works from 20
+    # percent, and the mute ignores only the netting band: while engaged,
+    # MANUAL slows on the corridor reading BEYOND netting_mute_band_m (the
+    # open part of the view, see OakDepthReader), never on the whole corridor.
     netting_mute_enabled: bool = True
     netting_mute_timeout_s: float = 900.0          # Kevin's hauls run ~10 min
     netting_mute_absent_release_s: float = 0.5     # dropout hold only (~7 depth frames)
@@ -615,12 +625,40 @@ class ObstacleAvoidanceConfig:
     # siding reads 0.71-0.75 m, a wire fence 0.86 m.
     netting_mute_max_distance_m: float = 0.55
     # Share of the valid corridor pixels inside slow_distance_m: >= this at
-    # the tap (the drive's median was 0.95) ...
-    netting_mute_min_near_share: float = 0.85
-    # ... and >= this to stay engaged (the share sat below 0.85 for 36
-    # percent of the drive, in runs up to 69 s; below 0.70 for 0.1 percent,
-    # 0.33 s at most).
-    netting_mute_hold_near_share: float = 0.70
+    # the tap ... (was 0.85 until 2026-11-30, when the whole corridor was
+    # muted. 2026-11-29 loading: with the reading inside 0.55 m the share
+    # was 0.20-0.85 for 3,647 polls and under 0.20 for 3.)
+    netting_mute_min_near_share: float = 0.20
+    # ... and >= this to stay engaged (was 0.70).
+    netting_mute_hold_near_share: float = 0.15
+    # While the mute is engaged, MANUAL ignores corridor pixels at or inside
+    # this range (the netting) and still slows on the support-backed near
+    # reading of the pixels beyond it. 2026-10-08 netting frames (60 raw,
+    # full cover): the far reading was 0.58-0.69 m with the edge at 0.55 m
+    # (the mesh's own tail), 1.04-3.4 m at 0.60 m, and clear or >= 1.54 m in
+    # all 60 frames at 0.65 m. Sunlit siding reads 0.71-0.75 m and a wire
+    # fence 0.86 m, so both still slow the robot under the mute. <= 0 (or a
+    # missing far reading) mutes nothing: MANUAL uses the full corridor.
+    netting_mute_band_m: float = 0.65
+    # Review (Grok aaae734d, 2026-11-30) of the 20 percent tap: a real
+    # surface inside the band at the tap (a low child or animal YOLO misses,
+    # a post) would be ignored at full speed. So full speed under the mute
+    # needs the old full-cover state (on at 0.85, held while >= 0.70: the
+    # pre-2026-11-30 envelope); below it the mute caps MANUAL at
+    # netting_mute_partial_cap (the netting alone holds 0.2-0.4).
+    netting_mute_full_cover_share: float = 0.85
+    netting_mute_full_cover_hold_share: float = 0.70
+    netting_mute_partial_cap: float = 0.60
+    # Band entry (same review): something seen just beyond the band
+    # (<= band_watch_m) that vanishes from the far reading (inf, or a jump
+    # of more than band_entry_jump_m) for band_entry_confirm_s moved inside
+    # the band, where the speed would rise as the range fell. The mute drops
+    # (new tap), and until then MANUAL slows for its last range. A sighting
+    # older than band_watch_memory_s is forgotten.
+    netting_mute_band_watch_m: float = 0.90
+    netting_mute_band_entry_jump_m: float = 0.25
+    netting_mute_band_entry_confirm_s: float = 0.15
+    netting_mute_band_watch_memory_s: float = 1.0
     update_rate_hz: float = 15.0
     stale_timeout_s: float = 0.5
     stale_policy: str = "stop"   # fail-safe: stop when depth data is stale

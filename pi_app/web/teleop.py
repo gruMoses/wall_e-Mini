@@ -2451,7 +2451,8 @@ connect();
 
     var nm = robot && robot.netting_mute;
     var on = !!(nm && (nm.engaged || nm.active));
-    if (on) badge($('m-net-badge'), 'ACTIVE ' + Math.round(nm.since_s || 0) + ' s', 'bad');
+    if (on) badge($('m-net-badge'), 'ACTIVE ' + Math.round(nm.since_s || 0) + ' s'
+                  + (nm.full_cover ? '' : ' · capped (netting partly on)'), 'bad');
     else if (nm && nm.refusal) badge($('m-net-badge'), 'refused: ' + nm.refusal, 'warn');
     else if (nm && nm.drop_reason) badge($('m-net-badge'), 'off (' + nm.drop_reason + ')', '');
     else badge($('m-net-badge'), 'off', '');

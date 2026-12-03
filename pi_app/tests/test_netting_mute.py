@@ -118,7 +118,7 @@ class TestNettingMuteStateMachine(unittest.TestCase):
         self.assertEqual(m.request_on(True, False, 0.41, 0.95), (False, "MANUAL only"))
         ok, why = m.request_on(True, True, 2.5, 0.05)
         self.assertFalse(ok)
-        self.assertIn("no netting in view", why)
+        self.assertIn("load the netting over the lens", why)  # wording changed 2026-11-30
         ok, why = m.request_on(True, True, 0.65, 0.99)      # a wall just outside the band
         self.assertFalse(ok)
         ok, why = m.request_on(True, True, None, 0.95)      # stale / no reading
@@ -155,7 +155,7 @@ class TestNettingMuteStateMachine(unittest.TestCase):
         s = m.update(1.0, True, True, 1.2, 0.3, False)
         self.assertFalse(s.engaged)
         self.assertEqual(s.event, "refused")
-        self.assertIn("no netting in view", s.refusal)
+        self.assertIn("load the netting over the lens", s.refusal)  # wording changed 2026-11-30
         s = m.update(1.1, True, True, 0.41, 0.95, False)   # no re-arm later
         self.assertFalse(s.engaged)
 
@@ -305,9 +305,15 @@ class TestCorridorMutedScale(unittest.TestCase):
         self.oa = ObstacleAvoidanceController(self.cfg)
 
     def test_manual_muted_ignores_the_corridor(self):
+        # Since 2026-11-30 the mute ignores the netting band only: with
+        # nothing beyond the band (inf) the netting gives full throttle; the
+        # beyond-band cases are in test_netting_band_mute_20261130.py.
+        inf = float("inf")
         self.assertLess(self.oa.compute_throttle_scale(0.41, 0.0, is_manual=True), 0.5)
-        self.assertEqual(self.oa.compute_throttle_scale(0.41, 0.0, is_manual=True, corridor_muted=True), 1.0)
-        self.assertEqual(self.oa.compute_throttle_scale(0.36, 0.0, is_manual=True, corridor_muted=True), 1.0)
+        self.assertEqual(self.oa.compute_throttle_scale(0.41, 0.0, is_manual=True, corridor_muted=True,
+                                                        muted_distance_m=inf), 1.0)
+        self.assertEqual(self.oa.compute_throttle_scale(0.36, 0.0, is_manual=True, corridor_muted=True,
+                                                        muted_distance_m=inf), 1.0)
         self.assertEqual(self.oa.get_status()["obstacle_distance_m"], 0.36)
 
     def test_autonomous_modes_never_muted(self):
@@ -366,7 +372,9 @@ class TestControllerWiring(unittest.TestCase):
 
             def tick(dist=0.41, share=0.95, age=0.0, det=False, ch3=1900):
                 clock["t"] += 1.0 / 30.0
-                ctrl.set_obstacle_data(dist, age, near_share=share)
+                # Nothing beyond the netting band (2026-11-30: the mute
+                # ignores that band only).
+                ctrl.set_obstacle_data(dist, age, near_share=share, beyond_band_m=float("inf"))
                 ctrl.set_detection_present(det)
                 _cmd, _ev, telem = ctrl.process(replace(_rc(ch3), last_update_mono_s=time.monotonic()))
                 return telem
@@ -378,7 +386,7 @@ class TestControllerWiring(unittest.TestCase):
             ctrl.set_obstacle_data(2.5, 0.0, near_share=0.05)
             ok, why = ctrl.request_netting_mute(True)
             self.assertFalse(ok)
-            self.assertIn("no netting in view", why)
+            self.assertIn("load the netting over the lens", why)  # wording changed 2026-11-30
             t = tick()
             ok, why = ctrl.request_netting_mute(True)
             self.assertTrue(ok, why)

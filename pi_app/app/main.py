@@ -686,11 +686,30 @@ def run() -> int:
                 # corridor's near share decides whether mesh netting is in
                 # view; persons and stop/slow-tier animals drop the mute. A
                 # failed detection read counts as PRESENT (fail safe).
+                # The distance, and the stats of THAT poll for the near share
+                # and the beyond-band reading (one lock read,
+                # get_depth_reading). Without same-poll stats: the share from
+                # the latest stats as before, and no beyond-band reading, so
+                # the netting mute uses the full corridor on this tick (fail
+                # closed).
+                _beyond = None
+                _share_stats = oak_depth_stats
+                _reading = getattr(oak_reader, "get_depth_reading", None)
+                if callable(_reading):
+                    try:
+                        dist_m, dist_age, _poll_stats = _reading()
+                        if _poll_stats is not None:
+                            _share_stats = _poll_stats
+                            _beyond = getattr(_poll_stats, "beyond_band_m", None)
+                    except Exception:
+                        _beyond = None
                 _share = near_share(
-                    getattr(oak_depth_stats, "corridor_near_px", 0) if oak_depth_stats else 0,
-                    getattr(oak_depth_stats, "corridor_support_px", 0) if oak_depth_stats else 0,
+                    getattr(_share_stats, "corridor_near_px", 0) if _share_stats else 0,
+                    getattr(_share_stats, "corridor_support_px", 0) if _share_stats else 0,
                 )
-                controller.set_obstacle_data(dist_m, dist_age, near_share=_share)
+                controller.set_obstacle_data(
+                    dist_m, dist_age, near_share=_share, beyond_band_m=_beyond
+                )
                 try:
                     _det_present = detection_drops_mute(
                         oak_reader.get_all_detections(), oak_reader.get_person_detections()

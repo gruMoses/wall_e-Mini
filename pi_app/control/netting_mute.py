@@ -16,8 +16,12 @@ So the mute is EXPLICIT and self-limiting (pure logic, no hardware):
   armed, MANUAL, and a dense near field in view (``near_field_present``
   with ``min_near_share``), or the tap is refused. There is no waiting
   state: a mute cannot arm itself on the next close surface.
-* While engaged, MANUAL ignores the depth corridor only as long as the
-  field holds (share hysteresis: ``hold_near_share``). A finite corridor
+* While engaged, MANUAL ignores the netting band only (since 2026-11-30:
+  the pixels inside netting_mute_band_m; the open view beyond it still
+  slows the robot, see ObstacleAvoidanceController), and only as long as
+  the field holds (share hysteresis: ``hold_near_share``). The tap needs
+  20 percent coverage since 2026-11-30 (was 85, when the whole corridor
+  was muted). A finite corridor
   reading beyond ``max_distance_m`` ends the mute ON THAT TICK, so a fence
   that appears when the netting lifts is never ignored. Only a dropout (no
   reading, stale depth, or a share dip inside the band) gets a hold of
@@ -104,6 +108,14 @@ class NettingMuteState:
     drop_reason: str | None      # why it last dropped (sticky until re-engaged)
     refusal: str | None          # why the last tap was refused (sticky until a tap succeeds)
     event: str | None = None     # this tick: "active" | "dropped" | "refused"
+    # 2026-11-30: the netting covers the lens (share >= full_cover_share,
+    # held while >= full_cover_hold_share): no speed cap while muted. Below
+    # that the mute caps MANUAL at netting_mute_partial_cap.
+    full_cover: bool = False
+    # While something watched just beyond the band has vanished from the
+    # far reading (not yet confirmed as entering the band): the last range
+    # it was seen at. The throttle law keeps slowing for it.
+    hold_distance_m: float | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -113,6 +125,8 @@ class NettingMuteState:
             "drop_reason": self.drop_reason,
             "refusal": self.refusal,
             "event": self.event,
+            "full_cover": self.full_cover,
+            "hold_distance_m": None if self.hold_distance_m is None else round(self.hold_distance_m, 2),
         }
 
 
@@ -125,8 +139,20 @@ class NettingMute:
         max_distance_m: float = 0.55,
         min_near_share: float = 0.85,
         hold_near_share: float = 0.70,
+        full_cover_share: float = 0.85,
+        full_cover_hold_share: float = 0.70,
+        band_watch_m: float = 0.90,
+        band_entry_jump_m: float = 0.25,
+        band_entry_confirm_s: float = 0.15,
+        band_watch_memory_s: float = 1.0,
     ) -> None:
         self._enabled = bool(enabled)
+        self._full_cover_share = float(full_cover_share)
+        self._full_cover_hold_share = min(float(full_cover_hold_share), self._full_cover_share)
+        self._band_watch_m = float(band_watch_m)
+        self._band_entry_jump_m = max(0.0, float(band_entry_jump_m))
+        self._band_entry_confirm_s = max(0.0, float(band_entry_confirm_s))
+        self._band_watch_memory_s = max(0.0, float(band_watch_memory_s))
         self._timeout_s = max(0.0, float(timeout_s or 0.0))
         self._absent_release_s = max(0.0, float(absent_release_s or 0.0))
         self._max_distance_m = float(max_distance_m)
@@ -139,6 +165,18 @@ class NettingMute:
         self._absent_since: float | None = None
         self._drop_reason: str | None = None
         self._refusal: str | None = None
+        self._full_cover = False
+        self._full_dip_since: float | None = None
+        self._watch_m: float | None = None       # last far reading inside band_watch_m
+        self._watch_ts: float | None = None
+        self._entry_since: float | None = None   # watched object gone from the far reading
+
+    def _reset_session(self) -> None:
+        self._full_cover = False
+        self._full_dip_since = None
+        self._watch_m = None
+        self._watch_ts = None
+        self._entry_since = None
 
     @property
     def engaged(self) -> bool:
@@ -161,8 +199,30 @@ class NettingMute:
         if not is_manual:
             return False, "MANUAL only"
         if not _field_present(distance_m, share, self._max_distance_m, self._min_near_share):
-            return False, "no netting in view: load it over the lens first"
+            return False, self._refusal_text(distance_m, share)
         return True, "engaged"
+
+    def _refusal_text(self, distance_m, share) -> str:
+        """Why the near field does not pass, in the operator's terms (2026-11-30)."""
+        try:
+            d = None if distance_m is None else float(distance_m)
+        except (TypeError, ValueError):
+            d = None
+        if d is None or math.isnan(d):
+            return "no fresh depth reading"
+        if d == 0.0:
+            return "person or animal stop active"
+        if not math.isfinite(d) or d > self._max_distance_m:
+            return (f"nothing within {self._max_distance_m:.2f} m: "
+                    "load the netting over the lens first")
+        try:
+            pct = None if share is None else 100.0 * float(share)
+        except (TypeError, ValueError):
+            pct = None
+        if pct is None:
+            return "no coverage reading"
+        return (f"netting covers {pct:.0f} % of the view, needs "
+                f"{100.0 * self._min_near_share:.0f} %: pull it over the lens")
 
     def request_on(self, is_armed: bool, is_manual: bool, distance_m, share) -> tuple[bool, str]:
         """Web thread: queue an engage. Returns the provisional answer."""
@@ -189,6 +249,78 @@ class NettingMute:
         self._engaged_since = None
         self._absent_since = None
         self._drop_reason = reason
+        self._reset_session()
+
+    def _update_full_cover(self, now: float, share) -> None:
+        """Full cover: on at full_cover_share, off after a dip below the hold share.
+
+        The same numbers and dropout hold as the pre-2026-11-30 mute, so full
+        speed under the mute keeps exactly that approved envelope.
+        """
+        try:
+            sh = None if share is None else float(share)
+        except (TypeError, ValueError):
+            sh = None
+        if sh is not None and sh >= self._full_cover_share:
+            self._full_cover = True
+            self._full_dip_since = None
+        elif sh is not None and sh >= self._full_cover_hold_share:
+            self._full_dip_since = None
+        elif self._full_cover:
+            if self._full_dip_since is None:
+                self._full_dip_since = now
+            if (now - self._full_dip_since) >= self._absent_release_s:
+                self._full_cover = False
+                self._full_dip_since = None
+
+    def _band_entry(self, now: float, beyond_band_m) -> bool:
+        """Watch the far reading; True when a watched object entered the band.
+
+        Something seen just beyond the band (<= band_watch_m) that then
+        vanishes from the far reading (inf, or a jump of more than
+        band_entry_jump_m) for band_entry_confirm_s has moved inside the
+        band, where the mute would ignore it: the speed would RISE as the
+        range fell (Grok aaae734d, 2026-11-30). Until confirmed,
+        hold_distance_m keeps the slowdown. It also fires when the robot
+        turns away from such an object, or when one that receded leaves the
+        view within band_watch_memory_s; the operator taps again (a false
+        drop only slows the robot).
+        """
+        if beyond_band_m is None:
+            return False                       # no reading this poll: no evidence
+        try:
+            far = float(beyond_band_m)
+        except (TypeError, ValueError):
+            return False
+        if math.isnan(far):
+            return False
+        fresh = (self._watch_m is not None and self._watch_ts is not None
+                 and (now - self._watch_ts) <= self._band_watch_memory_s)
+        if math.isfinite(far) and far <= self._band_watch_m:
+            # Something just beyond the band, in view: watch it, keeping the
+            # NEAREST range of the current sighting (Grok aaae734d).
+            self._watch_m = min(self._watch_m, far) if fresh else far
+            self._watch_ts = now
+            self._entry_since = None
+            return False
+        if self._watch_m is None:
+            return False
+        if self._entry_since is None and not fresh:
+            self._watch_m = None               # an old sighting: forget it
+            self._watch_ts = None
+            return False
+        if math.isfinite(far) and far <= self._watch_m + self._band_entry_jump_m:
+            # A little farther, no jump: neither a new sighting nor an
+            # entry. One such sample never forgets the sighting or cancels a
+            # pending entry (only a fresh sighting or the memory does).
+            if self._entry_since is None:
+                return False
+            return (now - self._entry_since) >= self._band_entry_confirm_s
+        # Gone from the far reading (inf) or a jump: it entered the band, or
+        # it left the view. Confirm before dropping; hold its range meanwhile.
+        if self._entry_since is None:
+            self._entry_since = now
+        return (now - self._entry_since) >= self._band_entry_confirm_s
 
     def update(
         self,
@@ -198,8 +330,13 @@ class NettingMute:
         distance_m,
         share,
         detection_present: bool,
+        beyond_band_m=None,
     ) -> NettingMuteState:
-        """Control thread, every tick. ``distance_m`` None = no fresh reading."""
+        """Control thread, every tick. ``distance_m`` None = no fresh reading.
+
+        ``beyond_band_m``: the corridor reading beyond the netting band for
+        the same poll (None = not measured; inf = nothing there).
+        """
         with self._lock:
             pending, self._pending = self._pending, None
         event = None
@@ -213,6 +350,9 @@ class NettingMute:
                 self._absent_since = None
                 self._drop_reason = None
                 self._refusal = None
+                self._reset_session()
+                self._update_full_cover(now, share)
+                self._band_entry(now, beyond_band_m)
                 event = "active"
             else:
                 self._refusal = reason
@@ -228,6 +368,8 @@ class NettingMute:
                 self._drop("person or animal detected")
             elif self._timeout_s > 0.0 and since >= self._timeout_s:
                 self._drop("timeout")
+            elif self._band_entry(now, beyond_band_m):
+                self._drop("something came inside 0.65 m or left the view: tap again when clear")
             elif _field_present(distance_m, share, self._max_distance_m, self._hold_near_share):
                 self._absent_since = None
             else:
@@ -245,9 +387,12 @@ class NettingMute:
                     self._absent_since = now
                 elif (now - self._absent_since) >= self._absent_release_s:
                     self._drop("near field gone")
-            if not self.engaged:
+            if self.engaged:
+                self._update_full_cover(now, share)
+            else:
                 event = "dropped"
         since_s = None if self._engaged_since is None else now - self._engaged_since
+        hold = self._watch_m if (self.engaged and self._entry_since is not None) else None
         return NettingMuteState(
             engaged=self.engaged,
             active=self.engaged,
@@ -255,4 +400,6 @@ class NettingMute:
             drop_reason=self._drop_reason,
             refusal=self._refusal,
             event=event,
+            full_cover=bool(self.engaged and self._full_cover),
+            hold_distance_m=hold,
         )
