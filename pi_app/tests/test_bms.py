@@ -307,6 +307,68 @@ class TestDalyParsing(unittest.TestCase):
         self.assertTrue(lines[1].startswith("BMS charger flag: disconnected"))
         self.assertTrue(lines[2].startswith("BMS charger flag: connected"))
 
+    def test_flag_log_warnings_once_per_change_and_trips_every_poll(self):
+        # 2026-12-05: "Cell OVP Warning" (every full charge, 4.15 V down to
+        # 4.05 V per cell) was an ERROR on every poll, about 5000 lines a day.
+        svc = BmsService(_BmsCfg())
+        _cmd_to_name = {v: k for k, v in _DALY_CMD.items()}
+
+        def poll(flags, answer=True):
+            responses = _all_responses()
+            responses["errors"] = (
+                _make_daly_response(0x98, _errors_payload(flags=flags))
+                if answer
+                # A frame for another command: ignored, and no 3 s timeout.
+                else _make_daly_response(0x90, _soc_payload())
+            )
+
+            async def run():
+                buf = bytearray()
+                event = asyncio.Event()
+
+                async def fake_write(char, data, response=False):
+                    name = _cmd_to_name.get(bytes(data))
+                    if name and name in responses:
+                        buf.clear()
+                        buf.extend(responses[name])
+                        event.set()
+
+                client = MagicMock()
+                client.write_gatt_char = fake_write
+                await svc._do_poll(client, "fake-char", buf, event)
+
+            asyncio.run(run())
+
+        cell_warn, cell_trip, pack_warn = 0b1, 0b10, 0b10000
+        with self.assertLogs("pi_app.hardware.bms", level="WARNING") as captured:
+            poll(0)                         # start with no flags: no line
+            poll(cell_warn)                 # line 1 (warning)
+            poll(cell_warn)
+            poll(cell_warn)
+            poll(cell_warn | pack_warn)     # line 2 (warning, the set changed)
+            poll(0, answer=False)           # no 0x98 answer: not "cleared"
+            poll(cell_warn | pack_warn)
+            poll(0)                         # line 3 (cleared)
+            poll(0)
+            poll(cell_trip)                 # line 4 (error)
+            poll(cell_trip)                 # line 5 (error, every poll)
+            poll(cell_warn | cell_trip)     # line 6 (error: a trip is in the set)
+            poll(cell_warn)                 # line 7 (warning: the trip is gone)
+        lines = [
+            (r.levelname, r.getMessage())
+            for r in captured.records
+            if r.getMessage().startswith(("BMS protection flags", "BMS warning flags", "BMS flags"))
+        ]
+        self.assertEqual(lines, [
+            ("WARNING", "BMS warning flags active (advisory, no trip): Cell OVP Warning"),
+            ("WARNING", "BMS warning flags active (advisory, no trip): Cell OVP Warning, Pack OVP Warning"),
+            ("WARNING", "BMS flags cleared (were: Cell OVP Warning, Pack OVP Warning)"),
+            ("ERROR", "BMS protection flags active: Cell OVP Trip"),
+            ("ERROR", "BMS protection flags active: Cell OVP Trip"),
+            ("ERROR", "BMS protection flags active: Cell OVP Warning, Cell OVP Trip"),
+            ("WARNING", "BMS warning flags active (advisory, no trip): Cell OVP Warning"),
+        ])
+
     def test_error_flags_parsed(self):
         # b3718aa fix(bms): alarm bit table was corrected; pattern is
         # even bit = Warning (L1), odd bit = Trip (L2).

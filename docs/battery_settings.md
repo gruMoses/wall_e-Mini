@@ -232,6 +232,26 @@ has no path into the pack. Set the cell release above the resting full
 cells, at about 4200 mV, with the 4250 mV trip, and the pack release at
 about 54.6 V, with the 55.3 V trip.
 
+### 5.1 The warning levels of the BMS (measured 2026-11-28 and 2026-12-05)
+
+The BMS has a first level under each trip: a warning. A warning opens no
+FET. Read from the run logs:
+
+| Flag | Comes on | Clears |
+|---|---|---|
+| `Cell OVP Warning` | highest cell 4150 mV (4149 to 4151 mV at 3.6 A, 2026-11-28 12:42) | highest cell 4050 mV (4052 to 4050 mV, 2026-12-05 14:13) |
+| `Pack OVP Warning` | 54.0 V (53.9 to 54.0 V, 2026-11-28 12:43) | 52.7 V (52.8 to 52.7 V, 2026-12-05 13:51) |
+
+A full charge ends at 4.19 to 4.20 V per cell, so both warnings come on at
+every full charge. In `full` mode the charge manager tops up from 4.08 V
+per cell, above the 4050 mV clear level, so the warnings stay until the
+robot is off the charger for some hours (18.5 h on 2026-12-04 and 12-05).
+The charge manager ignores warnings; only trips are faults
+(`docs/charger_plug.md`). Since 2026-12-05 `wall-e` logs a warning-only set
+once per change and once when it clears (`BMS warning flags active
+(advisory, no trip)`, `BMS flags cleared`). A trip stays an ERROR on every
+poll (`BMS protection flags active`).
+
 ## 6. Open items
 
 - Done 2026-11-05: the charger measurement (section 5).

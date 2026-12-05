@@ -176,6 +176,8 @@ class BmsService:
         self._state = BmsState()
         # Last logged Daly charger flag (None until the first 0x94 response).
         self._last_charger_flag: Optional[bool] = None
+        # Last 0x98 flag set seen by the flag log (None until the first answer).
+        self._last_logged_flags: Optional[Tuple[str, ...]] = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -508,9 +510,11 @@ class BmsService:
 
         # --- Active protection / error flags ---
         resp = await send_recv(_DALY_CMD["errors"])
+        flags_answered = False
         if len(resp) >= 13 and resp[2] == 0x98:
             p = resp[4:12]
             answered = True
+            flags_answered = True
             new.error_flags = [
                 label
                 for byte_idx, bit, label in _DALY_0x98_ALARM_BITS
@@ -533,8 +537,27 @@ class BmsService:
             ", ".join(new.error_flags) if new.error_flags else "none",
         )
 
-        if new.error_flags:
-            logger.error("BMS protection flags active: %s", ", ".join(new.error_flags))
+        # A trip, a FET failure or a cell mismatch is a fault: ERROR on every
+        # poll. Level-1 warnings alone are an advisory: one WARNING per change
+        # and one when they clear. This pack shows "Cell OVP Warning" from
+        # 4.15 V per cell on every full charge and keeps it down to 4.05 V;
+        # as an ERROR on every poll that was about 5000 lines a day, which hid
+        # real faults (2026-12-05). A poll without a 0x98 answer changes
+        # nothing here: its empty list is not "cleared".
+        if flags_answered:
+            flags = tuple(new.error_flags)
+            if flags and not all(f.endswith("Warning") for f in flags):
+                logger.error("BMS protection flags active: %s", ", ".join(flags))
+            elif flags != self._last_logged_flags:
+                if flags:
+                    logger.warning(
+                        "BMS warning flags active (advisory, no trip): %s", ", ".join(flags)
+                    )
+                elif self._last_logged_flags:
+                    logger.warning(
+                        "BMS flags cleared (were: %s)", ", ".join(self._last_logged_flags)
+                    )
+            self._last_logged_flags = flags
 
         # WARNING (the app drops INFO) on each change of the charger flag, so
         # an unplug/replug test shows up in the journal.
