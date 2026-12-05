@@ -206,12 +206,13 @@ Kevin fitted the new camera cord: Tripp Lite U428-006, USB 3.2 Gen 1 (5 Gbps), U
 | 12:38:39-12:43:40 | USB 2, new cord | 27 median (24-29) | float on 61 of 61 lines | 5 s old median, up to 26 s |
 | 12:45:00-13:18:51 | USB 2, new cord (cap `SUPER`, link still USB 2) | 26 median (21-30) | float on 402 of 406 | 2 s old or less on 399 of 406 |
 | 13:19:16-13:24:27 | **USB 3** (link up 13:19:13) | **16 median (13-25)** | **q1 on 60 of 63** | **none from 13:19:31** |
-| 13:25:05-13:36 | USB 2 again (restart 13:24:44) | 24 median (22-26) | q1 on every line | none |
+| 13:25:05-13:53:10 | USB 2 again (restart 13:24:44) | 24-27 | q1 on every line | none |
+| 13:53:14 on | USB 2, nothing changed | 27-29 | float | 1 s old |
 
 1. The new cord alone does not fix USB 3. The satellites went 25, 22, 20, 19 in the first 15 s and the corrections stopped 18 s after the link came up, the same picture as 2.3e and 2.3f.
 2. The plug orientation at the camera picks the speed with the new cord too. With the cap at `SUPER` the camera first came up `USB HIGH (cap SUPER)` on `usb 3-1`. After Kevin turned the USB-C plug over (13:18:58) it reconnected by itself in 14 s as `USB SUPER (cap SUPER)` on `usb 4-1`. So this was never a fault of the old cord. The plug is now in the USB 3 orientation again, and only the cap keeps USB 2.
 3. The new cord works on USB 2: after the swap (12:26:29) the camera reconnected by itself in 30 s, detections 15 fps, depth 14 fps, latency 0.2 s.
-4. Not explained: back on USB 2 the satellites returned in 10 s, but the corrections did not return in the next 11 min (after 2.3e and 2.3f they returned in seconds). The Pi's USB 3 port was idle (`Link:RxDetect`, not connected), so the Pi sent no USB 3 signal then. The base could not be checked: the barn listener (`lora-listener`) and the TinySA Pi were both off the network. The link under the house was thin to begin with (first row of the table).
+4. Not explained: back on USB 2 the satellites returned in 10 s, but the corrections stayed away for 28 min (after 2.3e and 2.3f they returned in seconds). They returned by themselves at 13:53:14 (q2, then float 3 s later, 1 s old), 34 min after they stopped. Nothing happened on the robot at that time: no restart, no USB event, not moved, disarmed. The Pi's USB 3 port was idle through those 28 min (`Link:RxDetect`, not connected), so the Pi sent no USB 3 signal. So either the rover's correction radio needed that long to recover from the USB 3 noise, or the link from the base dropped out by itself in the same half hour (thin under the house, first row of the table; rain). The two are not separated: the barn listener (`lora-listener`) and the TinySA Pi were both off the network. For the next A/B, have the listener up first.
 5. Next: ferrites on the cord at both ends, and the body spot of 2.3f with the TinySA, then this A/B again at the usual spot in the open. If the body spot is as loud as the plug, the camera radiates and the remedy is distance or a shield, not the cord.
 
 ### 2.4 Listener results (2026-11-12)
