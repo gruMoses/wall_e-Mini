@@ -199,7 +199,7 @@ The TinySA Pi lost power at 10:44:40 when the kit was moved (the battery-bank le
 
 ### 2.3g The new camera cord alone does not fix USB 3 (2026-12-05)
 
-Kevin fitted the new camera cord (about 6 ft, USB-A to USB-C, one piece; make and rating not recorded here). No ferrites on it. It rained, so the robot stood under the house, not at the usual spot: fewer satellites than in the open, but RTK float with corrections. Robot disarmed for every restart. The TinySA Pi was off the network, so there was no sniff walk and no body spot. Cap `SUPER` on the Pi only, under `.deploy_hold`; both restarts with Kevin's word; `HIGH` restored and the hold lifted at 13:25.
+Kevin fitted the new camera cord: Tripp Lite U428-006, USB 3.2 Gen 1 (5 Gbps), USB-A to USB-C, 6 ft, one piece. The camera's link is 5 Gbps, so a Gen 2 cord would add nothing. No ferrites on it. It rained, so the robot stood under the house, not at the usual spot: fewer satellites than in the open, but RTK float with corrections. Robot disarmed for every restart. The TinySA Pi was off the network, so there was no sniff walk and no body spot. Cap `SUPER` on the Pi only, under `.deploy_hold`; both restarts with Kevin's word; `HIGH` restored and the hold lifted at 13:25.
 
 | Window (CST) | State | Satellites | Fix | Corrections |
 |---|---|---|---|---|
