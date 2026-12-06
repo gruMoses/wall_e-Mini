@@ -480,6 +480,156 @@ def test_driver_lock_released_on_disconnect():
     assert okB, reasonB
 
 
+# -- heartbeat gap log (diagnosis only, 2026-12-06) --------------------------
+
+GAP_LOGGER = "pi_app.web.teleop"
+
+
+def _gap_lines(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.name == GAP_LOGGER and "teleop heartbeat gap" in r.getMessage()]
+
+
+def test_gap_log_link_delivered_late(caplog):
+    # The phone sent on time (100 ms apart on its clock); the robot got the
+    # message 320 ms after the one before: the link held it.
+    caplog.set_level("WARNING", logger=GAP_LOGGER)
+    s, _ = make_session()
+    arm(s, now=0.0)
+    s.heartbeat(client_ts=1000.0, now=0.10)
+    s.heartbeat(client_ts=1100.0, now=0.20)
+    assert _gap_lines(caplog) == []
+    s.heartbeat(client_ts=1200.0, now=0.52)
+    lines = _gap_lines(caplog)
+    assert len(lines) == 1
+    assert "320 ms at the robot (limit 250 ms)" in lines[0]
+    assert "100 ms on the phone clock: the link delivered late" in lines[0]
+
+
+def test_gap_log_phone_sent_late(caplog):
+    # The page stalled: the gap is the same on the phone's clock.
+    caplog.set_level("WARNING", logger=GAP_LOGGER)
+    s, _ = make_session()
+    arm(s, now=0.0)
+    s.drive(left_f=0.2, right_f=0.2, seq=1, client_ts=1000.0, now=0.10)
+    s.drive(left_f=0.2, right_f=0.2, seq=2, client_ts=1310.0, now=0.41)
+    lines = _gap_lines(caplog)
+    assert len(lines) == 1
+    assert "310 ms at the robot" in lines[0]
+    assert "310 ms on the phone clock: the phone sent late" in lines[0]
+
+
+def test_gap_log_shows_full_length_of_a_gap_that_tripped(caplog):
+    caplog.set_level("WARNING", logger=GAP_LOGGER)
+    s, motor = make_session()
+    arm(s, now=0.0)
+    s.drive(left_f=1.0, right_f=1.0, seq=1, client_ts=1000.0, now=0.05)
+    s.tick(now=0.05)
+    assert s.tick(now=0.32) == "deadman_trip"
+    assert motor.last == NEUTRAL
+    # The message that ends the gap arrives after the trip: still logged, and
+    # it does not re-arm.
+    s.heartbeat(client_ts=1100.0, now=0.95)
+    lines = _gap_lines(caplog)
+    assert len(lines) == 1
+    assert "900 ms at the robot" in lines[0]
+    assert "the link delivered late" in lines[0]
+    assert s.armed is False
+    # After the trip the session is not armed: the next gaps are not logged.
+    s.heartbeat(client_ts=3000.0, now=3.0)
+    assert len(_gap_lines(caplog)) == 1
+
+
+def test_gap_log_quiet_under_threshold_and_when_not_armed(caplog):
+    caplog.set_level("WARNING", logger=GAP_LOGGER)
+    s, _ = make_session()
+    # Not armed: an open page (or one in the background) logs nothing.
+    s.heartbeat(client_ts=0.0, now=0.0)
+    s.heartbeat(client_ts=5000.0, now=5.0)
+    # The gap before the arm is not a gap of the armed driver.
+    arm(s, now=9.0)
+    s.heartbeat(client_ts=9050.0, now=9.05)
+    # Armed, normal spacing.
+    for i in range(1, 20):
+        s.heartbeat(client_ts=9050.0 + 100.0 * i, now=9.05 + 0.1 * i)
+    assert _gap_lines(caplog) == []
+
+
+def test_gap_log_ignores_a_client_that_is_not_the_driver(caplog):
+    caplog.set_level("WARNING", logger=GAP_LOGGER)
+    s, _ = make_session()
+    ok, _ = s.arm(hold_ms=600, client_id="A", now=0.0)
+    assert ok
+    s.heartbeat(client_ts=0.0, client_id="B", now=0.0)
+    s.heartbeat(client_ts=0.0, client_id="A", now=0.2)      # keeps A armed
+    s.heartbeat(client_ts=900.0, client_id="B", now=0.4)    # B: 400 ms, a watcher
+    assert _gap_lines(caplog) == []
+
+
+def test_gap_log_bad_phone_clock_never_raises(caplog):
+    caplog.set_level("WARNING", logger=GAP_LOGGER)
+    s, _ = make_session()
+    arm(s, now=0.0)
+    s.heartbeat(client_ts="junk", now=0.1)
+    s.heartbeat(client_ts=float("nan"), now=0.5)
+    s.heartbeat(client_ts=True, now=0.9)
+    s.heartbeat(client_ts=50.0, now=1.3)
+    s.heartbeat(client_ts=10.0, now=1.7)     # the phone clock went back (reload)
+    lines = _gap_lines(caplog)
+    assert len(lines) == 4
+    assert all("no phone clock" in ln for ln in lines)
+    assert s._gap_log_broken is False
+
+
+def test_gap_log_does_not_change_the_deadman(caplog):
+    # Same inputs with the log threshold out of reach: same outputs.
+    def run(**kw):
+        s, motor = make_session(**kw)
+        arm(s, now=0.0)
+        out = []
+        t = 0.0
+        for i, step in enumerate([0.05, 0.05, 0.2, 0.05, 0.24, 0.05, 0.3, 0.05]):
+            t += step
+            out.append(s.tick(now=t))
+            out.append(s.drive(left_f=0.5, right_f=-0.5, seq=i + 1,
+                               client_ts=1000.0 * t, now=t))
+            out.append(s.tick(now=t))
+        return out, motor.calls, s.armed, s.tripped_reason
+
+    assert run() == run(hb_gap_log_s=1e9)
+
+
+def test_gap_log_rate_limit_keeps_gaps_over_the_limit(caplog):
+    caplog.set_level("WARNING", logger=GAP_LOGGER)
+    s, _ = make_session()
+    arm(s, now=0.0)
+    t = 0.0
+    s.heartbeat(client_ts=0.0, now=t)
+    for _ in range(40):                       # 40 gaps of 200 ms in 8 s
+        t += 0.2
+        s.heartbeat(client_ts=1000.0 * t, now=t)
+    assert len(_gap_lines(caplog)) == 30
+    t += 0.3                                  # over the limit: always logged
+    s.heartbeat(client_ts=1000.0 * t, now=t)
+    lines = _gap_lines(caplog)
+    assert len(lines) == 31
+    assert "300 ms at the robot" in lines[-1]
+    assert "10 shorter gaps not logged" in lines[-1]
+
+
+def test_gap_log_forgets_a_closed_connection(caplog):
+    caplog.set_level("WARNING", logger=GAP_LOGGER)
+    s, _ = make_session()
+    ok, _ = s.arm(hold_ms=600, client_id="A", now=0.0)
+    assert ok
+    s.heartbeat(client_ts=0.0, client_id="A", now=0.1)
+    s.release_driver("A")
+    assert "A" not in s._arrivals
+    for i in range(40):                       # many short-lived clients
+        s.heartbeat(client_ts=0.0, client_id="rest-%d" % i, now=20.0 + i)
+    assert len(s._arrivals) <= 9
+
+
 # -- (5) e-stop physical-clear gate -----------------------------------------
 
 def test_estop_clear_gate_with_rc_present():

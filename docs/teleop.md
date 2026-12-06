@@ -106,6 +106,31 @@ close, a wifi drop, or a slept phone **all** converge on the same trip path. The
 handler deliberately does **not** disarm on disconnect — proving the watchdog is
 what stops the robot.
 
+### Heartbeat gap log (2026-12-06)
+The deadman tripped six times in the first 3 minutes of phone driving
+(2026-12-05 and 12-06). The Pi was healthy and the phone had a direct Wi-Fi
+path, but the log could not say how long the gaps were or which side was late.
+`TeleopSession._note_arrival` now logs each long gap. It is diagnosis only: it
+does not change the deadman.
+
+```
+teleop heartbeat gap: 320 ms at the robot (limit 250 ms), 100 ms on the phone clock: the link delivered late
+```
+
+- A line is written when a message of the armed driver arrives 150 ms or more
+  after the one before (`HB_GAP_LOG_S`). Normal spacing is 66 ms.
+- "at the robot" is the gap between the two arrivals. "on the phone clock" is
+  the gap between the two send times (`t` in the `hb` and `drive` messages).
+- "the phone sent late": the page stalled or was hidden (the phone gap is 70 %
+  or more of the gap at the robot). "the link delivered late": the phone sent
+  on time and Wi-Fi, Tailscale or TCP held the message.
+- The line is written when the gap ends, so a gap that tripped the deadman
+  shows its full length. Read it together with the trip line.
+- A page that is open but not armed logs nothing.
+- Gaps under the limit: 30 lines a minute at most. A gap over the limit is
+  always logged.
+- Read them: `journalctl -u wall-e -g "teleop heartbeat gap|deadman tripped"`.
+
 ### Idle does not clobber RC
 The watchdog writes the override file **only while actively driving** and emits a
 single neutral on the driving→stopped edge. It does not stamp the file every idle

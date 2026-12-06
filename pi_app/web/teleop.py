@@ -53,8 +53,10 @@ thin adapter.
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -77,6 +79,12 @@ STALE_COMMAND_S = 0.30     # drive commands older than this (by client clock) dr
 ARM_HOLD_MIN_MS = 500      # UI press-and-hold floor before an arm message is honored
 WATCHDOG_HZ = 50.0         # watchdog tick rate (20 ms) — comfortably tighter than 250 ms
 
+# Heartbeat gap log (diagnosis only, 2026-12-06; it never changes the deadman).
+HB_GAP_LOG_S = 0.15            # log a gap this long between two messages of the armed driver
+HB_GAP_LOG_MAX_PER_MIN = 30    # gaps under the deadman limit: at most this many lines a minute
+_HB_GAP_PHONE_SHARE = 0.7      # phone-clock gap of this share of the gap: the phone sent late
+_ARRIVAL_CLIENTS_MAX = 8       # clients remembered for the gap log
+
 
 class TeleopSession:
     """Fail-safe state machine for one phone-teleop session.
@@ -97,6 +105,7 @@ class TeleopSession:
         rc_state_provider: Optional[Callable[[], Optional[Tuple[bool, bool]]]] = None,
         now_fn: Callable[[], float] = time.monotonic,
         deadman_timeout_s: float = DEADMAN_TIMEOUT_S,
+        hb_gap_log_s: float = HB_GAP_LOG_S,
         stale_command_s: float = STALE_COMMAND_S,
         arm_hold_min_ms: int = ARM_HOLD_MIN_MS,
         require_rc_arm: bool = True,
@@ -139,6 +148,15 @@ class TeleopSession:
         self._rc_ever_seen: bool = False         # provider has ever returned non-None
         self._rc_saw_disarm_since_estop: bool = False  # saw rc_armed False post-estop
         self._rc_rearm_since_estop: bool = False       # observed False->True post-estop
+        # ---- heartbeat gap log (diagnosis only; see _note_arrival) ----
+        # client id -> (arrival monotonic s, phone clock ms or None, live), where
+        # live = the session was armed with this client as the driver.
+        self._hb_gap_log_s = float(hb_gap_log_s)
+        self._arrivals: dict = {}
+        self._gap_log_times: collections.deque = collections.deque(
+            maxlen=HB_GAP_LOG_MAX_PER_MIN)
+        self._gap_log_skipped = 0
+        self._gap_log_broken = False
         # ---- watchdog thread ----
         self._wd_thread: Optional[threading.Thread] = None
         self._wd_stop = threading.Event()
@@ -255,6 +273,7 @@ class TeleopSession:
         """
         with self._lock:
             now = self._now() if now is None else now
+            self._note_arrival(client_id, client_ts, now)
             if client_ts is not None:
                 self._last_echo_ts = client_ts
             if (client_id is not None and self._driver_id is not None
@@ -281,6 +300,7 @@ class TeleopSession:
         """
         with self._lock:
             now = self._now() if now is None else now
+            self._note_arrival(client_id, client_ts, now)
             if client_ts is not None:
                 self._last_echo_ts = client_ts
 
@@ -344,6 +364,7 @@ class TeleopSession:
         disarming would leave an armed-but-ownerless session.
         """
         with self._lock:
+            self._arrivals.pop(client_id, None)   # gap log: the connection is gone
             if client_id is not None and self._driver_id == client_id:
                 self._driver_id = None
                 if self.armed:
@@ -499,6 +520,74 @@ class TeleopSession:
             }
 
     # -- internals ----------------------------------------------------------
+
+    def _note_arrival(self, client_id: Optional[str], client_ts, now: float) -> None:
+        """Log a long gap between two messages of the armed driver.
+
+        Diagnosis only (2026-12-06): the deadman tripped on Wi-Fi and the log
+        could not say how long the gaps were or which side was late. The ``hb``
+        and the ``drive`` message both carry the phone's clock (``t``, ms). The
+        gap on the phone's clock against the gap at the robot separates a phone
+        that sent late (a stalled or hidden page) from a link that delivered
+        late (Wi-Fi, Tailscale, TCP).
+
+        A gap is logged when the message that ends it arrives, so a gap that
+        tripped the deadman shows its full length. Only a gap that started while
+        this client held the session armed is logged: an open page that is not
+        armed, or a page in the background, logs nothing.
+
+        It must never change the deadman: it reads session state, writes only
+        its own, and swallows its own errors. Must run holding ``self._lock``.
+        """
+        if self._gap_log_broken:
+            return
+        try:
+            ts = None
+            if isinstance(client_ts, (int, float)) and not isinstance(client_ts, bool):
+                if math.isfinite(client_ts):
+                    ts = float(client_ts)
+            live = (self.armed and not self.estop_latched
+                    and (client_id is None or self._driver_id is None
+                         or client_id == self._driver_id))
+            prev = self._arrivals.get(client_id)
+            self._arrivals[client_id] = (now, ts, live)
+            if len(self._arrivals) > _ARRIVAL_CLIENTS_MAX:
+                # REST clients never say goodbye: drop the ones that went quiet.
+                for key in [k for k, v in self._arrivals.items() if now - v[0] > 10.0]:
+                    del self._arrivals[key]
+                if len(self._arrivals) > _ARRIVAL_CLIENTS_MAX:
+                    self._arrivals = {client_id: (now, ts, live)}
+            if prev is None or not prev[2]:
+                return
+            gap_s = now - prev[0]
+            if gap_s < self._hb_gap_log_s:
+                return
+            if gap_s <= self._deadman_s:
+                # A gap under the limit did not trip: keep a bad link from
+                # flooding the journal. A gap over the limit is always logged.
+                times = self._gap_log_times
+                if len(times) == times.maxlen and now - times[0] < 60.0:
+                    self._gap_log_skipped += 1
+                    return
+            self._gap_log_times.append(now)
+            gap_ms = gap_s * 1000.0
+            phone_ms = (ts - prev[1]) if (ts is not None and prev[1] is not None) else None
+            if phone_ms is None or phone_ms < 0.0:
+                side = "no phone clock"
+            elif phone_ms >= _HB_GAP_PHONE_SHARE * gap_ms:
+                side = "%.0f ms on the phone clock: the phone sent late" % phone_ms
+            else:
+                side = "%.0f ms on the phone clock: the link delivered late" % phone_ms
+            skipped, self._gap_log_skipped = self._gap_log_skipped, 0
+            # WARNING for the same reason as the trip line: no logging handler.
+            logger.warning(
+                "teleop heartbeat gap: %.0f ms at the robot (limit %.0f ms), %s%s",
+                gap_ms, self._deadman_s * 1000.0, side,
+                "; %d shorter gaps not logged" % skipped if skipped else "",
+            )
+        except Exception:
+            self._gap_log_broken = True
+            logger.exception("teleop heartbeat gap log failed; it is off until restart")
 
     def _read_rc_state(self) -> Optional[Tuple[bool, bool]]:
         if self._rc_state_provider is None:
