@@ -241,7 +241,7 @@ Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact pos
 2. The satellites drop by about one on USB 3 (28 to 27), against 5 with the bare new cord and 14 to 20 with the old cord.
 3. The camera ran normally on USB 3: detections and depth at 15 fps, latency 0.20 s, no reconnect.
 4. Caveat: the base link was stronger today (RTK fixed before the switch, against float on 2026-12-05). The test does not rule out that a stronger link rode through the same noise. A control on the same day (ferrites off, same spot, USB 3) would separate the two. A pass here is also only 5 min parked: no drive and no long soak on USB 3 yet.
-5. So `max_usb_speed = "HIGH"` stays in `config.py` until Kevin decides. Before it moves to `"SUPER"`: a longer USB 3 run (30 min or more, with driving), and keep the ferrites on the cord.
+5. Kevin made USB 3 the default the same day (`max_usb_speed = "SUPER"`), without the longer run or the control. Keep the ferrites on the cord. Watch the first drives on USB 3 (satellites, fix, correction age); `"HIGH"` is the fallback.
 
 ### 2.4 Listener results (2026-11-12)
 

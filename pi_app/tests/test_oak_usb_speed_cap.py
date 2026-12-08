@@ -1,8 +1,9 @@
 """The OAK session opens on a device capped at the configured USB speed.
 
-2026-11-06: the USB 3 link jammed the RTK GPS, so wall-e caps the OAK at
-USB 2 (OakDetectionConfig.max_usb_speed = "HIGH"). These tests use a stand-in
-depthai module; they check which constructor runs, not the hardware.
+2026-11-06: the USB 3 link jammed the RTK GPS, so wall-e capped the OAK at
+USB 2 ("HIGH"). 2026-12-08: back to USB 3 ("SUPER", Kevin) with ferrites on
+the camera cord (docs/rtk_float_investigation.md 2.3h). These tests use a
+stand-in depthai module; they check which constructor runs, not the hardware.
 """
 
 from types import SimpleNamespace
@@ -33,9 +34,10 @@ class _FakeDai:
         self.Pipeline = Pipeline
 
 
-def test_config_default_is_usb2():
-    assert OakDetectionConfig().max_usb_speed == "HIGH"
-    assert OakDetectionConfig.max_usb_speed == "HIGH"
+def test_config_default_is_usb3():
+    # USB 3 only with the ferrites on the camera cord (Kevin, 2026-12-08).
+    assert OakDetectionConfig().max_usb_speed == "SUPER"
+    assert OakDetectionConfig.max_usb_speed == "SUPER"
 
 
 def test_high_opens_a_device_capped_at_usb2():
@@ -76,6 +78,8 @@ def test_depthai_without_usbspeed_keeps_the_default():
 def test_reader_cap_follows_config_and_falls_back_to_default():
     reader = oak_depth.OakDepthReader.__new__(oak_depth.OakDepthReader)
     reader._det_cfg = None
+    assert reader._max_usb_speed() == "SUPER"
+    reader._det_cfg = SimpleNamespace(max_usb_speed="high")
     assert reader._max_usb_speed() == "HIGH"
     reader._det_cfg = SimpleNamespace(max_usb_speed="super")
     assert reader._max_usb_speed() == "SUPER"

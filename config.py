@@ -1734,16 +1734,17 @@ class OakDetectionConfig:
     # load-bearing: removing it brings back the 0.80 s detection latency
     # (re-measure oak.det_latency_s before any change).
     camera_fps: float = 15.0
-    # 2026-11-06: the OAK's USB 3 (SuperSpeed) link jams the RTK GPS; the
-    # antenna is within 30 cm of the hub. Measured outdoors: camera idle,
-    # 20-23 satellites with RTK float; OAK streaming at USB 3, 10-11
-    # satellites and no RTK, and a GPS that restarts cannot acquire at all
-    # (0 satellites for 4 min, shield on the cut extension repaired). OAK
-    # streaming at USB 2: 32-34 satellites, RTK float. On this cable the plug
-    # orientation picks the speed, so the cap is set here, not by the plug.
+    # USB 3 since 2026-12-08 (Kevin), and only because of the clip-on
+    # ferrites on the camera cord (Tripp Lite U428-006). From 2026-11-05 to
+    # 12-05 the OAK's USB 3 link jammed the RTK GPS: satellites fell and the
+    # 915 MHz corrections stopped within 23 s, so this was "HIGH". With the
+    # ferrites USB 3 kept RTK fixed and the corrections in the open
+    # (docs/rtk_float_investigation.md 2.3e-2.3h). Keep the ferrites on the
+    # cord. If the corrections drop, check the ferrites and the cord first;
+    # "HIGH" is the fallback. On this cord the plug orientation picks the
+    # speed: turned the other way the camera links at USB 2 even with "SUPER".
     # "HIGH" = USB 2 (480 Mbit/s), "SUPER" = USB 3, "" = depthai default.
-    # Before "SUPER": re-test the satellite count with the camera streaming.
-    max_usb_speed: str = "HIGH"
+    max_usb_speed: str = "SUPER"
     # Log-only visual-inertial odometry (depthai BasaltVIO on the Pi,
     # 2026-11-06). False = the camera session exactly as before (UNCALIBRATED
     # IMU reports, no flip, no VIO node). True, on depthai >= 3.6.1 only: the
