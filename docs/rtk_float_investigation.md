@@ -243,6 +243,22 @@ Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact pos
 4. Caveat: the base link was stronger today (RTK fixed before the switch, against float on 2026-12-05). The test does not rule out that a stronger link rode through the same noise. A control on the same day (ferrites off, same spot, USB 3) would separate the two. A pass here is also only 5 min parked: no drive and no long soak on USB 3 yet.
 5. Kevin made USB 3 the default the same day (`max_usb_speed = "SUPER"`), without the longer run or the control. Keep the ferrites on the cord. Watch the first drives on USB 3 (satellites, fix, correction age); `"HIGH"` is the fallback.
 
+**First soak and first drive on USB 3 (2026-12-08, 11:00-12:48).** The default deployed at 11:00:07 (`USB SUPER (cap SUPER)`). The robot stayed parked at the test spot until 12:37, then Kevin drove about 36 m on RC (up to 1.3 m/s, 6 s of full reverse) and about 24 m in a 27 s FOLLOW_ME run. Charger plug off from 11:00 to 12:33:39, and off again from arming at 12:37:04.
+
+| Window (CST) | Fix | Satellites |
+|---|---|---|
+| 10:50:25-11:29:14 (USB 2 until 11:00, then USB 3) | fixed | 22-30 |
+| 11:29:19-11:39:16 | float | 22-26 |
+| 11:39:21-11:58:35 | fixed | 22-27 |
+| 11:58:40-12:30:41 | float (one 10 s fixed spell) | 20-28 |
+| 12:30:46-12:37:12 | fixed | 23-28 |
+| 12:37:17-12:47:49 (drive from 12:37:02, parked again from 12:42:39) | float | 25-29 |
+
+1. No sign of the jam. Corrections came every second all along: 1 s old on 1232 of 1273 status lines, never more than 4 s, also during the drive. The satellites stayed in the 20s; the jam took them to 16.
+2. The fix went to float 12 s into the drive, at full speed, and had not come back 10 min after parking. Parked, it also went to float for 10 min and for 31 min. That is the same midday flicker as on USB 2 before the jam work (2.3a: the first midday fix came only on 2026-11-25), and the charger was off. Not proven: no USB 2 run at this spot and hour to compare.
+3. The GPS heading aligner locked during the drive (12:37:09, offset -102.2°, fix 4).
+4. Camera through the drive: detections 15 fps, depth 12-15 fps, latency 0.15-0.21 s, no reconnect, never stale.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
