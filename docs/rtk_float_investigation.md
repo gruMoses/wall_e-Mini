@@ -259,6 +259,17 @@ Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact pos
 3. The GPS heading aligner locked during the drive (12:37:09, offset -102.2°, fix 4).
 4. Camera through the drive: detections 15 fps, depth 12-15 fps, latency 0.15-0.21 s, no reconnect, never stale.
 
+**USB 2 at the post-drive spot (2026-12-08 14:34-15:14, Kevin's go).** The robot stayed parked where the drive ended (12:42:39), disarmed, arm switch down. On USB 3 it had been float there for 1 h 51 min. Then 40 min on USB 2 (`/home/pi/usbab.sh` under `.deploy_hold`: USB 2 until 3 min of fix or 40 min, then back to USB 3; it came back `USB SUPER (cap SUPER)` at 15:15:20 and the hold was lifted).
+
+| Window (CST) | State | Fix | Satellites | Corrections 1 s old |
+|---|---|---|---|---|
+| 12:42:43-14:34:10 | USB 3 | float on every line | median 29 (25-32) | 1282 of 1333 (max 4 s) |
+| 14:34:42-15:14:45 | USB 2 | **float on all 161 samples** | median 31 (27-34) | 160 of 161 (max 3 s) |
+
+1. USB 2 got no fix either, so USB 3 does not explain the float. Not the spot: the drive ended 1.3 m from where it started (GPS, first row of the first arm log against the last of the second), facing another way. Before the drive the fix was RTK fixed for 54 of 95 min on USB 3; it was lost 12 s into the drive and not regained in 2.5 h on either USB setting. That matches the slow ambiguity resolution of 2.3a (every fix needed a long stationary wait) more than a USB effect.
+2. USB 3 still costs a little: about 2 satellites (median 29 against 31) and slightly fewer 1 s corrections (96 % against 99 %). Too small to explain a lost fix on its own; consistent with the one satellite in the table above.
+3. Not covered: fix acquisition has taken 17-65 min (2.3a), so 40 min of USB 2 is not a full acquisition test. The charger plug cycled (on 14:39-14:44 and from 15:09) with the charger not connected to the robot.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
