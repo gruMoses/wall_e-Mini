@@ -227,6 +227,22 @@ Second run the same afternoon, in the open (the rain had stopped; Kevin parked t
 8. A lead, not separated: twice today the corrections were patchy in the minutes after the robot was parked (12:38-12:43 and 14:25-14:30: 5 s old median, up to 25 s) and steady at 1 s after the next `wall-e` restart (12:44, 14:30). It can be the restart or only the minutes after a move.
 9. Next: the target is now the 915 MHz correction link. Ferrites on the cord at both ends (they act on the cable's common-mode current in that band), the LoRa antenna farther from the camera and the cord, and the body spot of 2.3f with the TinySA. Then this A/B again in the open, with the barn listener up. Pass: the corrections keep coming on USB 3. If the body spot is as loud as the plug, the camera radiates and the remedy is distance or a shield, not the cord.
 
+### 2.3h Ferrites on the new cord: USB 3 keeps the corrections (2026-12-08)
+
+Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact position not recorded here). The cord was not unplugged, so the plug stayed in the USB 3 orientation. Robot parked in the open, then disarmed with the arm switch down for both restarts (Kevin's go). Cap `SUPER` on the Pi only under `.deploy_hold`; `HIGH` restored and the hold lifted at 10:50. The TinySA Pi and the barn listener were off the network.
+
+| Window (CST) | State | Satellites | Fix | Corrections |
+|---|---|---|---|---|
+| 10:23:31-10:44:16 | USB 2 | 28 median (25-30) | **fixed** on 245 of 249 lines, float on 4 | 2 s old or less on 249 of 249 |
+| 10:44:42-10:49:43 | **USB 3** (link up 10:44:38, `5000M`) | **27 median (25-28)** | **fixed on 61 of 61** | **2 s old or less on 60 of 61** (one 3 s) |
+| 10:50:25-10:52:31 | USB 2 again (restart 10:50:05) | 28 median (27-29) | fixed on 26 of 26 | 1 s old on every line |
+
+1. With the ferrites the corrections kept coming on USB 3 for the whole 5 min and the fix stayed RTK fixed. Without them (2.3g, same cord, same orientation, in the open) the corrections stopped 23 s after the link came up. This is the first pass of the A/B since the jam was found on 2026-11-05.
+2. The satellites drop by about one on USB 3 (28 to 27), against 5 with the bare new cord and 14 to 20 with the old cord.
+3. The camera ran normally on USB 3: detections and depth at 15 fps, latency 0.20 s, no reconnect.
+4. Caveat: the base link was stronger today (RTK fixed before the switch, against float on 2026-12-05). The test does not rule out that a stronger link rode through the same noise. A control on the same day (ferrites off, same spot, USB 3) would separate the two. A pass here is also only 5 min parked: no drive and no long soak on USB 3 yet.
+5. So `max_usb_speed = "HIGH"` stays in `config.py` until Kevin decides. Before it moves to `"SUPER"`: a longer USB 3 run (30 min or more, with driving), and keep the ferrites on the cord.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
