@@ -625,16 +625,26 @@ class TestControllerPassesTheFlag(unittest.TestCase):
         self.assertFalse(comp.capture_pending)
         self.assertAlmostEqual(comp.get_status().target_heading_deg, 172.0)
         # Robot at rest on 172: no heading error, so nothing drives it
-        # back. What is left is the tail of the yaw-rate filter.
+        # back. What is left is the tail of the yaw-rate filter: D only,
+        # from the rate at the capture (6 deg/s), fading out. Since
+        # 2026-12-08 the filter is a real low-pass (dterm_ema_alpha 0.9,
+        # about 0.3 s at this 33 ms tick), so the tail is bounded by the
+        # damping of the capture rate and gets 1.5 s to fade. With 0.3 the
+        # bound was 2 bytes and 10 ticks.
         imu.yaw_dps = 0.0
         after = []
-        for _ in range(10):
+        for _ in range(45):
             t = self._tick(ctrl, clock, 1800, 1800)
             self.assertEqual(t.get("pid_error_deg"), 0.0)
             after.append(t.get("imu_correction_applied") or 0.0)
-        self.assertLess(max(abs(c) for c in after), 2.0,
-                        "the hold drove the robot back after the turn")
-        self.assertLess(abs(after[-1]), 0.01)
+        kd = ImuSteeringConfig().kd
+        self.assertLessEqual(max(abs(c) for c in after), kd * 6.0 + 1e-6,
+                             "the hold drove the robot back after the turn")
+        self.assertTrue(all(abs(b) <= abs(a) + 1e-9 for a, b in zip(after, after[1:])),
+                        "the tail must only fade")
+        # Only against the right turn that just ended, never across zero.
+        self.assertTrue(all(c <= 1e-9 for c in after))
+        self.assertLess(abs(after[-1]), 0.05)
 
     def test_with_the_wait_off_the_same_run_drives_back(self):
         """The same run with the old capture: the test above must be able

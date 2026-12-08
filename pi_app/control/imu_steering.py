@@ -260,6 +260,7 @@ class ImuSteeringCompensator:
                 self.state.is_available = True
                 self.state.error_count = 0
                 self.state.last_update_time = now
+                self._yaw_rate_ema = None  # nothing from before the outage
                 self._note_sample_age(data)
             self.init_error = None
             logger.warning("IMU steering recovered: reads are succeeding again")
@@ -350,6 +351,11 @@ class ImuSteeringCompensator:
                 # The operator steers: a waiting capture is dropped. The
                 # next return to neutral asks again.
                 self._capture_pending_s = None
+                # No hold runs while steering, so the D-term filter is not
+                # fed. Clear it: the next hold starts it from the rate then,
+                # not from the rate frozen before the turn (2026-12-08).
+                with self.lock:
+                    self._yaw_rate_ema = None
 
             # On entering neutral, capture timestamp and optionally dwell before locking target
             if is_neutral and not was_neutral:
@@ -473,6 +479,12 @@ class ImuSteeringCompensator:
         self.state.integral_error = 0.0
         self._capture_pending_s = None
         self._capture_wait_sign = 0.0
+        # A new hold starts the D-term filter from the raw rate. The phone
+        # and FOLLOW_ME paths capture here every tick without a hold tick,
+        # so a value from before them would otherwise come back (Opus
+        # review, 2026-12-08). set_target_heading (WAYPOINT_NAV, every
+        # tick) does not come here and keeps its filter.
+        self._yaw_rate_ema = None
         return True
 
     @property
@@ -518,10 +530,19 @@ class ImuSteeringCompensator:
             # Integral term
             i_term = 0.0 if rate_only else self.config.ki * self.state.integral_error
             
-            # Derivative term (yaw rate damping). Optional EMA filter is disabled by default.
+            # Derivative term (yaw rate damping). dterm_ema_alpha low-passes
+            # the yaw rate; alpha is the weight of the OLD value (config.py).
             d_yaw = self.state.yaw_rate_dps
             alpha_d = float(getattr(self.config, "dterm_ema_alpha", 0.0))
-            if 0.0 < alpha_d < 1.0:
+            if rate_only:
+                # The capture wait decides on the RAW rate (_still_rotating,
+                # _rotation_reversed), so its damping uses the raw rate too.
+                # A filtered rate lags: at the capture it would still push
+                # against a rotation that has ended, and after a reversal it
+                # would push with the new rotation (Grok, 2026-12-08). The
+                # hold after the capture starts the filter from the raw rate.
+                self._yaw_rate_ema = None
+            elif 0.0 < alpha_d < 1.0:
                 if self._yaw_rate_ema is None:
                     self._yaw_rate_ema = d_yaw
                 else:

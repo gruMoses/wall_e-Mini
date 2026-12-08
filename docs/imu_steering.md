@@ -117,6 +117,17 @@ if imu_status:
 ### Excessive Corrections
 - Reduce `kp` gain
 - Increase `deadband_deg`
+- Tracks twitch while driving straight (2026-12-08): the D term passes gyro noise.
+  `dterm_ema_alpha` low-passes the yaw rate the D term uses. It is the weight of
+  the OLD value, so a larger value filters more; the time constant is about
+  `loop_dt / -ln(alpha)` (0.9 at the 22 ms loop: about 0.2 s). At 0.3 it filtered
+  almost nothing and the RC drive twitched; the phone drive has no heading hold.
+  The filter runs in the hold only. The MANUAL capture wait after a turn uses the
+  raw rate for its decision and its damping: a lagging filter would push on after
+  the rotation stopped (Grok, 2026-12-08). Each hold starts the filter from the
+  raw rate.
+  Check: `pid.d` in the armed-session log changes by less than about 2 bytes per
+  0.1 s sample on a straight run.
 
 ### Oscillations
 - Reduce `kp` gain

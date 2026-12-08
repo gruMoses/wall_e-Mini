@@ -192,8 +192,27 @@ class ImuSteeringConfig:
     # Optional IMU lever-arm mitigation toggle for A/B testing.
     # Keep disabled for the known-good setup above.
     oak_use_gravity_projected_yaw_rate: bool = False
-    # Optional derivative-term EMA filtering (0.0 disables).
-    dterm_ema_alpha: float = 0.3
+    # Low-pass on the yaw rate the D term uses (0.0 disables). The filter is
+    # ema = alpha * ema + (1 - alpha) * new: alpha is the weight of the OLD
+    # value, so a larger alpha filters more. Time constant about
+    # loop_dt / -ln(alpha): at 0.9 and the measured 22-36 ms control loop,
+    # 0.21-0.34 s.
+    # 0.9 since 2026-12-08 (Kevin: the RC drive is not smooth, the phone
+    # is). At 0.3 (0.02-0.03 s) it filtered almost nothing: on straight RC
+    # driving the D term passed gyro noise to the tracks, about 1.8 bytes
+    # per 0.1 s median and 6.3 at p90, with the sign flipping about once a
+    # second, while the sticks moved the turn command 0.5 byte at p75
+    # (logs 2026-12-05 to 12-08). The phone path has no heading hold, so it
+    # had none of this. A sim with the logged plant (0.7 deg/s per byte,
+    # 0.47 s lag, 45 Hz): correction jitter 6.8 -> 1.4 bytes per 0.1 s,
+    # heading error and the response to a yaw kick unchanged.
+    # The filter runs only in the hold after the target is captured. The
+    # MANUAL capture wait after a turn (D term only) keeps the raw rate: it
+    # decides on the raw rate, and a lagging filter would push on after the
+    # rotation stopped (Grok, 2026-12-08). Each hold starts the filter from
+    # the raw rate: after a capture (also after a phone or FOLLOW_ME stretch),
+    # a turn, a stale episode or an IMU recovery (Opus review, 2026-12-08).
+    dterm_ema_alpha: float = 0.9
 
     # Speed-dependent gain scheduling: at higher wheel speed, each byte of
     # correction produces more turning, so we attenuate the PID output.
