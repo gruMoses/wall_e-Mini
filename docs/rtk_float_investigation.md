@@ -270,6 +270,17 @@ Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact pos
 2. USB 3 still costs a little: about 2 satellites (median 29 against 31) and slightly fewer 1 s corrections (96 % against 99 %). Too small to explain a lost fix on its own; consistent with the one satellite in the table above.
 3. Not covered: fix acquisition has taken 17-65 min (2.3a), so 40 min of USB 2 is not a full acquisition test. The charger plug cycled (on 14:39-14:44 and from 15:09) with the charger not connected to the robot.
 
+**Drive and park on USB 3 (2026-12-09 16:27-17:51).** Kevin drove on RC from 16:27 to 16:30 (`arm_20261209_162658.log`, `arm_20261209_163014.log`), then the robot stayed parked and armed in the open, charger not connected (BMS).
+
+| Window (CST) | Fix | Satellites | Corrections |
+|---|---|---|---|
+| 16:26:58-16:29:19 (leaving the garage area) | DGPS (2) | median 15 (12-22) | age 0 s, station 3335 |
+| 16:29:19-17:23:08 (drive to 16:30, then parked) | float | median 27 (20-30) | 3 s old or less |
+| 17:23:13-17:50:48 (parked) | **fixed** | median 25 (23-28) | 3 s old or less |
+
+1. Fixed after 53 min parked in float, at about sunset (17:22), and held for 27 min; the fixed position stayed within 8 cm. The same sunset timing as 2.3a, and an acquisition time inside the 17-65 min seen there.
+2. Corrections came every 1-3 s through the float, so this is not the USB 3 jam (that stops the corrections).
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
