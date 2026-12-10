@@ -281,6 +281,20 @@ Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact pos
 1. Fixed after 53 min parked in float, at about sunset (17:22), and held for 27 min; the fixed position stayed within 8 cm. The same sunset timing as 2.3a, and an acquisition time inside the 17-65 min seen there.
 2. Corrections came every 1-3 s through the float, so this is not the USB 3 jam (that stops the corrections).
 
+**3 ft cord, no ferrites, then ferrites (2026-12-10).** Kevin replaced the 6 ft cord with a 3 ft Tripp Lite (same series as 2.3g). The camera reconnected by itself at 15:41:15 as `USB SUPER (cap SUPER)`, link `5000M`, 15 fps, latency 0.18 s. No ferrites. He drove it out of the garage (15:45:10-15:45:50) and parked it in the open, disarmed, not moved after that. No restart, no `.deploy_hold`: USB 3 is the default. At about 17:25 he clipped the ferrites on with the camera running (the camera range read 0-0.5 m from 17:24:54 to 17:25:34 while he was at it; no reconnect). The charger plug cycled (on 17:00-17:05 and 17:20-17:26) with the charger not connected to the robot.
+
+| Window (CST) | State | Satellites | Fix | Corrections 2 s old or less |
+|---|---|---|---|---|
+| 15:46:00-16:39:59 | 3 ft cord, no ferrites (satellites still rising from the garage until about 15:50) | 11 to 28 | float on every line | every line |
+| 16:40:00-17:24:50 | 3 ft cord, no ferrites | median 27 (23-29) | **fixed on 71 of 537** (16:56:28-17:01:59 and 17:05:15-17:05:40) | 536 of 537 (max 3 s) |
+| 17:10:00-17:24:50 | 3 ft cord, no ferrites (last 15 min before) | median 27 (26-29) | float | 178 of 178 |
+| 17:25:40-17:32:10 | **3 ft cord with ferrites** | median 28 (26-29) | float | 78 of 78 |
+
+1. The 3 ft cord does not jam the corrections without ferrites: 1 h 39 min at USB 3 in the open with corrections on every status line, and an RTK fix for about 6 min. The bare 6 ft cord lost the corrections 23 s after the link came up (2.3g).
+2. The ferrites made no visible difference on the 3 ft cord: 27 to 28 satellites, within the drift of the hour before (16:55-17:05 also reached 28-29 without them). The receiver reports no signal strength, so the satellite count is the only measure; 7 min with ferrites is short.
+3. Not separated: the base link strength on the day (no same-day 6 ft control, the barn listener not checked). The fix was float for most of the run; its one spell came shortly before sunset, as on 12-09.
+4. Kept the ferrites on anyway: they cost nothing.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
