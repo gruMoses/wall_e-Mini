@@ -295,6 +295,23 @@ Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact pos
 3. Not separated: the base link strength on the day (no same-day 6 ft control, the barn listener not checked). The fix was float for most of the run; its one spell came shortly before sunset, as on 12-09.
 4. Kept the ferrites on anyway: they cost nothing.
 
+**How long a fix holds (2026-12-06 to 12-10, from the `RTK GPS fix_quality` journal lines).** Every fixed spell in the open, with what ended it:
+
+| Fixed from (CST) | Held | Ended by |
+|---|---|---|
+| 12-06 17:22:11, 17:23:41 | 1.2 min, 0.6 min | nothing seen |
+| 12-08 10:23:49 | 65.5 min | nothing seen (camera range steady at 2.08 m, nobody near) |
+| 12-08 11:39:17 | 19.3 min | nothing seen (same) |
+| 12-08 11:59:54 | 0.1 min | nothing seen |
+| 12-08 12:30:42 | 6.5 min | the drive: float 12 s after arming |
+| 12-09 17:23:10 | 28.2 min | the drive: float 5 s after arming |
+| 12-10 16:56:24 | 5.5 min | something within about 1 m of the robot at 17:01:29-17:01:34 (camera range 0.86 m, satellites 27 to 23 for one line); float 25 s later |
+| 12-10 17:05:11 | 0.5 min | nothing seen |
+| 12-10 17:33:56 | 3.6 min | the drive back in: float 20 s after arming |
+
+1. Every drive this week lost the fix within 5-20 s, and no fix came back while moving. Parked, the fix also drops with nobody near, and a new one takes 17-70 min. Corrections were 1 s old through all of it, and HDOP stayed 0.4-0.8.
+2. So the fix is marginal: the rover only just resolves the carrier-phase ambiguities, and a small disturbance (motion, a body shading the antenna, a changing reflection) breaks it. This points back at causes 1, 2 and 4 of section 3 (thin correction epochs, L1-only, the rover antenna without a ground plane), not at USB 3 or the correction link timing. The robot's logs cannot separate them; the short-baseline test (section 4) or the antenna on a metal plate at the handlebars can.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
