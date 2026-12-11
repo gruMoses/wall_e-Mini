@@ -312,6 +312,21 @@ Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact pos
 1. Every drive this week lost the fix within 5-20 s, and no fix came back while moving. Parked, the fix also drops with nobody near, and a new one takes 17-70 min. Corrections were 1 s old through all of it, and HDOP stayed 0.4-0.8.
 2. So the fix is marginal: the rover only just resolves the carrier-phase ambiguities, and a small disturbance (motion, a body shading the antenna, a changing reflection) breaks it. This points back at causes 1, 2 and 4 of section 3 (thin correction epochs, L1-only, the rover antenna without a ground plane), not at USB 3 or the correction link timing. The robot's logs cannot separate them; the short-baseline test (section 4) or the antenna on a metal plate at the handlebars can.
 
+**Untouched morning in the open (2026-12-11, 09:39-13:19).** Kevin drove the robot out at 09:38:40 and parked it, disarmed; he chose to leave it alone (nobody within 1.2 m of the camera the whole time, checked live). 3 ft cord, USB 3, ferrites on, charger plug off. Corrections 1 s old throughout, 23-29 satellites, HDOP 0.5-0.7.
+
+| Window (CST) | Fixed | Spells |
+|---|---|---|
+| 09:39:34-09:50:29 | 0 % | float 11 min from parking (the fastest first fix this week) |
+| 09:50-10:30 | 73 % | fixed 10.7, 17.4 and 7.9 min; losses back in 10 s to 2.3 min |
+| 10:30-11:30 | 78 % | fixed up to 36.5 min (10:37:23-11:13:52); losses back in 2-5 min |
+| 11:30-12:30 | 3 % | flapping at 11:32, fixed 1.3 min at 11:44:51, float from 11:46:07 |
+| 12:30-13:19:33 | 0 % | float until Kevin armed at 13:19:33 (93 min in all) |
+
+1. The fix drops with nobody near and nothing changing on the robot (10:21:41: camera range steady at 2.70 m, satellites 26-27).
+2. A strong time-of-day effect at a fixed spot and a fixed robot state: good in the morning, gone from about 11:30. On 2026-12-08 (another spot) the fix was also good until 11:29 and flickered after; the fixes of 12-09 and 12-10 came near sunset. Midday float with good mornings and evenings is the pattern of 2.2 and 2.3a.
+3. Not PV: the house battery was full from 10:00 and PV followed the load. PV was highest (up to 2 kW) from 09:45 to 10:30, while the fix was good, and from 11:30 it cycled 60-530 W exactly as it had from 11:00 to 11:30, while the fix was still good. Same rejection as 2.3a.
+4. What changes at a fixed spot with the time of day is the sky: which satellites are up and how their signals reflect off the house and the robot. If the rover needs the satellites that also send the second band (L5/E5a; cause 2 of section 3), a midday shortage of them would do this. Test: the same spot at the same hours on another day. A GPS sky repeats about 4 min earlier each day, so if the bad window moves with it, the cause is the sky (geometry or multipath), not the robot or the base.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
