@@ -395,6 +395,29 @@ With the plate in the open, satellites at 45° or higher read (median, max): L1 
 5. Still open: the slow first fix from a cold start in the open (11-15 min on 12-11), and the base end (tap on P1, 2.6), which matters only if the mount does not fix the fix.
 6. Next: build the handlebar mount with a metal plate (this size or bigger) under the antenna and the cord and Pi below it; then a parked hold over a whole day and a drive.
 
+Plate size (Kevin): 7 × 11.5 in (18 × 29 cm), antenna in the middle.
+
+**Afternoon, same spot (2026-12-12, 12:13-14:16).** Nobody touched the robot between the changes.
+
+| Time (CST) | Antenna | Fix |
+|---|---|---|
+| 12:13:15-13:13:51 | raised plate on the robot | fixed |
+| 13:13:51 | plate taken off, antenna still raised on the robot | 6 s float, fixed again 13:13:57 |
+| 13:14-13:58 | no plate | fixed the whole time |
+| about 13:59 | antenna on the plate, moved about 2 m from the robot, 24 in (0.6 m) off the ground | fixed, no drop |
+
+Fixed from 12:13:15 to at least 14:16 (2 h at midday) with one 6 s drop.
+
+| Signal change, same satellites | below 20° | 20-45° | 45° and up |
+|---|---|---|---|
+| Plate off at 13:14 (5 min before vs 5 min after) | -3.5 dB | -4.3 dB | -5.0 dB |
+| No plate to off the robot on the plate at 13:59 | +1.8 dB | +5.8 dB | +5.5 dB |
+| On the robot with plate (12:45-13:13) vs off the robot with plate (14:00-14:16) | -3.8 dB | +1.3 dB | +2.0 dB |
+
+1. The plate's 4-5 dB showed a second time. This time the fix held without the plate for 44 min: untouched, the noon margin was enough. The first plate-off (12:05) lost the fix while the antenna was handled.
+2. Off the robot on the plate, satellites above 20° are 1-2 dB stronger than on the robot with the raised plate. The robot still costs a little, much less than the missing plate. Low satellites read about 4 dB weaker at 0.6 m, which is lower than the handlebar height, but that comparison spans an hour, so the sky changed too.
+3. So the raised plate on the robot gets most of the gain; height helps the low satellites.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
