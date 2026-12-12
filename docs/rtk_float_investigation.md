@@ -347,6 +347,18 @@ Corrections were 2 s old or less on every line. Nobody was near the robot during
 5. Plate against bare wood: both held without a real drop, so this evening cannot separate them.
 6. Next: mount the antenna high on the robot (the handlebars, Kevin's 2026-11-10 idea) on a metal plate, with the cord and the Pi below the plate, and repeat a parked hold test and a short drive. If it holds like today's off-robot runs, that is the fix; if not, the robot's noise (not its shape) is the suspect.
 
+**Drive back in with the antenna on the plate, on top of the robot (2026-12-11 18:46-18:48).** Kevin put the plate with the antenna on top of the robot and drove from the base spot back to the garage on RC.
+
+| Time (CST) | Fix | Notes |
+|---|---|---|
+| 18:46:38-18:48:01 | **fixed through the drive** | 72 m at up to 1.4 m/s, with stops; 30 satellites |
+| 18:48:01 | float | near the end of the drive, by the buildings; parked 18:48:43 |
+| 18:50:56 | DGPS, no corrections | in the garage, 16 s after the charger plug came on (18:50:40) |
+
+1. The first drive this week that kept the fix: 83 s and 72 m. With the antenna in its usual place every drive lost it within 5-20 s (12-08 12:37, 12-09 17:51, 12-10 17:37, 12-11 15:32). Two of those were in the evening window too, so the time of day does not explain it.
+2. With the off-robot runs above, this makes the antenna mount the main lever: higher, on a plate, clear of the robot. Build it at the handlebars (or on top) with a plate under the antenna and the cord and Pi below it.
+3. The corrections stopped in the garage 16 s after the charger came on: the charger's 915 MHz noise of 2.3d, inside the garage where the link is thin (2.3c). Expected; no fix is needed there.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
