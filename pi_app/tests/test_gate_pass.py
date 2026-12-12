@@ -1,0 +1,1296 @@
+"""Phase 1 gate-pass: BEV, analysis, and the tick-driven controller."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from pi_app.control.gate_pass import (
+    BevCell,
+    CameraPose,
+    GapDebouncer,
+    GateAnalysis,
+    GatePassConfig,
+    GatePassController,
+    GatePassInput,
+    GatePassRequest,
+    GatePassState,
+    GateVerdict,
+    StopTierDet,
+    analyze_gate_bev,
+    build_bev,
+    camera_pose_from_gravity,
+    camera_pose_with_pitch_deg,
+)
+
+H, W = 400, 640
+K = (456.8863220214844, 456.9386901855469, 334.9549865722656, 198.70880126953125)
+FX, FY, CX, CY = K
+
+
+def _cfg(**kw) -> GatePassConfig:
+    return GatePassConfig(**kw)
+
+
+def _level_pose(cfg: GatePassConfig | None = None) -> CameraPose:
+    cfg = cfg or GatePassConfig()
+    return CameraPose(cfg.camera_height_m, (0.0, 1.0, 0.0), "fallback", 0.0)
+
+
+def _z_interval(coeff: np.ndarray, off: np.ndarray, lo: float, hi: float) -> tuple[np.ndarray, np.ndarray]:
+    """z such that coeff * z + off is in [lo, hi)."""
+    lo_s = lo - off
+    hi_s = hi - off
+    z_lo = np.full(coeff.shape, -np.inf)
+    z_hi = np.full(coeff.shape, np.inf)
+    pos = coeff > 1e-9
+    neg = coeff < -1e-9
+    z_lo[pos] = lo_s[pos] / coeff[pos]
+    z_hi[pos] = hi_s[pos] / coeff[pos]
+    z_lo[neg] = hi_s[neg] / coeff[neg]
+    z_hi[neg] = lo_s[neg] / coeff[neg]
+    tiny = ~pos & ~neg
+    inside = tiny & (off >= lo) & (off < hi)
+    z_lo[tiny] = np.where(inside[tiny], -np.inf, np.inf)
+    z_hi[tiny] = np.where(inside[tiny], np.inf, -np.inf)
+    return z_lo, z_hi
+
+
+def render_scene(
+    boxes: list[tuple[float, float, float, float, float, float]],
+    pose: CameraPose | None = None,
+    cfg: GatePassConfig | None = None,
+    ground: bool = True,
+) -> np.ndarray:
+    """Ray-cast AABBs (x0,x1,z0,z1,h0,h1) plus an optional ground plane."""
+    cfg = cfg or GatePassConfig()
+    pose = pose or _level_pose(cfg)
+    from pi_app.control.gate_pass import _level_axes
+
+    d, f, r = _level_axes(pose)
+    offset = cfg.camera_x_offset_m
+    height = pose.height_m
+    u = np.arange(W, dtype=np.float64)
+    v = np.arange(H, dtype=np.float64)
+    xn = (u - CX) / FX
+    yn = (v - CY) / FY
+    xn_g, yn_g = np.meshgrid(xn, yn)
+    ddir = d[0] * xn_g + d[1] * yn_g + d[2]
+    rdir = r[0] * xn_g + r[1] * yn_g + r[2]
+    fdir = f[0] * xn_g + f[1] * yn_g + f[2]
+    z_hit = np.full((H, W), np.inf)
+    if ground:
+        ok = ddir > 1e-6
+        zg = np.where(ok, height / np.where(ok, ddir, 1.0), np.inf)
+        zfg = zg * fdir
+        good = ok & (zg > 0.2) & (zg < 6.5) & (zfg >= 0.2) & (zfg < 6.5)
+        z_hit = np.where(good, zg, z_hit)
+    zeros = np.zeros_like(xn_g)
+    for x0, x1, z0, z1, h0, h1 in boxes:
+        zx0, zx1 = _z_interval(rdir, zeros + offset, x0, x1)
+        zz0, zz1 = _z_interval(fdir, zeros, z0, z1)
+        # h = height - z * ddir in [h0, h1) => z * ddir in (height-h1, height-h0]
+        zh0, zh1 = _z_interval(ddir, zeros, height - h1, height - h0)
+        lo = np.maximum(np.maximum(zx0, zz0), zh0)
+        hi = np.minimum(np.minimum(zx1, zz1), zh1)
+        hit = (hi - lo) > 1e-6
+        zc = np.where(hit, np.maximum(lo, 0.2), np.inf)
+        z_hit = np.minimum(z_hit, zc)
+    depth = np.zeros((H, W), dtype=np.uint16)
+    ok = np.isfinite(z_hit) & (z_hit > 0.2) & (z_hit < 6.5)
+    depth[ok] = np.clip(np.round(z_hit[ok] * 1000.0), 1, 6500).astype(np.uint16)
+    return depth
+
+
+def _posts(gap_m: float, z: float = 3.0, post_w: float = 0.12, height: float = 1.5):
+    half = 0.5 * gap_m
+    return [
+        (-half - post_w, -half, z - 0.10, z + 0.10, 0.16, height),
+        (half, half + post_w, z - 0.10, z + 0.10, 0.16, height),
+    ]
+
+
+def _wings(gap_m: float, z: float = 3.0) -> list:
+    half = 0.5 * gap_m
+    return [
+        (-2.4, -half, z - 0.10, z + 0.10, 0.16, 1.4),
+        (half, 2.4, z - 0.10, z + 0.10, 0.16, 1.4),
+    ]
+
+
+def _leaf(x0: float, x1: float, z: float = 3.0) -> list:
+    return [(x0, x1, z - 0.08, z + 0.08, 0.16, 1.30)]
+
+
+def closed_gate(z: float = 3.0) -> list:
+    return _posts(1.6, z=z) + _wings(1.6, z=z) + _leaf(-0.80, 0.80, z=z)
+
+
+def open_gate(gap_m: float = 1.6, z: float = 3.0) -> list:
+    return _posts(gap_m, z=z) + _wings(gap_m, z=z)
+
+
+def _bev(depth, pose=None, cfg=None):
+    cfg = cfg or GatePassConfig()
+    pose = pose or _level_pose(cfg)
+    return build_bev(depth, K, pose, cfg)
+
+
+def _analyze(depth, pose=None, cfg=None, extra=None, committed=None):
+    cfg = cfg or GatePassConfig()
+    bev = _bev(depth, pose, cfg)
+    return bev, analyze_gate_bev(bev, cfg, extra_blockers=extra, committed_distance_m=committed)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+
+def test_config_heading_budget_3_deg_passes_6_deg_fails():
+    GatePassConfig()
+    GatePassConfig(heading_abort_deg=3.0)
+    with pytest.raises(ValueError, match="heading-abort"):
+        GatePassConfig(heading_abort_deg=6.0)
+    with pytest.raises(ValueError):
+        GatePassConfig(creep_v_cmd=0.0)
+    with pytest.raises(ValueError):
+        GatePassConfig(watch_timeout_s=-1.0)
+    with pytest.raises(ValueError):
+        GatePassConfig(min_clear_width_m=0.9, robot_width_m=0.82)
+
+
+def test_config_default_drift_fits_half_clearance():
+    cfg = GatePassConfig()
+    half = (cfg.min_clear_width_m - cfg.robot_width_m) / 2.0
+    travel = cfg.handoff_z_m + cfg.camera_to_rear_m
+    drift = cfg.handoff_max_offset_m + math.tan(math.radians(cfg.heading_abort_deg)) * travel
+    assert drift <= half
+
+
+# ---------------------------------------------------------------------------
+# BEV geometry
+# ---------------------------------------------------------------------------
+
+
+def test_projection_wall_and_post_land_in_right_cells():
+    cfg = _cfg()
+    wall = [(-2.0, 2.0, 2.95, 3.05, 0.2, 1.2)]
+    depth = render_scene(wall, cfg=cfg)
+    bev = _bev(depth, cfg=cfg)
+    iz = int(round((3.0 - cfg.z_min_m) / cfg.cell_m))
+    band = bev.occupied[iz - 1 : iz + 2, :]
+    assert band.any()
+    # Occupied rows cluster around 3.0 m.
+    rows = np.nonzero(bev.occupied.any(axis=1))[0]
+    z_occ = cfg.z_min_m + (rows + 0.5) * cfg.cell_m
+    assert abs(float(np.median(z_occ)) - 3.0) <= 0.10
+
+    post = [(0.95, 1.05, 2.9, 3.1, 0.2, 1.2)]
+    depth = render_scene(post, cfg=cfg)
+    bev = _bev(depth, cfg=cfg)
+    cols = np.nonzero(bev.occupied.any(axis=0))[0]
+    x_occ = cfg.x_min_m + (cols + 0.5) * cfg.cell_m
+    assert abs(float(np.median(x_occ)) - 1.0) <= 0.10
+    # cx is not W/2; a centred post is not assumed.
+    assert abs(CX - W / 2) > 10.0
+
+
+def test_camera_x_offset_shifts_post():
+    cfg0 = _cfg(camera_x_offset_m=0.0)
+    depth = render_scene([(0.95, 1.05, 2.9, 3.1, 0.2, 1.2)], cfg=cfg0)
+    bev0 = build_bev(depth, K, _level_pose(cfg0), cfg0)
+    cfg1 = _cfg(camera_x_offset_m=0.20)
+    bev1 = build_bev(depth, K, _level_pose(cfg1), cfg1)
+    cols0 = np.nonzero(bev0.occupied.any(axis=0))[0]
+    cols1 = np.nonzero(bev1.occupied.any(axis=0))[0]
+    x0 = cfg0.x_min_m + (float(np.median(cols0)) + 0.5) * cfg0.cell_m
+    x1 = cfg1.x_min_m + (float(np.median(cols1)) + 0.5) * cfg1.cell_m
+    assert x1 - x0 == pytest.approx(0.20, abs=0.06)
+
+
+def test_height_slice_ground_floor_and_ceiling():
+    cfg = _cfg()
+    low = render_scene([(-1.0, 1.0, 2.9, 3.1, 0.0, 0.12)], cfg=cfg)
+    mid = render_scene([(-1.0, 1.0, 2.9, 3.1, 0.16, 0.40)], cfg=cfg)
+    high = render_scene([(-1.0, 1.0, 2.9, 3.1, 1.6, 2.2)], cfg=cfg)
+    assert not _bev(low, cfg=cfg).occupied.any()
+    assert _bev(mid, cfg=cfg).occupied.any()
+    assert not _bev(high, cfg=cfg).occupied.any()
+
+
+def test_area_rule_sky_speckle_vs_far_post():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    depth = np.zeros((H, W), dtype=np.uint16)
+    # 18 px at 0.4 m near image top (sky-like), same cell.
+    u0, v0 = int(CX), 20
+    for i in range(18):
+        depth[v0 + (i % 6), u0 + (i // 6)] = 400
+    bev = build_bev(depth, K, pose, cfg)
+    # Those pixels may not even land in-grid (z=0.4 ~ z_min). Either way, not occupied.
+    # Force a cluster at 0.4 m in-grid: z_min is 0.35, 0.4 is in.
+    assert bev.occupied.sum() == 0 or bev.area_m2[bev.occupied].max() < cfg.cell_min_area_m2
+
+    depth = np.zeros((H, W), dtype=np.uint16)
+    v_mid = int(CY + 20)
+    u_mid = int(CX)
+    for i in range(6):
+        depth[v_mid, u_mid + i] = 3000
+    bev = build_bev(depth, K, pose, cfg)
+    assert bev.occupied.any()
+
+    depth = np.zeros((H, W), dtype=np.uint16)
+    for i in range(4):
+        depth[v_mid, u_mid + i] = 3000
+    bev = build_bev(depth, K, pose, cfg)
+    assert not bev.occupied.any()
+
+
+def test_edge_mask_drops_first_8_columns():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    depth = np.zeros((H, W), dtype=np.uint16)
+    depth[:, :8] = 3000
+    bev = build_bev(depth, K, pose, cfg)
+    assert not bev.occupied.any()
+
+
+def test_pose_gravity_and_tilt():
+    cfg = _cfg()
+    level = camera_pose_from_gravity((0.0, -9.81, 0.0), cfg)
+    assert level.source == "gravity"
+    assert level.tilt_deg == pytest.approx(0.0, abs=0.2)
+    bad = camera_pose_from_gravity((0.0, -8.0, 0.0), cfg)
+    assert bad.source == "fallback"
+    depth = render_scene(closed_gate(), cfg=cfg)
+    tilted = CameraPose(cfg.camera_height_m, (0.0, 1.0, 0.0), "gravity", 7.0)
+    _bev_g, analysis = _analyze(depth, pose=tilted, cfg=cfg)
+    assert analysis.status is GateVerdict.UNKNOWN
+    assert analysis.blocked_reason == "tilt"
+
+
+def test_3_deg_pitch_keeps_wall_row():
+    cfg = _cfg()
+    wall = [(-2.0, 2.0, 2.95, 3.05, 0.2, 1.2)]
+    pose = camera_pose_with_pitch_deg(3.0, cfg)
+    depth = render_scene(wall, pose=pose, cfg=cfg)
+    bev = build_bev(depth, K, pose, cfg)
+    rows = np.nonzero(bev.occupied.any(axis=1))[0]
+    z_occ = cfg.z_min_m + (rows + 0.5) * cfg.cell_m
+    assert abs(float(np.median(z_occ)) - 3.0) <= 0.10
+
+
+def test_ground_mismatch_wrong_camera_height():
+    cfg = _cfg()
+    pose_wrong = CameraPose(cfg.camera_height_m + 0.15, (0.0, 1.0, 0.0), "fallback", 0.0)
+    depth = render_scene(open_gate(), pose=_level_pose(cfg), cfg=cfg)
+    _bev_g, analysis = _analyze(depth, pose=pose_wrong, cfg=cfg)
+    assert analysis.status is GateVerdict.UNKNOWN
+    assert analysis.blocked_reason == "ground_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# Three-state holes and classification
+# ---------------------------------------------------------------------------
+
+
+def _punch_opening(depth, analysis, cfg, mode="zero"):
+    from pi_app.control.gate_pass import backproject_chassis
+
+    pose = _level_pose(cfg)
+    x, _h, zf, valid = backproject_chassis(depth, K, pose, cfg)
+    half = 0.5 * cfg.min_clear_width_m
+    cx = float(analysis.center_x_m or 0.0)
+    z_gate = float(analysis.gate_z_m or 3.0)
+    mask = valid & (x >= cx - half) & (x < cx + half) & (zf >= z_gate - 0.55) & (zf < z_gate + 0.55)
+    out = np.array(depth, copy=True)
+    out[mask] = 0 if mode == "zero" else 200
+    return out
+
+
+def test_zeroed_rectangle_over_opening_is_not_open():
+    cfg = _cfg()
+    depth = render_scene(open_gate(1.6), cfg=cfg)
+    _bev_g, analysis = _analyze(depth, cfg=cfg)
+    assert analysis.status is GateVerdict.OPEN
+    punched = _punch_opening(depth, analysis, cfg, "zero")
+    _b2, a2 = _analyze(punched, cfg=cfg)
+    assert a2.status is not GateVerdict.OPEN
+
+
+def test_sub_min_depth_over_opening_is_not_open():
+    cfg = _cfg()
+    depth = render_scene(open_gate(1.6), cfg=cfg)
+    _bev_g, analysis = _analyze(depth, cfg=cfg)
+    punched = _punch_opening(depth, analysis, cfg, "near")
+    _b2, a2 = _analyze(punched, cfg=cfg)
+    assert a2.status is not GateVerdict.OPEN
+
+
+def test_all_zero_frame_is_unknown_never_open():
+    cfg = _cfg()
+    depth = np.zeros((H, W), dtype=np.uint16)
+    _bev_g, analysis = _analyze(depth, cfg=cfg)
+    assert analysis.status is GateVerdict.UNKNOWN
+    assert analysis.status is not GateVerdict.OPEN
+    all_sat = np.full((H, W), 65535, dtype=np.uint16)
+    _b2, a2 = _analyze(all_sat, cfg=cfg)
+    assert a2.status is not GateVerdict.OPEN
+    tiny = np.zeros((1, 1), dtype=np.uint16)
+    bev = build_bev(tiny, K, _level_pose(cfg), cfg)
+    a3 = analyze_gate_bev(bev, cfg)
+    assert a3.status is not GateVerdict.OPEN
+
+
+def test_synthetic_closed_partial_open():
+    cfg = _cfg()
+    _b, closed = _analyze(render_scene(closed_gate(), cfg=cfg), cfg=cfg)
+    assert closed.status is GateVerdict.CLOSED
+    _b, partial = _analyze(render_scene(open_gate(0.6), cfg=cfg), cfg=cfg)
+    assert partial.status is GateVerdict.PARTIAL
+    assert partial.blocked_reason == "too_narrow"
+    _b, opened = _analyze(render_scene(open_gate(1.6), cfg=cfg), cfg=cfg)
+    assert opened.status is GateVerdict.OPEN
+    assert opened.clear_width_m <= 1.6 + 1e-9
+    assert opened.clear_width_m >= 1.50 - 0.10
+
+
+def test_leaf_in_look_ahead_is_partial_post_beyond_is_open():
+    cfg = _cfg()
+    in_lane = open_gate(1.6, z=3.0) + [(-0.2, 0.2, 4.4, 4.6, 0.2, 1.2)]
+    _b, a = _analyze(render_scene(in_lane, cfg=cfg), cfg=cfg)
+    assert a.status is GateVerdict.PARTIAL
+    beyond = open_gate(1.6, z=3.0) + [(-0.2, 0.2, 5.3, 5.5, 0.2, 1.2)]
+    _b, a2 = _analyze(render_scene(beyond, cfg=cfg), cfg=cfg)
+    assert a2.status is GateVerdict.OPEN
+
+
+def test_tall_grass_and_sky_do_not_occupy():
+    cfg = _cfg()
+    grass = open_gate(1.6) + [(-0.4, 0.4, 1.0, 1.2, 0.0, 0.12)]
+    _b, a = _analyze(render_scene(grass, cfg=cfg), cfg=cfg)
+    assert a.status is GateVerdict.OPEN
+    # Sky: high pixels already 0 in the renderer; add a tall box above ceiling.
+    sky = open_gate(1.6) + [(-0.4, 0.4, 2.0, 2.2, 1.6, 3.0)]
+    _b, a2 = _analyze(render_scene(sky, cfg=cfg), cfg=cfg)
+    assert a2.status is GateVerdict.OPEN
+
+
+def test_visibility_and_bearing():
+    cfg = _cfg()
+    # Gap far to the right, partly out of FOV.
+    boxes = _posts(1.6, z=3.0)
+    # Shift posts to x ≈ 2.0 centre.
+    shifted = []
+    for x0, x1, z0, z1, h0, h1 in boxes:
+        shifted.append((x0 + 2.0, x1 + 2.0, z0, z1, h0, h1))
+    _b, a = _analyze(render_scene(shifted, cfg=cfg), cfg=cfg)
+    assert a.status is not GateVerdict.OPEN
+
+
+def test_extra_blockers_turn_open_into_partial():
+    cfg = _cfg()
+    depth = render_scene(open_gate(1.6), cfg=cfg)
+    bev, a = _analyze(depth, cfg=cfg)
+    assert a.status is GateVerdict.OPEN
+    extra = np.zeros_like(bev.occupied)
+    # Block the lane columns over the look-ahead.
+    ix0 = int((a.x_left_m - cfg.x_min_m) / cfg.cell_m)
+    ix1 = int((a.x_right_m - cfg.x_min_m) / cfg.cell_m)
+    extra[:, ix0:ix1] = True
+    a2 = analyze_gate_bev(bev, cfg, extra_blockers=extra)
+    assert a2.status is not GateVerdict.OPEN
+
+
+def test_quantisation_never_reports_wider_than_truth():
+    cfg = _cfg()
+    rng = np.random.RandomState(0)
+    for _ in range(50):
+        gap = 1.3 + rng.rand() * 0.8
+        cx = (rng.rand() - 0.5) * 0.4
+        half = 0.5 * gap
+        boxes = [
+            (cx - half - 0.1, cx - half, 2.95, 3.05, 0.16, 1.4),
+            (cx + half, cx + half + 0.1, 2.95, 3.05, 0.16, 1.4),
+        ]
+        _b, a = _analyze(render_scene(boxes, cfg=cfg), cfg=cfg)
+        if a.status is GateVerdict.OPEN:
+            assert a.clear_width_m <= gap + 1e-9
+
+
+def test_random_and_empty_frames_never_raise_or_open_on_zeros():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    for shape in ((H, W), (1, 1), (10, 10)):
+        build_bev(np.zeros(shape, dtype=np.uint16), K, pose, cfg)
+        build_bev(np.full(shape, 65535, dtype=np.uint16), K, pose, cfg)
+    rng = np.random.RandomState(1)
+    depth = rng.randint(0, 8000, size=(H, W), dtype=np.uint16)
+    bev = build_bev(depth, K, pose, cfg)
+    a = analyze_gate_bev(bev, cfg)
+    assert a.status in GateVerdict
+    zeros = build_bev(np.zeros((H, W), dtype=np.uint16), K, pose, cfg)
+    assert analyze_gate_bev(zeros, cfg).status is not GateVerdict.OPEN
+
+
+# ---------------------------------------------------------------------------
+# Debouncer
+# ---------------------------------------------------------------------------
+
+
+def _closed_a(**kw):
+    return GateAnalysis(
+        status=GateVerdict.CLOSED,
+        blocked_reason="closed",
+        gate_z_m=3.0,
+        barrier_score=80,
+        barrier_x_min_m=-2.0,
+        barrier_x_max_m=2.0,
+        clear_width_m=0.0,
+        x_left_m=None,
+        x_right_m=None,
+        center_x_m=None,
+        bearing_deg=None,
+        free_runs=(),
+        look_ahead_z_m=5.0,
+        lane_valid_frac=None,
+        **kw,
+    )
+
+
+def _open_a(center=0.0, gate_z=3.0, width=1.5, **kw):
+    nx = GatePassConfig().nx
+    col_free = kw.pop("column_free", np.ones(nx, dtype=bool))
+    col_vis = kw.pop("column_visible", np.ones(nx, dtype=bool))
+    col_occ = kw.pop("column_occupied", np.zeros(nx, dtype=bool))
+    return GateAnalysis(
+        status=GateVerdict.OPEN,
+        blocked_reason="ok",
+        gate_z_m=gate_z,
+        barrier_score=80,
+        barrier_x_min_m=-2.0,
+        barrier_x_max_m=2.0,
+        clear_width_m=width,
+        x_left_m=center - width / 2,
+        x_right_m=center + width / 2,
+        center_x_m=center,
+        bearing_deg=math.degrees(math.atan2(center, gate_z)),
+        free_runs=((center - width / 2, center + width / 2),),
+        look_ahead_z_m=gate_z + 2.0,
+        lane_valid_frac=1.0,
+        column_free=col_free,
+        column_visible=col_vis,
+        column_occupied=col_occ,
+        **kw,
+    )
+
+
+def test_debouncer_closed_and_open_streaks():
+    cfg = _cfg()
+    d = GapDebouncer(cfg)
+    now = 0.0
+    for i in range(7):
+        d.update(_closed_a(), frame_ts=i * 0.07, now=i * 0.07)
+    assert not d.seen_closed
+    d.update(_open_a(), frame_ts=7 * 0.07, now=7 * 0.07)  # PARTIAL-like break via OPEN
+    d.update(
+        GateAnalysis(
+            status=GateVerdict.PARTIAL,
+            blocked_reason="too_narrow",
+            gate_z_m=3.0,
+            barrier_score=40,
+            barrier_x_min_m=-2.0,
+            barrier_x_max_m=2.0,
+            clear_width_m=0.6,
+            x_left_m=-0.3,
+            x_right_m=0.3,
+            center_x_m=0.0,
+            bearing_deg=0.0,
+            free_runs=((-0.3, 0.3),),
+            look_ahead_z_m=5.0,
+            lane_valid_frac=1.0,
+        ),
+        frame_ts=8 * 0.07,
+        now=8 * 0.07,
+    )
+    for i in range(7):
+        d.update(_closed_a(), frame_ts=(9 + i) * 0.07, now=(9 + i) * 0.07)
+    assert not d.seen_closed
+    d.reset()
+    for i in range(8):
+        d.update(_closed_a(), frame_ts=i * 0.07, now=i * 0.07)
+    assert d.seen_closed
+    # Repeated frame_ts does not count.
+    d.reset()
+    for i in range(20):
+        d.update(_closed_a(), frame_ts=1.0, now=1.0 + i)
+    assert not d.seen_closed
+    d.reset()
+    for i in range(14):
+        d.update(_open_a(center=0.0), frame_ts=i * 0.07, now=i * 0.07)
+    assert not d.open_and_clear
+    d.update(
+        GateAnalysis(
+            status=GateVerdict.UNKNOWN,
+            blocked_reason="low_valid",
+            gate_z_m=None,
+            barrier_score=0,
+            barrier_x_min_m=None,
+            barrier_x_max_m=None,
+            clear_width_m=0.0,
+            x_left_m=None,
+            x_right_m=None,
+            center_x_m=None,
+            bearing_deg=None,
+            free_runs=(),
+            look_ahead_z_m=None,
+            lane_valid_frac=None,
+        ),
+        frame_ts=14 * 0.07,
+        now=14 * 0.07,
+    )
+    assert d.open_streak == 0
+    d.reset()
+    for i in range(15):
+        d.update(_open_a(center=0.0 if i < 8 else 0.35), frame_ts=i * 0.07, now=i * 0.07)
+    assert not d.open_and_clear
+
+
+# ---------------------------------------------------------------------------
+# State machine
+# ---------------------------------------------------------------------------
+
+
+def _inp(now=0.0, **kw) -> GatePassInput:
+    defaults = dict(
+        now=now,
+        request=None,
+        armed=True,
+        rc_live=True,
+        sticks_neutral=True,
+        sticks_neutral_s=1.0,
+        phone_estop=False,
+        other_mode_requested=False,
+        charger_inhibit=False,
+        pack_guard_block=False,
+        depth_age_s=0.05,
+        frame_ts=now - 0.02,
+        analysis=_closed_a(),
+        vision_fresh=True,
+        stop_tier=(),
+        person_hold_active=False,
+        heading_deg=0.0,
+        heading_age_s=0.02,
+        heading_valid=True,
+        yaw_rate_dps=0.0,
+        left_mps=0.0,
+        right_mps=0.0,
+        wheel_age_s=0.02,
+        commanded_mps=0.0,
+        corridor_distance_m=4.0,
+        in_calibration=False,
+    )
+    defaults.update(kw)
+    return GatePassInput(**defaults)
+
+
+def _step_watch_to_open(ctl: GatePassController, t0=0.0) -> float:
+    cfg = ctl._cfg
+    t = t0
+    out = ctl.update(_inp(now=t, request=GatePassRequest.WATCH, analysis=_closed_a(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.WATCHING_CLOSED
+    t += 0.07
+    for i in range(cfg.closed_polls):
+        out = ctl.update(_inp(now=t, analysis=_closed_a(), frame_ts=t - 0.02))
+        t += 0.07
+    assert ctl.state is GatePassState.WATCHING_OPEN
+    return t
+
+
+def test_watch_happy_path_to_complete():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    # OPEN, person clear, same gate.
+    entered = 0
+    exited = 0
+    out = None
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    for _ in range(n):
+        out = ctl.update(_inp(now=t, analysis=_open_a(center=0.0, gate_z=3.0), frame_ts=t - 0.02))
+        entered += int(out.enter_gate_pass_mode)
+        t += 0.07
+    assert out.state is GatePassState.ALIGNING
+    assert entered == 1
+    # Creep in with falling z_gate, 3 handoff polls.
+    z = 1.30
+    for i in range(6):
+        a = _open_a(center=0.0, gate_z=z)
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=a,
+                frame_ts=t - 0.02,
+                yaw_rate_dps=0.0,
+                left_mps=0.39,
+                right_mps=0.39,
+                heading_deg=0.0,
+            )
+        )
+        t += 0.07
+        z = max(1.05, z - 0.02)
+        if out.state is GatePassState.COMMITTING:
+            break
+    assert out.state is GatePassState.COMMITTING
+    assert out.drive
+    # Drive D at 0.39 m/s.
+    d = out.status.get("gate_z_m") or 1.3
+    # travel from wheel speeds
+    while out.state is GatePassState.COMMITTING:
+        a = _open_a(center=0.0, gate_z=1.2)
+        nx = cfg.nx
+        col_free = np.ones(nx, dtype=bool)
+        col_vis = np.ones(nx, dtype=bool)
+        a = _open_a(
+            center=0.0,
+            gate_z=1.2,
+            column_free=col_free,
+            column_visible=col_vis,
+            column_occupied=np.zeros(nx, dtype=bool),
+        )
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=a,
+                frame_ts=t - 0.02,
+                left_mps=0.39,
+                right_mps=0.39,
+                heading_deg=0.0,
+                yaw_rate_dps=0.0,
+            )
+        )
+        exited += int(out.exit_to_manual)
+        t += 0.07
+        if t > 40:
+            break
+    assert out.state is GatePassState.COMPLETE
+    assert exited == 1
+    assert not out.drive
+    out = ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.IDLE
+
+
+def test_already_open_two_step_go_and_refusals():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = 0.0
+    out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.IDLE
+    assert out.refused == "go"
+    out = ctl.update(
+        _inp(now=t, request=GatePassRequest.ALREADY_OPEN, analysis=_open_a(), frame_ts=t - 0.02)
+    )
+    assert out.state is GatePassState.CONFIRM_OPEN
+    t += 0.07
+    out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_closed_a(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.CONFIRM_OPEN
+    assert out.refused == "go"
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    for _ in range(n):
+        out = ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        t += 0.07
+    out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.ALIGNING
+    assert out.enter_gate_pass_mode
+    # New controller: GO after 15 s in CONFIRM_OPEN aborts.
+    ctl = GatePassController(cfg)
+    t = 0.0
+    ctl.update(_inp(now=t, request=GatePassRequest.ALREADY_OPEN, analysis=_open_a(), frame_ts=t - 0.02))
+    t = 16.0
+    out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "confirm_timeout"
+
+
+def test_watch_only_open_never_auto_starts():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = 0.0
+    ctl.update(_inp(now=t, request=GatePassRequest.WATCH, analysis=_open_a(), frame_ts=t - 0.02))
+    t += 0.07
+    for _ in range(40):
+        out = ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        t += 0.07
+        assert out.state in (
+            GatePassState.WATCHING_CLOSED,
+            GatePassState.WATCHING_OPEN,
+            GatePassState.ABORTED,
+        )
+        assert out.state is not GatePassState.ALIGNING
+
+
+def test_same_gate_rejects_nearer_or_outside_barrier():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    nearer = _open_a(center=0.0, gate_z=2.0)  # 1.0 m nearer than closed 3.0
+    for _ in range(n):
+        out = ctl.update(_inp(now=t, analysis=nearer, frame_ts=t - 0.02))
+        t += 0.07
+    assert out.state is GatePassState.WATCHING_OPEN
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    outside = _open_a(center=0.0, gate_z=3.0)
+    outside = GateAnalysis(
+        **{
+            **outside.__dict__,
+            "x_left_m": -3.0,
+            "x_right_m": -1.6,
+            "center_x_m": -2.3,
+        }
+    )
+    for _ in range(n):
+        out = ctl.update(_inp(now=t, analysis=outside, frame_ts=t - 0.02))
+        t += 0.07
+    assert out.state is GatePassState.WATCHING_OPEN
+
+
+def test_person_clear_and_person_abort_zeroes_yaw():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    det = StopTierDet("person", 7.9)
+    for _ in range(n):
+        out = ctl.update(
+            _inp(now=t, analysis=_open_a(), frame_ts=t - 0.02, stop_tier=(det,), vision_fresh=True)
+        )
+        t += 0.07
+    assert out.state is GatePassState.WATCHING_OPEN
+    # Unknown range blocks.
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    for _ in range(n):
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=_open_a(),
+                frame_ts=t - 0.02,
+                stop_tier=(StopTierDet("person", None),),
+            )
+        )
+        t += 0.07
+    assert out.state is GatePassState.WATCHING_OPEN
+    # 8.1 m does not block.
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    for _ in range(n):
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=_open_a(),
+                frame_ts=t - 0.02,
+                stop_tier=(StopTierDet("goat", 8.1),),
+            )
+        )
+        t += 0.07
+    assert out.state is GatePassState.ALIGNING
+    # Person in ALIGNING aborts and zeroes yaw.
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=_open_a(center=0.4, gate_z=2.5),
+            frame_ts=t - 0.02,
+            stop_tier=(StopTierDet("person", 3.0),),
+        )
+    )
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "person"
+    assert out.yaw_cmd == 0.0
+    assert out.v_cmd == 0.0
+    assert not out.drive
+
+
+def test_vision_fresh_false_never_clears_person_gate():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 4)
+    for _ in range(n):
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=_open_a(),
+                frame_ts=t - 0.02,
+                vision_fresh=False,
+                stop_tier=(),
+            )
+        )
+        t += 0.07
+    assert out.state is GatePassState.WATCHING_OPEN
+    assert out.state is not GatePassState.ALIGNING
+
+
+def _drive_to(state: GatePassState, aligning=True) -> tuple[GatePassController, float]:
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    for _ in range(n):
+        ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        t += 0.07
+    assert ctl.state is GatePassState.ALIGNING
+    if state is GatePassState.ALIGNING:
+        return ctl, t
+    for _ in range(8):
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=_open_a(center=0.0, gate_z=1.20),
+                frame_ts=t - 0.02,
+                yaw_rate_dps=0.0,
+                heading_deg=0.0,
+                left_mps=0.39,
+                right_mps=0.39,
+            )
+        )
+        t += 0.07
+        if out.state is GatePassState.COMMITTING:
+            return ctl, t
+    raise AssertionError(f"did not reach COMMITTING, last {ctl.state}")
+
+
+@pytest.mark.parametrize("phase", [GatePassState.ALIGNING, GatePassState.COMMITTING])
+@pytest.mark.parametrize(
+    "reason,kwargs",
+    [
+        ("stick", dict(sticks_neutral=False)),
+        ("disarm", dict(armed=False)),
+        ("phone_estop", dict(phone_estop=True)),
+        ("mode_change", dict(other_mode_requested=True)),
+        ("rc_stale", dict(rc_live=False)),
+        ("depth_stale", dict(depth_age_s=0.9)),
+        ("vision_stale", dict(vision_fresh=False)),
+        ("heading_stale", dict(heading_valid=False)),
+        ("odometry_stale", dict(left_mps=None, right_mps=None)),
+        ("charger", dict(charger_inhibit=True)),
+        ("pack_guard", dict(pack_guard_block=True)),
+        ("person", dict(person_hold_active=True)),
+        ("corridor_obstacle", dict(corridor_distance_m=0.4)),
+        ("corridor_unmeasured", dict(corridor_distance_m=None)),
+        ("operator_cancel", dict(request=GatePassRequest.CANCEL)),
+    ],
+)
+def test_abort_reasons_in_driving_states(phase, reason, kwargs):
+    ctl, t = _drive_to(phase)
+    extra = dict(kwargs)
+    base = dict(
+        now=t,
+        analysis=_open_a(center=0.0, gate_z=1.20),
+        frame_ts=t - 0.02,
+        heading_deg=0.0,
+        left_mps=0.39,
+        right_mps=0.39,
+    )
+    base.update(extra)
+    out = ctl.update(_inp(**base))
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == reason
+    assert not out.drive
+    assert out.exit_to_manual
+
+
+def test_analysis_none_aborts_depth_stale():
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    out = ctl.update(_inp(now=t, analysis=None, frame_ts=t - 0.02))
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "depth_stale"
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    out = ctl.update(_inp(now=t, analysis=None, frame_ts=t - 0.02))
+    assert out.exit_reason == "depth_stale"
+
+
+def test_corridor_inf_is_unmeasured():
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=_open_a(center=0.0, gate_z=1.2),
+            frame_ts=t - 0.02,
+            corridor_distance_m=float("inf"),
+            left_mps=0.39,
+            right_mps=0.39,
+            heading_deg=0.0,
+        )
+    )
+    assert out.exit_reason == "corridor_unmeasured"
+
+
+def test_handoff_needs_three_polls_and_not_aligned():
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    a = _open_a(center=0.0, gate_z=1.20)
+    out = ctl.update(
+        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.39, right_mps=0.39)
+    )
+    t += 0.07
+    assert out.state is GatePassState.ALIGNING
+    out = ctl.update(
+        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.39, right_mps=0.39)
+    )
+    t += 0.07
+    assert out.state is GatePassState.ALIGNING
+    out = ctl.update(
+        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.39, right_mps=0.39)
+    )
+    assert out.state is GatePassState.COMMITTING
+    # Too close without being centred.
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    a = _open_a(center=0.20, gate_z=0.99)
+    out = ctl.update(
+        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0)
+    )
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "not_aligned"
+
+
+def test_commit_too_long_aborts_before_committing():
+    cfg = _cfg(camera_to_rear_m=4.5, max_commit_distance_m=5.5, heading_abort_deg=1.0, handoff_max_offset_m=0.02)
+    # 1 deg * travel may fail geometric budget. Build a config that passes budget
+    # but D = 1.20 + 4.5 + 0.5 = 6.2 > 5.5.
+    # travel = 1.30+4.5=5.8, tan(0.5deg)*5.8+0.02 must be <= 0.215.
+    cfg = GatePassConfig(
+        camera_to_rear_m=4.5,
+        heading_abort_deg=0.5,
+        handoff_max_offset_m=0.02,
+        max_commit_distance_m=5.5,
+    )
+    ctl = GatePassController(cfg)
+    t = 0.0
+    ctl.update(_inp(now=t, request=GatePassRequest.WATCH, analysis=_closed_a(), frame_ts=t - 0.02))
+    t += 0.07
+    for _ in range(cfg.closed_polls):
+        ctl.update(_inp(now=t, analysis=_closed_a(), frame_ts=t - 0.02))
+        t += 0.07
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    for _ in range(n):
+        ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        t += 0.07
+    assert ctl.state is GatePassState.ALIGNING
+    a = _open_a(center=0.0, gate_z=1.20)
+    out = None
+    for _ in range(cfg.handoff_polls):
+        out = ctl.update(
+            _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.2, right_mps=0.2)
+        )
+        t += 0.07
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "commit_too_long"
+
+
+def test_committing_stall_collision_heading_timeout_lane_blocked():
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    # Reverse on first committing tick of a fresh controller path: already in COMMITTING,
+    # previous mean may be 0.39 from the handoff ticks. Reverse -> collision.
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=_open_a(center=0.0, gate_z=1.2),
+            frame_ts=t - 0.02,
+            left_mps=-0.2,
+            right_mps=-0.2,
+            heading_deg=0.0,
+        )
+    )
+    assert out.exit_reason == "collision"
+    assert not out.drive
+
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    # Stall against commit_speed_mps: sit at 0 for 0.5 s.
+    out = None
+    t_end = t + 0.80
+    while t < t_end:
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=_open_a(center=0.0, gate_z=1.2),
+                frame_ts=t - 0.02,
+                left_mps=0.0,
+                right_mps=0.0,
+                heading_deg=0.0,
+            )
+        )
+        t += 0.07
+        if out.state is GatePassState.ABORTED:
+            break
+    assert out.exit_reason == "stall"
+
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=_open_a(center=0.0, gate_z=1.2),
+            frame_ts=t - 0.02,
+            left_mps=0.39,
+            right_mps=0.39,
+            heading_deg=3.2,
+        )
+    )
+    assert out.exit_reason == "heading_deviation"
+
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    # Sudden drop from moving to ~0: first establish motion, then drop.
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=_open_a(center=0.0, gate_z=1.2),
+            frame_ts=t - 0.02,
+            left_mps=0.39,
+            right_mps=0.39,
+            heading_deg=0.0,
+        )
+    )
+    t += 0.07
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=_open_a(center=0.0, gate_z=1.2),
+            frame_ts=t - 0.02,
+            left_mps=0.0,
+            right_mps=0.0,
+            heading_deg=0.0,
+        )
+    )
+    assert out.exit_reason == "collision"
+
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    nx = GatePassConfig().nx
+    col_free = np.zeros(nx, dtype=bool)
+    col_vis = np.ones(nx, dtype=bool)
+    a = _open_a(center=0.0, gate_z=1.2, width=1.5, column_free=col_free, column_visible=col_vis)
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=a,
+            frame_ts=t - 0.02,
+            left_mps=0.39,
+            right_mps=0.39,
+            heading_deg=0.0,
+        )
+    )
+    assert out.exit_reason == "lane_blocked"
+
+    # UNKNOWN visible column.
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    col_free = np.ones(nx, dtype=bool)
+    # Punch the committed lane columns to not-free but still visible.
+    a0 = _open_a(center=0.0, gate_z=1.2, width=1.5)
+    # After handoff the lane was from the 1.20 m OPEN analysis (center 0, width 1.5).
+    ix0 = int((a0.x_left_m - 0.05 - (-3.0)) / 0.05)
+    ix1 = int((a0.x_right_m - (-3.0)) / 0.05)
+    col_free[ix0:ix1] = False
+    a = _open_a(center=0.0, gate_z=1.2, width=1.5, column_free=col_free, column_visible=np.ones(nx, dtype=bool))
+    out = ctl.update(
+        _inp(now=t, analysis=a, frame_ts=t - 0.02, left_mps=0.39, right_mps=0.39, heading_deg=0.0)
+    )
+    assert out.exit_reason == "lane_blocked"
+
+
+def test_commit_timeout_jumps_ahead():
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    out = ctl.update(
+        _inp(
+            now=t + 20.0,
+            analysis=_open_a(center=0.0, gate_z=1.2),
+            frame_ts=t + 20.0 - 0.02,
+            left_mps=0.39,
+            right_mps=0.39,
+            heading_deg=0.0,
+        )
+    )
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "commit_timeout"
+
+
+def test_collision_on_first_committing_tick_with_reverse():
+    """Reverse wheel speed on the first COMMITTING tick is collision, not stall."""
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = _step_watch_to_open(ctl)
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    for _ in range(n):
+        ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        t += 0.07
+    a = _open_a(center=0.0, gate_z=1.20)
+    for _ in range(cfg.handoff_polls - 1):
+        ctl.update(
+            _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.0, right_mps=0.0)
+        )
+        t += 0.07
+    # Last handoff poll enters COMMITTING with 0 speed (no reverse yet).
+    out = ctl.update(
+        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.0, right_mps=0.0)
+    )
+    t += 0.07
+    assert out.state is GatePassState.COMMITTING
+    out = ctl.update(
+        _inp(now=t, analysis=a, frame_ts=t - 0.02, left_mps=-0.1, right_mps=-0.1, heading_deg=0.0)
+    )
+    assert out.exit_reason == "collision"
+
+
+def test_abort_beats_simultaneous_go():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t = 0.0
+    ctl.update(_inp(now=t, request=GatePassRequest.ALREADY_OPEN, analysis=_open_a(), frame_ts=t - 0.02))
+    t += 0.07
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    for _ in range(n):
+        ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        t += 0.07
+    out = ctl.update(
+        _inp(
+            now=t,
+            request=GatePassRequest.GO,
+            analysis=_open_a(),
+            frame_ts=t - 0.02,
+            phone_estop=True,
+        )
+    )
+    assert out.state is GatePassState.ABORTED
+    assert not out.drive
+    assert out.exit_reason == "phone_estop"
+
+
+def test_start_gates_refuse_watch_and_already_open():
+    cfg = _cfg()
+    cases = [
+        ("disarm", dict(armed=False)),
+        ("rc_stale", dict(rc_live=False)),
+        ("stick", dict(sticks_neutral=False)),
+        ("phone_estop", dict(phone_estop=True)),
+        ("charger", dict(charger_inhibit=True)),
+        ("pack_guard", dict(pack_guard_block=True)),
+        ("depth_stale", dict(analysis=None)),
+        ("vision_stale", dict(vision_fresh=False)),
+        ("heading_stale", dict(heading_valid=False)),
+        ("odometry_stale", dict(left_mps=None)),
+        ("person", dict(person_hold_active=True)),
+        ("mode_change", dict(in_calibration=True)),
+    ]
+    for reason, kw in cases:
+        for req in (GatePassRequest.WATCH, GatePassRequest.ALREADY_OPEN):
+            ctl = GatePassController(cfg)
+            out = ctl.update(_inp(now=0.0, request=req, **kw))
+            assert out.state is GatePassState.IDLE
+            assert out.refused == reason, (req, reason, out.refused)
+
+
+def test_invariants_on_random_sequence():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    rng = np.random.RandomState(2)
+    t = 0.0
+    for i in range(2000):
+        req = rng.choice([None, GatePassRequest.WATCH, GatePassRequest.GO, GatePassRequest.CANCEL, GatePassRequest.ALREADY_OPEN])
+        status = list(GateVerdict)[int(rng.randint(0, len(GateVerdict)))]
+        if status is GateVerdict.OPEN:
+            analysis = _open_a(center=float(rng.randn()) * 0.1, gate_z=1.5 + rng.rand() * 2)
+        elif status is GateVerdict.CLOSED:
+            analysis = _closed_a()
+        else:
+            analysis = GateAnalysis(
+                status=status,
+                blocked_reason="too_narrow",
+                gate_z_m=3.0,
+                barrier_score=40,
+                barrier_x_min_m=-2.0,
+                barrier_x_max_m=2.0,
+                clear_width_m=0.5,
+                x_left_m=-0.25,
+                x_right_m=0.25,
+                center_x_m=0.0,
+                bearing_deg=0.0,
+                free_runs=((-0.25, 0.25),),
+                look_ahead_z_m=5.0,
+                lane_valid_frac=0.5,
+            )
+        if rng.rand() < 0.05:
+            analysis = None
+        out = ctl.update(
+            _inp(
+                now=t,
+                request=req,
+                analysis=analysis,
+                frame_ts=t - 0.02 if rng.rand() > 0.1 else t - 1.0,
+                armed=bool(rng.rand() > 0.05),
+                rc_live=bool(rng.rand() > 0.05),
+                sticks_neutral=bool(rng.rand() > 0.1),
+                sticks_neutral_s=float(rng.rand()),
+                phone_estop=bool(rng.rand() < 0.03),
+                vision_fresh=bool(rng.rand() > 0.1),
+                heading_deg=float(rng.randn()) * 5,
+                left_mps=float(rng.randn()) * 0.2,
+                right_mps=float(rng.randn()) * 0.2,
+                corridor_distance_m=None if rng.rand() < 0.05 else 3.0,
+            )
+        )
+        t += 0.05
+        assert 0.0 <= out.v_cmd <= cfg.creep_v_cmd + 1e-12
+        assert abs(out.yaw_cmd) <= cfg.pivot_yaw_max + 1e-12
+        assert math.isfinite(out.v_cmd) and math.isfinite(out.yaw_cmd)
+        if not out.drive:
+            assert out.v_cmd == 0.0 and out.yaw_cmd == 0.0
+        if out.drive:
+            assert out.state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+
+
+def test_import_hygiene():
+    import ast
+
+    import pi_app.control.gate_pass as mod
+
+    tree = ast.parse(Path(mod.__file__).read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+            imported.add(node.module)
+    assert "depthai" not in imported
+    assert "config" not in imported
+    assert "pi_app.hardware" not in imported
+    assert "time" not in imported
+
+
+def test_snapshot_regression_if_present():
+    root = Path(__file__).resolve().parents[2]
+    folder = root / "docs" / "data" / "gate_snapshots"
+    mapping = {
+        "gate_snap.npz": GateVerdict.CLOSED,
+        "gate_partial.npz": GateVerdict.PARTIAL,
+        "gate_open.npz": GateVerdict.OPEN,
+    }
+    if not folder.exists():
+        pytest.skip("docs/data/gate_snapshots missing")
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    import json
+
+    for name, want in mapping.items():
+        path = folder / name
+        if not path.exists():
+            pytest.skip(f"{path} missing")
+        data = np.load(path, allow_pickle=False)
+        depth = data["depth"]
+        meta = json.loads(data["meta"].item())
+        bev = build_bev(depth, tuple(meta["intrinsics"]), pose, cfg)
+        a = analyze_gate_bev(bev, cfg)
+        assert a.status is want, (name, a.status, a.blocked_reason, a.clear_width_m)

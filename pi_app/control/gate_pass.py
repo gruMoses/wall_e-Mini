@@ -1,0 +1,1607 @@
+"""Gate-pass v1: bird's-eye gap finder and tick-driven state machine.
+
+Pure Python + NumPy. No hardware I/O, no depthai, no config, no time.
+Callers pass a monotonic clock on each tick. Phase 2 wires this into the
+controller; this module cannot move the robot.
+"""
+
+from __future__ import annotations
+
+import enum
+import math
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence
+
+import numpy as np
+
+G = 9.81
+_XN_YN_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+
+
+class BevCell(enum.IntEnum):
+    UNKNOWN = 0
+    FREE = 1
+    OCCUPIED = 2
+
+
+class GateVerdict(str, enum.Enum):
+    UNKNOWN = "UNKNOWN"
+    CLOSED = "CLOSED"
+    PARTIAL = "PARTIAL"
+    OPEN = "OPEN"
+
+
+class GatePassState(str, enum.Enum):
+    IDLE = "IDLE"
+    WATCHING_CLOSED = "WATCHING_CLOSED"
+    WATCHING_OPEN = "WATCHING_OPEN"
+    CONFIRM_OPEN = "CONFIRM_OPEN"
+    ALIGNING = "ALIGNING"
+    COMMITTING = "COMMITTING"
+    COMPLETE = "COMPLETE"
+    ABORTED = "ABORTED"
+
+
+class GatePassRequest(str, enum.Enum):
+    WATCH = "watch"
+    ALREADY_OPEN = "already_open"
+    GO = "go"
+    CANCEL = "cancel"
+
+
+def _finite(value: Any) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _heading_delta_deg(a: float, b: float) -> float:
+    return ((float(a) - float(b) + 180.0) % 360.0) - 180.0
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return lo if value < lo else hi if value > hi else value
+
+
+@dataclass(frozen=True)
+class GatePassConfig:
+    cell_m: float = 0.05
+    x_min_m: float = -3.0
+    x_max_m: float = 3.0
+    z_min_m: float = 0.35
+    z_max_m: float = 6.0
+    depth_min_mm: int = 350
+    depth_max_mm: int = 6500
+    edge_mask_px: int = 8
+    obstacle_min_height_m: float = 0.15
+    obstacle_max_height_m: float = 1.5
+    cell_min_px: int = 3
+    cell_min_area_m2: float = 2.0e-4
+    camera_height_m: float = 0.497
+    camera_x_offset_m: float = 0.0
+    robot_width_m: float = 0.82
+    max_tilt_deg: float = 5.0
+    gravity_tolerance_mss: float = 0.5
+    min_valid_frac: float = 0.40
+    min_ground_fit_frac: float = 0.70
+    ground_band_m: float = 0.06
+    column_min_free_frac: float = 0.50
+    lane_min_valid_frac: float = 1.0
+    gate_search_half_width_m: float = 2.0
+    gate_z_min_m: float = 1.5
+    gate_z_max_m: float = 4.0
+    gate_smooth_rows: int = 7
+    min_gate_score: int = 20
+    min_closed_score: int = 60
+    look_ahead_past_gate_m: float = 2.0
+    fov_margin_deg: float = 2.0
+    min_clear_width_m: float = 1.25
+    closed_max_gap_m: float = 0.40
+    max_lane_bearing_deg: float = 20.0
+    closed_polls: int = 8
+    open_polls: int = 15
+    open_lost_polls: int = 3
+    fresh_frame_max_age_s: float = 0.2
+    open_center_tolerance_m: float = 0.15
+    same_gate_z_tolerance_m: float = 0.5
+    watch_timeout_s: float = 120.0
+    confirm_window_s: float = 15.0
+    person_clear_s: float = 2.0
+    person_clear_range_m: float = 8.0
+    creep_v_cmd: float = 0.30
+    align_pivot_deg: float = 10.0
+    pivot_yaw_max: float = 0.35
+    pivot_yaw_min: float = 0.18
+    pivot_full_error_deg: float = 90.0
+    k_bearing: float = 0.015
+    creep_yaw_max: float = 0.15
+    lane_jump_m: float = 0.25
+    gate_track_tolerance_m: float = 0.3
+    align_timeout_s: float = 20.0
+    handoff_z_m: float = 1.30
+    handoff_min_z_m: float = 1.00
+    handoff_max_offset_m: float = 0.08
+    handoff_max_bearing_deg: float = 3.0
+    handoff_max_yaw_rate_dps: float = 3.0
+    handoff_polls: int = 3
+    camera_to_rear_m: float = 1.0
+    clear_past_m: float = 0.5
+    max_commit_distance_m: float = 5.5
+    heading_abort_deg: float = 3.0
+    stall_ratio: float = 0.30
+    stall_s: float = 0.5
+    commit_speed_mps: float = 0.39
+    collision_moving_ratio: float = 0.50
+    collision_drop_ratio: float = 0.20
+    commit_timeout_max_s: float = 16.0
+    corridor_abort_m: float = 1.0
+    odometry_max_age_s: float = 0.2
+    depth_stale_s: float = 0.5
+    align_fresh_frame_s: float = 0.3
+    heading_stale_s: float = 0.5
+    moved_distance_m: float = 0.05
+    moved_heading_deg: float = 2.0
+    sticks_neutral_required_s: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.cell_m <= 0.0:
+            raise ValueError("cell_m must be > 0")
+        if self.x_max_m <= self.x_min_m or self.z_max_m <= self.z_min_m:
+            raise ValueError("BEV bounds are empty")
+        if self.obstacle_min_height_m >= self.obstacle_max_height_m:
+            raise ValueError("obstacle_min_height_m must be < obstacle_max_height_m")
+        if self.min_clear_width_m < self.robot_width_m + 0.2:
+            raise ValueError("min_clear_width_m is tighter than robot_width_m + 0.2")
+        if self.handoff_z_m <= self.handoff_min_z_m:
+            raise ValueError("handoff_z_m must be > handoff_min_z_m")
+        if not (0.0 < self.creep_v_cmd <= 0.4):
+            raise ValueError("creep_v_cmd must be in (0, 0.4]")
+        if self.max_commit_distance_m > 6.0:
+            raise ValueError("max_commit_distance_m must be <= 6.0")
+        if self.heading_abort_deg <= 0.0:
+            raise ValueError("heading_abort_deg must be > 0")
+        if self.robot_width_m <= 0.0:
+            raise ValueError("robot_width_m must be > 0")
+        for name in (
+            "watch_timeout_s",
+            "confirm_window_s",
+            "person_clear_s",
+            "align_timeout_s",
+            "stall_s",
+            "commit_timeout_max_s",
+            "odometry_max_age_s",
+            "depth_stale_s",
+            "align_fresh_frame_s",
+            "heading_stale_s",
+            "fresh_frame_max_age_s",
+            "sticks_neutral_required_s",
+        ):
+            if getattr(self, name) < 0.0:
+                raise ValueError(f"{name} must be >= 0")
+        half_clear = (self.min_clear_width_m - self.robot_width_m) / 2.0
+        if half_clear <= 0.0:
+            raise ValueError("min_clear_width_m must exceed robot_width_m")
+        travel = self.handoff_z_m + self.camera_to_rear_m
+        drift = self.handoff_max_offset_m + math.tan(
+            math.radians(self.heading_abort_deg)
+        ) * travel
+        if drift > half_clear + 1e-12:
+            raise ValueError(
+                "heading-abort lateral drift "
+                f"{drift:.4f} m exceeds half-clearance {half_clear:.4f} m "
+                f"(heading_abort_deg={self.heading_abort_deg}, "
+                f"min_clear_width_m={self.min_clear_width_m})"
+            )
+
+    @property
+    def nx(self) -> int:
+        return int(round((self.x_max_m - self.x_min_m) / self.cell_m))
+
+    @property
+    def nz(self) -> int:
+        return int(round((self.z_max_m - self.z_min_m) / self.cell_m))
+
+
+@dataclass(frozen=True)
+class CameraPose:
+    height_m: float
+    down_cam: tuple[float, float, float]
+    source: str
+    tilt_deg: float
+
+
+def camera_pose_from_gravity(
+    accel_mean_mss: Optional[Sequence[float]],
+    cfg: GatePassConfig,
+) -> CameraPose:
+    """Build a CameraPose from a stationary accelerometer mean.
+
+    None, non-finite or |a| out of tolerance -> fallback (0, 1, 0), tilt 0.
+    Tilt above max_tilt_deg is returned as-is with source "gravity";
+    analyze_gate_bev turns it into UNKNOWN "tilt".
+    """
+    fallback = CameraPose(
+        height_m=float(cfg.camera_height_m),
+        down_cam=(0.0, 1.0, 0.0),
+        source="fallback",
+        tilt_deg=0.0,
+    )
+    if accel_mean_mss is None:
+        return fallback
+    try:
+        ax, ay, az = (float(accel_mean_mss[0]), float(accel_mean_mss[1]), float(accel_mean_mss[2]))
+    except (TypeError, ValueError, IndexError):
+        return fallback
+    if not (_finite(ax) and _finite(ay) and _finite(az)):
+        return fallback
+    mag = math.sqrt(ax * ax + ay * ay + az * az)
+    if mag < 1e-6 or abs(mag - G) > cfg.gravity_tolerance_mss:
+        return fallback
+    d = (-ax / mag, -ay / mag, -az / mag)
+    # Angle between down and +y.
+    tilt = math.degrees(math.acos(_clamp(d[1], -1.0, 1.0)))
+    return CameraPose(
+        height_m=float(cfg.camera_height_m),
+        down_cam=d,
+        source="gravity",
+        tilt_deg=float(tilt),
+    )
+
+
+def camera_pose_with_pitch_deg(pitch_deg: float, cfg: GatePassConfig) -> CameraPose:
+    """Fallback pose pitched about camera +x (positive = nose down)."""
+    rad = math.radians(float(pitch_deg))
+    # Level d = (0, 1, 0). Nose-down pitch rotates +z toward +y, so d
+    # leans toward -z: d = (0, cos, -sin) for nose down.
+    d = (0.0, math.cos(rad), -math.sin(rad))
+    tilt = abs(float(pitch_deg))
+    source = "fallback" if abs(pitch_deg) < 1e-9 else "gravity"
+    return CameraPose(
+        height_m=float(cfg.camera_height_m),
+        down_cam=d,
+        source=source,
+        tilt_deg=tilt,
+    )
+
+
+def _level_axes(pose: CameraPose) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    d = np.asarray(pose.down_cam, dtype=np.float64).reshape(3)
+    n = float(np.linalg.norm(d))
+    if n < 1e-9:
+        d = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        d = d / n
+    ez = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    f = ez - float(np.dot(ez, d)) * d
+    fn = float(np.linalg.norm(f))
+    if fn < 1e-9:
+        f = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        f = f / fn
+    r = np.cross(d, f)
+    rn = float(np.linalg.norm(r))
+    if rn > 1e-9:
+        r = r / rn
+    return d, f, r
+
+
+def _xn_yn(
+    height: int, width: int, fx: float, fy: float, cx: float, cy: float
+) -> tuple[np.ndarray, np.ndarray]:
+    key = (int(height), int(width), float(fx), float(fy), float(cx), float(cy))
+    cached = _XN_YN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    u = np.arange(width, dtype=np.float32)
+    v = np.arange(height, dtype=np.float32)
+    xn = (u - np.float32(cx)) / np.float32(fx)
+    yn = (v - np.float32(cy)) / np.float32(fy)
+    _XN_YN_CACHE[key] = (xn, yn)
+    return xn, yn
+
+
+def _empty_grid(cfg: GatePassConfig, pose: CameraPose, half_l: float, half_r: float) -> "BevGrid":
+    nz, nx = cfg.nz, cfg.nx
+    cells = np.zeros((nz, nx), dtype=np.uint8)
+    occupied = np.zeros((nz, nx), dtype=bool)
+    count = np.zeros((nz, nx), dtype=np.int32)
+    area = np.zeros((nz, nx), dtype=np.float32)
+    direct = np.zeros((nz, nx), dtype=bool)
+    return BevGrid(
+        cells=cells,
+        occupied=occupied,
+        count=count,
+        area_m2=area,
+        direct=direct,
+        cell_m=cfg.cell_m,
+        x_min_m=cfg.x_min_m,
+        z_min_m=cfg.z_min_m,
+        nx=nx,
+        nz=nz,
+        valid_frac=0.0,
+        ground_fit_frac=0.0,
+        pose=pose,
+        half_fov_left_deg=half_l,
+        half_fov_right_deg=half_r,
+    )
+
+
+@dataclass(frozen=True)
+class BevGrid:
+    cells: np.ndarray
+    occupied: np.ndarray
+    count: np.ndarray
+    area_m2: np.ndarray
+    direct: np.ndarray
+    cell_m: float
+    x_min_m: float
+    z_min_m: float
+    nx: int
+    nz: int
+    valid_frac: float
+    ground_fit_frac: float
+    pose: CameraPose
+    half_fov_left_deg: float
+    half_fov_right_deg: float
+
+    def x_center_m(self, ix: int) -> float:
+        return self.x_min_m + (int(ix) + 0.5) * self.cell_m
+
+    def z_center_m(self, iz: int) -> float:
+        return self.z_min_m + (int(iz) + 0.5) * self.cell_m
+
+
+def build_bev(
+    depth_mm: np.ndarray,
+    intrinsics: Sequence[float],
+    pose: CameraPose,
+    cfg: GatePassConfig,
+) -> BevGrid:
+    """Robot-frame three-state BEV from one depth frame. Does not modify inputs."""
+    fx, fy, cx, cy = (float(intrinsics[0]), float(intrinsics[1]), float(intrinsics[2]), float(intrinsics[3]))
+    edge = max(0, int(cfg.edge_mask_px))
+    # Half-FOVs after the edge mask; unknown until we know W.
+    depth = np.asarray(depth_mm)
+    if depth.ndim != 2 or depth.size == 0 or fx <= 1e-6 or fy <= 1e-6:
+        return _empty_grid(cfg, pose, 0.0, 0.0)
+    if depth.dtype != np.uint16:
+        depth_u16 = np.clip(np.nan_to_num(depth, nan=0.0), 0, 65535).astype(np.uint16, copy=False)
+    else:
+        depth_u16 = depth
+    h_px, w_px = int(depth_u16.shape[0]), int(depth_u16.shape[1])
+    half_l = math.degrees(math.atan(max(0.0, (cx - edge) / fx)))
+    half_r = math.degrees(math.atan(max(0.0, (w_px - edge - cx) / fx)))
+
+    xn, yn = _xn_yn(h_px, w_px, fx, fy, cx, cy)
+    z = depth_u16.astype(np.float32, copy=False) * np.float32(0.001)
+    valid = (depth_u16 >= cfg.depth_min_mm) & (depth_u16 <= cfg.depth_max_mm)
+    if edge > 0 and w_px > 2 * edge:
+        valid[:, :edge] = False
+        valid[:, w_px - edge :] = False
+    valid_frac = float(valid.mean()) if valid.size else 0.0
+
+    d, f, rvec = _level_axes(pose)
+    px = z * xn[np.newaxis, :]
+    py = z * yn[:, np.newaxis]
+    pz = z
+    h = np.float32(pose.height_m) - (
+        np.float32(d[0]) * px + np.float32(d[1]) * py + np.float32(d[2]) * pz
+    )
+    x = (
+        np.float32(rvec[0]) * px
+        + np.float32(rvec[1]) * py
+        + np.float32(rvec[2]) * pz
+        + np.float32(cfg.camera_x_offset_m)
+    )
+    zf = np.float32(f[0]) * px + np.float32(f[1]) * py + np.float32(f[2]) * pz
+
+    # Ground-fit: lower image, mid range, |h| in band.
+    v_idx = np.arange(h_px, dtype=np.int32)[:, np.newaxis]
+    ground_roi = (
+        valid
+        & (v_idx > int(cy) + 40)
+        & (z >= np.float32(0.5))
+        & (z <= np.float32(3.0))
+    )
+    n_roi = int(ground_roi.sum())
+    if n_roi <= 0:
+        ground_fit_frac = 0.0
+    else:
+        ground_fit_frac = float(np.mean(np.abs(h[ground_roi]) < np.float32(cfg.ground_band_m)))
+
+    nz, nx = cfg.nz, cfg.nx
+    cells = np.zeros((nz, nx), dtype=np.uint8)
+    count = np.zeros(nz * nx, dtype=np.int32)
+    area = np.zeros(nz * nx, dtype=np.float32)
+    if nx <= 0 or nz <= 0:
+        occupied = cells.astype(bool)
+        return BevGrid(
+            cells=cells,
+            occupied=occupied,
+            count=count.reshape(nz, nx),
+            area_m2=area.reshape(nz, nx),
+            direct=np.zeros((nz, nx), dtype=bool),
+            cell_m=cfg.cell_m,
+            x_min_m=cfg.x_min_m,
+            z_min_m=cfg.z_min_m,
+            nx=nx,
+            nz=nz,
+            valid_frac=valid_frac,
+            ground_fit_frac=ground_fit_frac,
+            pose=pose,
+            half_fov_left_deg=half_l,
+            half_fov_right_deg=half_r,
+        )
+
+    in_x = (x >= np.float32(cfg.x_min_m)) & (x < np.float32(cfg.x_max_m))
+    in_z = (zf >= np.float32(cfg.z_min_m)) & (zf < np.float32(cfg.z_max_m))
+    in_xz = in_x & in_z
+    min_h = np.float32(cfg.obstacle_min_height_m)
+    max_h = np.float32(cfg.obstacle_max_height_m)
+    in_obs_h = (h >= min_h) & (h <= max_h)
+    in_ground_h = (h < min_h) & (h > np.float32(-0.5))
+    in_envelope_h = h <= max_h
+
+    keep_obs = valid & in_xz & in_obs_h
+    keep_ground = valid & in_xz & in_ground_h
+    # Envelope returns (ground or obstacle-height) provide far-free evidence,
+    # including hits beyond z_max that still land in an x-column.
+    keep_env_grid = valid & in_xz & in_envelope_h
+    keep_env_beyond = valid & in_x & (zf >= np.float32(cfg.z_max_m)) & in_envelope_h
+
+    cell = np.float32(cfg.cell_m)
+    ix = np.floor((x - np.float32(cfg.x_min_m)) / cell).astype(np.int32)
+    iz = np.floor((zf - np.float32(cfg.z_min_m)) / cell).astype(np.int32)
+    np.clip(ix, 0, nx - 1, out=ix)
+    # iz may be used only where in_z; clip for safety on those paths.
+    iz_clip = np.clip(iz, 0, nz - 1)
+
+    if np.any(keep_obs):
+        flat = iz_clip[keep_obs] * nx + ix[keep_obs]
+        count = np.bincount(flat, minlength=nz * nx).astype(np.int32, copy=False)
+        pix_area = (z[keep_obs] * z[keep_obs]) / np.float32(fx * fy)
+        area = np.bincount(flat, weights=pix_area, minlength=nz * nx).astype(np.float32, copy=False)
+    occupied_flat = (count >= int(cfg.cell_min_px)) & (area >= np.float32(cfg.cell_min_area_m2))
+    occupied = occupied_flat.reshape(nz, nx)
+
+    ground_count = np.zeros(nz * nx, dtype=np.int32)
+    if np.any(keep_ground):
+        gflat = iz_clip[keep_ground] * nx + ix[keep_ground]
+        ground_count = np.bincount(gflat, minlength=nz * nx).astype(np.int32, copy=False)
+    ground_free = ground_count.reshape(nz, nx) > 0
+    env_count = np.zeros(nz * nx, dtype=np.int32)
+    if np.any(keep_env_grid):
+        eflat = iz_clip[keep_env_grid] * nx + ix[keep_env_grid]
+        env_count = np.bincount(eflat, minlength=nz * nx).astype(np.int32, copy=False)
+    direct = env_count.reshape(nz, nx) > 0
+
+    col_max_iz = np.full(nx, -1, dtype=np.int32)
+    if np.any(keep_env_grid):
+        np.maximum.at(col_max_iz, ix[keep_env_grid], iz_clip[keep_env_grid])
+    if np.any(keep_env_beyond):
+        col_max_iz[ix[keep_env_beyond]] = nz
+
+    iz_grid = np.arange(nz, dtype=np.int32)[:, np.newaxis]
+    far_free = iz_grid < col_max_iz[np.newaxis, :]
+    free = (~occupied) & (far_free | ground_free)
+    cells[free] = int(BevCell.FREE)
+    cells[occupied] = int(BevCell.OCCUPIED)
+
+    return BevGrid(
+        cells=cells,
+        occupied=occupied,
+        count=count.reshape(nz, nx),
+        area_m2=area.reshape(nz, nx),
+        direct=direct,
+        cell_m=cfg.cell_m,
+        x_min_m=cfg.x_min_m,
+        z_min_m=cfg.z_min_m,
+        nx=nx,
+        nz=nz,
+        valid_frac=valid_frac,
+        ground_fit_frac=ground_fit_frac,
+        pose=pose,
+        half_fov_left_deg=half_l,
+        half_fov_right_deg=half_r,
+    )
+
+
+def backproject_chassis(
+    depth_mm: np.ndarray,
+    intrinsics: Sequence[float],
+    pose: CameraPose,
+    cfg: GatePassConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (x, h, zf, valid) in chassis frame. Used by the replay puncher."""
+    depth = np.asarray(depth_mm)
+    fx, fy, cx, cy = (float(intrinsics[0]), float(intrinsics[1]), float(intrinsics[2]), float(intrinsics[3]))
+    if depth.ndim != 2 or depth.size == 0:
+        empty = np.zeros((0, 0), dtype=np.float32)
+        return empty, empty, empty, np.zeros((0, 0), dtype=bool)
+    if depth.dtype != np.uint16:
+        depth_u16 = np.clip(np.nan_to_num(depth, nan=0.0), 0, 65535).astype(np.uint16, copy=False)
+    else:
+        depth_u16 = depth
+    h_px, w_px = depth_u16.shape
+    xn, yn = _xn_yn(h_px, w_px, fx, fy, cx, cy)
+    z = depth_u16.astype(np.float32, copy=False) * np.float32(0.001)
+    edge = max(0, int(cfg.edge_mask_px))
+    valid = (depth_u16 >= cfg.depth_min_mm) & (depth_u16 <= cfg.depth_max_mm)
+    if edge > 0 and w_px > 2 * edge:
+        valid[:, :edge] = False
+        valid[:, w_px - edge :] = False
+    d, f, rvec = _level_axes(pose)
+    px = z * xn[np.newaxis, :]
+    py = z * yn[:, np.newaxis]
+    pz = z
+    h = np.float32(pose.height_m) - (
+        np.float32(d[0]) * px + np.float32(d[1]) * py + np.float32(d[2]) * pz
+    )
+    x = (
+        np.float32(rvec[0]) * px
+        + np.float32(rvec[1]) * py
+        + np.float32(rvec[2]) * pz
+        + np.float32(cfg.camera_x_offset_m)
+    )
+    zf = np.float32(f[0]) * px + np.float32(f[1]) * py + np.float32(f[2]) * pz
+    return x, h, zf, valid
+
+
+@dataclass(frozen=True)
+class GateAnalysis:
+    status: GateVerdict
+    blocked_reason: str
+    gate_z_m: Optional[float]
+    barrier_score: int
+    barrier_x_min_m: Optional[float]
+    barrier_x_max_m: Optional[float]
+    clear_width_m: float
+    x_left_m: Optional[float]
+    x_right_m: Optional[float]
+    center_x_m: Optional[float]
+    bearing_deg: Optional[float]
+    free_runs: tuple[tuple[float, float], ...]
+    look_ahead_z_m: Optional[float]
+    lane_valid_frac: Optional[float]
+    column_valid_frac: Optional[np.ndarray] = None
+    column_free: Optional[np.ndarray] = None
+    column_visible: Optional[np.ndarray] = None
+    column_occupied: Optional[np.ndarray] = None
+
+    @property
+    def z_gate_m(self) -> Optional[float]:
+        return self.gate_z_m
+
+    @property
+    def x_center_m(self) -> Optional[float]:
+        return self.center_x_m
+
+    @property
+    def reason(self) -> str:
+        return self.blocked_reason
+
+
+def _unknown_analysis(
+    reason: str,
+    *,
+    gate_z_m: Optional[float] = None,
+    barrier_score: int = 0,
+    look_ahead_z_m: Optional[float] = None,
+    column_valid_frac: Optional[np.ndarray] = None,
+    column_free: Optional[np.ndarray] = None,
+    column_visible: Optional[np.ndarray] = None,
+    column_occupied: Optional[np.ndarray] = None,
+) -> GateAnalysis:
+    return GateAnalysis(
+        status=GateVerdict.UNKNOWN,
+        blocked_reason=reason,
+        gate_z_m=gate_z_m,
+        barrier_score=int(barrier_score),
+        barrier_x_min_m=None,
+        barrier_x_max_m=None,
+        clear_width_m=0.0,
+        x_left_m=None,
+        x_right_m=None,
+        center_x_m=None,
+        bearing_deg=None,
+        free_runs=(),
+        look_ahead_z_m=look_ahead_z_m,
+        lane_valid_frac=None,
+        column_valid_frac=column_valid_frac,
+        column_free=column_free,
+        column_visible=column_visible,
+        column_occupied=column_occupied,
+    )
+
+
+def _z_to_iz(z_m: float, cfg: GatePassConfig) -> int:
+    return int(np.clip(math.floor((z_m - cfg.z_min_m) / cfg.cell_m), 0, cfg.nz - 1))
+
+
+def _runs_from_mask(mask: np.ndarray, cfg: GatePassConfig) -> list[tuple[int, int]]:
+    """Inclusive [start_ix, end_ix] runs of True."""
+    runs: list[tuple[int, int]] = []
+    n = int(mask.size)
+    i = 0
+    while i < n:
+        if not mask[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and mask[j]:
+            j += 1
+        runs.append((i, j - 1))
+        i = j
+    return runs
+
+
+def _ix_to_x_left(ix: int, cfg: GatePassConfig) -> float:
+    return cfg.x_min_m + ix * cfg.cell_m
+
+
+def _ix_to_x_right(ix: int, cfg: GatePassConfig) -> float:
+    return cfg.x_min_m + (ix + 1) * cfg.cell_m
+
+
+def analyze_gate_bev(
+    bev: BevGrid,
+    cfg: GatePassConfig,
+    extra_blockers: Optional[np.ndarray] = None,
+    committed_distance_m: Optional[float] = None,
+) -> GateAnalysis:
+    """Classify the BEV. UNKNOWN columns are never part of an OPEN lane."""
+    if bev.cells.size == 0 or bev.nx <= 0 or bev.nz <= 0:
+        return _unknown_analysis("low_valid")
+    if bev.valid_frac < cfg.min_valid_frac:
+        return _unknown_analysis("low_valid")
+    if bev.pose.tilt_deg > cfg.max_tilt_deg:
+        return _unknown_analysis("tilt")
+    if bev.ground_fit_frac < cfg.min_ground_fit_frac:
+        return _unknown_analysis("ground_mismatch")
+
+    occupied = bev.occupied
+    if extra_blockers is not None:
+        extra = np.asarray(extra_blockers, dtype=bool)
+        if extra.shape == occupied.shape:
+            occupied = occupied | extra
+
+    x_centers = cfg.x_min_m + (np.arange(bev.nx) + 0.5) * cfg.cell_m
+    z_centers = cfg.z_min_m + (np.arange(bev.nz) + 0.5) * cfg.cell_m
+    in_search = np.abs(x_centers) <= cfg.gate_search_half_width_m
+    if not np.any(in_search):
+        return _unknown_analysis("no_gate_plane")
+    row_score = occupied[:, in_search].sum(axis=1).astype(np.float64)
+    k = max(1, int(cfg.gate_smooth_rows))
+    kernel = np.ones(k, dtype=np.float64)
+    smoothed = np.convolve(row_score, kernel, mode="same")
+    in_z = (z_centers >= cfg.gate_z_min_m) & (z_centers <= cfg.gate_z_max_m)
+    committing = _finite(committed_distance_m) and float(committed_distance_m) > 0.0
+    gate_z_m: Optional[float] = None
+    barrier_score = 0
+    barrier_x_min: Optional[float] = None
+    barrier_x_max: Optional[float] = None
+    if np.any(in_z):
+        masked = np.where(in_z, smoothed, -1.0)
+        best = int(np.argmax(masked))
+        barrier_score = int(round(float(smoothed[best])))
+        if barrier_score >= int(cfg.min_gate_score):
+            gate_z_m = float(z_centers[best])
+            band = 0.175
+            band_lo = _z_to_iz(gate_z_m - band, cfg)
+            band_hi = _z_to_iz(gate_z_m + band, cfg)
+            occ_band = occupied[band_lo : band_hi + 1, :]
+            if occ_band.any():
+                cols = np.any(occ_band, axis=0)
+                ix_occ = np.nonzero(cols)[0]
+                barrier_x_min = float(_ix_to_x_left(int(ix_occ[0]), cfg))
+                barrier_x_max = float(_ix_to_x_right(int(ix_occ[-1]), cfg))
+    if gate_z_m is None:
+        if not committing:
+            return _unknown_analysis("no_gate_plane", barrier_score=barrier_score)
+        gate_z_m = min(float(committed_distance_m), cfg.z_max_m - cfg.cell_m)
+
+    z_far = gate_z_m + cfg.look_ahead_past_gate_m
+    if committing:
+        z_far = max(z_far, float(committed_distance_m))
+    if z_far > cfg.z_max_m + 1e-9:
+        if not committing:
+            return _unknown_analysis(
+                "too_far", gate_z_m=gate_z_m, barrier_score=barrier_score, look_ahead_z_m=z_far
+            )
+        z_far = cfg.z_max_m
+
+    z0 = 0
+    z1 = _z_to_iz(z_far - 1e-9, cfg)
+    z_gate_iz = _z_to_iz(gate_z_m, cfg)
+    need_iz = _z_to_iz(max(cfg.z_min_m, gate_z_m - 0.5), cfg)
+
+    occ_range = occupied[z0 : z1 + 1, :]
+    col_occupied = np.any(occ_range, axis=0) if occ_range.size else np.zeros(bev.nx, dtype=bool)
+
+    free_cells = bev.cells == int(BevCell.FREE)
+    if extra_blockers is not None and extra_blockers.shape == bev.cells.shape:
+        free_cells = free_cells & ~np.asarray(extra_blockers, dtype=bool)
+    col_max_free_iz = np.full(bev.nx, -1, dtype=np.int32)
+    free_iz, free_ix = np.nonzero(free_cells)
+    if free_iz.size:
+        np.maximum.at(col_max_free_iz, free_ix, free_iz)
+
+    near = free_cells[z0 : z_gate_iz + 1, :]
+    if near.size:
+        free_frac_near = near.mean(axis=0)
+    else:
+        free_frac_near = np.zeros(bev.nx, dtype=np.float64)
+
+    # Visibility at gate_z - 0.3 m, whole column width inside FOV minus margin.
+    z_vis = max(cfg.z_min_m, gate_z_m - 0.3)
+    left_lim = -z_vis * math.tan(math.radians(max(0.0, bev.half_fov_left_deg - cfg.fov_margin_deg)))
+    right_lim = z_vis * math.tan(math.radians(max(0.0, bev.half_fov_right_deg - cfg.fov_margin_deg)))
+    x_lefts = cfg.x_min_m + np.arange(bev.nx) * cfg.cell_m
+    x_rights = x_lefts + cfg.cell_m
+    col_visible = (x_lefts >= left_lim) & (x_rights <= right_lim)
+
+    band_lo = _z_to_iz(max(cfg.z_min_m, gate_z_m - 0.4), cfg)
+    band_hi = _z_to_iz(min(cfg.z_max_m - cfg.cell_m, gate_z_m + 0.4), cfg)
+    direct_band = bev.direct[band_lo : band_hi + 1, :]
+    col_direct = np.any(direct_band, axis=0) if direct_band.size else np.zeros(bev.nx, dtype=bool)
+    col_free = (
+        (~col_occupied)
+        & col_visible
+        & col_direct
+        & (col_max_free_iz >= need_iz)
+        & (free_frac_near >= cfg.column_min_free_frac)
+    )
+    lane_cells = bev.cells[z0 : z1 + 1, :]
+    if lane_cells.size:
+        col_valid_frac = (lane_cells == int(BevCell.FREE)).mean(axis=0).astype(np.float64)
+    else:
+        col_valid_frac = np.zeros(bev.nx, dtype=np.float64)
+
+    runs_ix = _runs_from_mask(col_free, cfg)
+    free_runs: list[tuple[float, float]] = [
+        (float(_ix_to_x_left(a, cfg)), float(_ix_to_x_right(b, cfg))) for a, b in runs_ix
+    ]
+
+    def _lane_from_run(a: int, b: int) -> tuple[float, float, float, float, Optional[float], Optional[float]]:
+        x_l = float(_ix_to_x_left(a, cfg))
+        x_r = float(_ix_to_x_right(b, cfg))
+        width = x_r - x_l
+        center = 0.5 * (x_l + x_r)
+        bearing = math.degrees(math.atan2(center, gate_z_m))
+        rect = bev.cells[z0 : z1 + 1, a : b + 1]
+        if rect.size:
+            lane_frac = float((rect == int(BevCell.FREE)).mean())
+        else:
+            lane_frac = 0.0
+        return width, x_l, x_r, center, bearing, lane_frac
+
+    chosen: Optional[tuple[int, int]] = None
+    chosen_metrics = None
+    min_abs_c = None
+    for a, b in runs_ix:
+        width, x_l, x_r, center, bearing, lane_frac = _lane_from_run(a, b)
+        if width + 1e-9 < cfg.min_clear_width_m:
+            continue
+        if lane_frac + 1e-12 < cfg.lane_min_valid_frac and cfg.lane_min_valid_frac >= 1.0:
+            # Columns in the run are FREE by construction; cell fraction may
+            # be < 1 because look-ahead cells behind the gate can be UNKNOWN
+            # while the column is still FREE (evidence to the gate, no occupy).
+            # OPEN uses column FREE, not a 1.0 cell fraction. Report the cell
+            # fraction; do not reject on it when lane_min_valid_frac is the
+            # column floor (1.0 of FREE columns).
+            pass
+        ac = abs(center)
+        if min_abs_c is None or ac < min_abs_c:
+            min_abs_c = ac
+            chosen = (a, b)
+            chosen_metrics = (width, x_l, x_r, center, bearing, lane_frac)
+
+    widest = None
+    widest_w = -1.0
+    for a, b in runs_ix:
+        width, x_l, x_r, center, bearing, lane_frac = _lane_from_run(a, b)
+        if width > widest_w:
+            widest_w = width
+            widest = (width, x_l, x_r, center, bearing, lane_frac)
+
+    if chosen_metrics is not None:
+        width, x_l, x_r, center, bearing, lane_frac = chosen_metrics
+        if abs(bearing) <= cfg.max_lane_bearing_deg:
+            return GateAnalysis(
+                status=GateVerdict.OPEN,
+                blocked_reason="ok",
+                gate_z_m=gate_z_m,
+                barrier_score=barrier_score,
+                barrier_x_min_m=barrier_x_min,
+                barrier_x_max_m=barrier_x_max,
+                clear_width_m=width,
+                x_left_m=x_l,
+                x_right_m=x_r,
+                center_x_m=center,
+                bearing_deg=bearing,
+                free_runs=tuple(free_runs),
+                look_ahead_z_m=z_far,
+                lane_valid_frac=lane_frac,
+                column_valid_frac=col_valid_frac,
+                column_free=col_free,
+                column_visible=col_visible,
+                column_occupied=col_occupied,
+            )
+        display = chosen_metrics
+        reason = "bearing"
+        status = GateVerdict.PARTIAL
+    elif widest is not None:
+        display = widest
+        width = display[0]
+        if (
+            barrier_score >= int(cfg.min_closed_score)
+            and width < cfg.closed_max_gap_m
+        ):
+            status = GateVerdict.CLOSED
+            reason = "closed"
+        elif width + 1e-9 < cfg.min_clear_width_m:
+            status = GateVerdict.PARTIAL
+            reason = "too_narrow"
+        else:
+            status = GateVerdict.PARTIAL
+            reason = "unknown_hole"
+    else:
+        # No FREE run at all.
+        display = (0.0, None, None, None, None, None)
+        if barrier_score >= int(cfg.min_closed_score):
+            status = GateVerdict.CLOSED
+            reason = "closed"
+        else:
+            status = GateVerdict.PARTIAL
+            reason = "unknown_hole"
+
+    width, x_l, x_r, center, bearing, lane_frac = display
+    return GateAnalysis(
+        status=status,
+        blocked_reason=reason,
+        gate_z_m=gate_z_m,
+        barrier_score=barrier_score,
+        barrier_x_min_m=barrier_x_min,
+        barrier_x_max_m=barrier_x_max,
+        clear_width_m=float(width or 0.0),
+        x_left_m=x_l,
+        x_right_m=x_r,
+        center_x_m=center,
+        bearing_deg=bearing,
+        free_runs=tuple(free_runs),
+        look_ahead_z_m=z_far,
+        lane_valid_frac=lane_frac,
+        column_valid_frac=col_valid_frac,
+        column_free=col_free,
+        column_visible=col_visible,
+        column_occupied=col_occupied,
+    )
+
+
+class GapDebouncer:
+    def __init__(self, cfg: GatePassConfig) -> None:
+        self._cfg = cfg
+        self.seen_closed: bool = False
+        self.closed_ref: Optional[GateAnalysis] = None
+        self.open_and_clear: bool = False
+        self.open_streak: int = 0
+        self.non_open_streak: int = 0
+        self._closed_streak: int = 0
+        self._last_frame_ts: Optional[float] = None
+        self._open_centers: list[float] = []
+
+    def reset(self) -> None:
+        self.seen_closed = False
+        self.closed_ref = None
+        self.open_and_clear = False
+        self.open_streak = 0
+        self.non_open_streak = 0
+        self._closed_streak = 0
+        self._last_frame_ts = None
+        self._open_centers = []
+
+    def update(self, analysis: GateAnalysis, frame_ts: float, now: float) -> None:
+        if not _finite(frame_ts) or not _finite(now):
+            return
+        if self._last_frame_ts is not None and frame_ts == self._last_frame_ts:
+            return
+        if (now - frame_ts) > self._cfg.fresh_frame_max_age_s:
+            return
+        self._last_frame_ts = float(frame_ts)
+        if analysis.status is GateVerdict.CLOSED:
+            self._closed_streak += 1
+            if self._closed_streak >= self._cfg.closed_polls:
+                self.seen_closed = True
+                self.closed_ref = analysis
+        else:
+            self._closed_streak = 0
+        if analysis.status is GateVerdict.OPEN and analysis.center_x_m is not None:
+            self.open_streak += 1
+            self.non_open_streak = 0
+            self._open_centers.append(float(analysis.center_x_m))
+            if len(self._open_centers) > self._cfg.open_polls:
+                self._open_centers = self._open_centers[-self._cfg.open_polls :]
+            if self.open_streak >= self._cfg.open_polls:
+                mean_c = sum(self._open_centers) / len(self._open_centers)
+                if all(
+                    abs(c - mean_c) <= self._cfg.open_center_tolerance_m
+                    for c in self._open_centers
+                ):
+                    self.open_and_clear = True
+                else:
+                    self.open_and_clear = False
+            else:
+                self.open_and_clear = False
+        else:
+            self.open_streak = 0
+            self.non_open_streak += 1
+            self.open_and_clear = False
+            self._open_centers = []
+
+
+@dataclass(frozen=True)
+class StopTierDet:
+    label: str
+    range_m: Optional[float]
+
+
+@dataclass(frozen=True)
+class GatePassInput:
+    now: float
+    request: Optional[GatePassRequest]
+    armed: bool
+    rc_live: bool
+    sticks_neutral: bool
+    sticks_neutral_s: float
+    phone_estop: bool
+    other_mode_requested: bool
+    charger_inhibit: bool
+    pack_guard_block: bool
+    depth_age_s: float
+    frame_ts: Optional[float]
+    analysis: Optional[GateAnalysis]
+    vision_fresh: bool
+    stop_tier: tuple[StopTierDet, ...]
+    person_hold_active: bool
+    heading_deg: Optional[float]
+    heading_age_s: float
+    heading_valid: bool
+    yaw_rate_dps: Optional[float]
+    left_mps: Optional[float]
+    right_mps: Optional[float]
+    wheel_age_s: float
+    commanded_mps: float
+    corridor_distance_m: Optional[float]
+    in_calibration: bool
+
+
+@dataclass(frozen=True)
+class GatePassOutput:
+    state: GatePassState
+    drive: bool
+    v_cmd: float
+    yaw_cmd: float
+    target_heading_deg: Optional[float]
+    enter_gate_pass_mode: bool
+    exit_to_manual: bool
+    exit_reason: Optional[str]
+    refused: Optional[str]
+    status: dict
+
+
+def _coerce_request(value: Any) -> Optional[GatePassRequest]:
+    if value is None:
+        return None
+    if isinstance(value, GatePassRequest):
+        return value
+    try:
+        return GatePassRequest(str(value))
+    except ValueError:
+        return None
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, enum.Enum):
+        return value.value
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        v = float(value)
+        return v if math.isfinite(v) else None
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+class GatePassController:
+    def __init__(self, cfg: GatePassConfig) -> None:
+        self._cfg = cfg
+        self._state = GatePassState.IDLE
+        self._debouncer = GapDebouncer(cfg)
+        self._exit_reason: Optional[str] = None
+        self._refused: Optional[str] = None
+        self._last_now: Optional[float] = None
+        self._watch_since: Optional[float] = None
+        self._confirm_since: Optional[float] = None
+        self._align_since: Optional[float] = None
+        self._commit_since: Optional[float] = None
+        self._person_clear_since: Optional[float] = None
+        self._seen_heading: Optional[float] = None
+        self._watch_dist_m: float = 0.0
+        self._last_open_center: Optional[float] = None
+        self._last_gate_z: Optional[float] = None
+        self._last_gate_ts: Optional[float] = None
+        self._last_fresh_ts: Optional[float] = None
+        self._handoff_streak: int = 0
+        self._target_heading: Optional[float] = None
+        self._commit_d: float = 0.0
+        self._travel_m: float = 0.0
+        self._lane_left: Optional[float] = None
+        self._lane_right: Optional[float] = None
+        self._stall_since: Optional[float] = None
+        self._prev_mean_mps: Optional[float] = None
+        self._last_frame_ts: Optional[float] = None
+
+    @property
+    def state(self) -> GatePassState:
+        return self._state
+
+    def snapshot(self) -> dict:
+        return {
+            "state": self._state.value,
+            "seen_closed": self._debouncer.seen_closed,
+            "open_and_clear": self._debouncer.open_and_clear,
+            "open_streak": self._debouncer.open_streak,
+            "travel_m": self._travel_m,
+            "commit_d": self._commit_d,
+            "exit_reason": self._exit_reason,
+        }
+
+    def _reset_session(self) -> None:
+        self._debouncer.reset()
+        self._watch_since = None
+        self._confirm_since = None
+        self._align_since = None
+        self._commit_since = None
+        self._person_clear_since = None
+        self._seen_heading = None
+        self._watch_dist_m = 0.0
+        self._last_open_center = None
+        self._last_gate_z = None
+        self._last_gate_ts = None
+        self._last_fresh_ts = None
+        self._handoff_streak = 0
+        self._target_heading = None
+        self._commit_d = 0.0
+        self._travel_m = 0.0
+        self._lane_left = None
+        self._lane_right = None
+        self._stall_since = None
+        self._prev_mean_mps = None
+        self._last_frame_ts = None
+
+    def _output(
+        self,
+        *,
+        drive: bool,
+        v_cmd: float,
+        yaw_cmd: float,
+        enter: bool = False,
+        exit_to_manual: bool = False,
+        analysis: Optional[GateAnalysis] = None,
+    ) -> GatePassOutput:
+        if not drive:
+            v_cmd = 0.0
+            yaw_cmd = 0.0
+        v_cmd = float(_clamp(v_cmd, 0.0, self._cfg.creep_v_cmd))
+        yaw_cmd = float(_clamp(yaw_cmd, -self._cfg.pivot_yaw_max, self._cfg.pivot_yaw_max))
+        if not math.isfinite(v_cmd):
+            v_cmd = 0.0
+        if not math.isfinite(yaw_cmd):
+            yaw_cmd = 0.0
+        target = self._target_heading if self._state is GatePassState.COMMITTING else None
+        gap_status = None
+        if analysis is not None:
+            st = analysis.status
+            gap_status = st.value if isinstance(st, enum.Enum) else str(st)
+        status = {
+            "state": self._state.value,
+            "gap_status": gap_status,
+            "clear_width_m": None if analysis is None else _json_safe(analysis.clear_width_m),
+            "center_x_m": None if analysis is None else _json_safe(analysis.center_x_m),
+            "gate_z_m": None if analysis is None else _json_safe(analysis.gate_z_m),
+            "blocked_reason": None if analysis is None else analysis.blocked_reason,
+            "lane_valid_frac": None if analysis is None else _json_safe(analysis.lane_valid_frac),
+            "exit_reason": self._exit_reason,
+            "seen_closed": self._debouncer.seen_closed,
+            "open_and_clear": self._debouncer.open_and_clear,
+        }
+        return GatePassOutput(
+            state=self._state,
+            drive=bool(drive),
+            v_cmd=v_cmd,
+            yaw_cmd=yaw_cmd,
+            target_heading_deg=target,
+            enter_gate_pass_mode=bool(enter),
+            exit_to_manual=bool(exit_to_manual),
+            exit_reason=self._exit_reason,
+            refused=self._refused,
+            status=status,
+        )
+
+    def _abort(self, reason: str, inp: GatePassInput, was_driving: bool) -> GatePassOutput:
+        self._state = GatePassState.ABORTED
+        self._exit_reason = reason
+        self._target_heading = None
+        return self._output(
+            drive=False, v_cmd=0.0, yaw_cmd=0.0, exit_to_manual=was_driving, analysis=inp.analysis
+        )
+
+    def _heading_stale(self, inp: GatePassInput) -> bool:
+        if not inp.heading_valid or inp.heading_deg is None or not _finite(inp.heading_deg):
+            return True
+        return (not _finite(inp.heading_age_s)) or inp.heading_age_s > self._cfg.heading_stale_s
+
+    def _wheels_stale(self, inp: GatePassInput) -> bool:
+        if inp.left_mps is None or inp.right_mps is None:
+            return True
+        if not _finite(inp.left_mps) or not _finite(inp.right_mps):
+            return True
+        return (not _finite(inp.wheel_age_s)) or inp.wheel_age_s > self._cfg.odometry_max_age_s
+
+    def _person_blocking(self, inp: GatePassInput) -> bool:
+        if inp.person_hold_active:
+            return True
+        if not inp.vision_fresh:
+            return True
+        for det in inp.stop_tier:
+            r = det.range_m
+            if r is None or not _finite(r) or float(r) < self._cfg.person_clear_range_m:
+                return True
+        return False
+
+    def _update_person_clear(self, inp: GatePassInput) -> bool:
+        if self._person_blocking(inp):
+            self._person_clear_since = None
+            return False
+        if self._person_clear_since is None:
+            self._person_clear_since = inp.now
+        return (inp.now - self._person_clear_since) >= self._cfg.person_clear_s
+
+    def _start_refusal(self, inp: GatePassInput) -> Optional[str]:
+        if not inp.armed:
+            return "disarm"
+        if not inp.rc_live:
+            return "rc_stale"
+        if (not inp.sticks_neutral) or (
+            not _finite(inp.sticks_neutral_s)
+            or inp.sticks_neutral_s < self._cfg.sticks_neutral_required_s
+        ):
+            return "stick"
+        if inp.phone_estop:
+            return "phone_estop"
+        if inp.charger_inhibit:
+            return "charger"
+        if inp.pack_guard_block:
+            return "pack_guard"
+        if (not _finite(inp.depth_age_s)) or inp.depth_age_s > self._cfg.depth_stale_s:
+            return "depth_stale"
+        if inp.analysis is None:
+            return "depth_stale"
+        if not inp.vision_fresh:
+            return "vision_stale"
+        if self._heading_stale(inp):
+            return "heading_stale"
+        if self._wheels_stale(inp):
+            return "odometry_stale"
+        if inp.person_hold_active:
+            return "person"
+        if inp.in_calibration or inp.other_mode_requested:
+            return "mode_change"
+        return None
+
+    def _watch_abort(self, inp: GatePassInput) -> Optional[str]:
+        if inp.phone_estop:
+            return "phone_estop"
+        if not inp.armed:
+            return "disarm"
+        if not inp.rc_live:
+            return "rc_stale"
+        if not inp.sticks_neutral:
+            return "stick"
+        if inp.charger_inhibit:
+            return "charger"
+        if inp.pack_guard_block:
+            return "pack_guard"
+        if inp.other_mode_requested or inp.in_calibration:
+            return "mode_change"
+        req = _coerce_request(inp.request)
+        if req is GatePassRequest.CANCEL:
+            return "operator_cancel"
+        return None
+
+    def _driving_abort(self, inp: GatePassInput) -> Optional[str]:
+        reason = self._watch_abort(inp)
+        if reason:
+            return reason
+        if not inp.vision_fresh:
+            return "vision_stale"
+        if self._heading_stale(inp):
+            return "heading_stale"
+        if self._wheels_stale(inp):
+            return "odometry_stale"
+        if (not _finite(inp.depth_age_s)) or inp.depth_age_s > self._cfg.depth_stale_s:
+            return "depth_stale"
+        if inp.analysis is None:
+            return "depth_stale"
+        if self._person_blocking(inp):
+            return "person"
+        corr = inp.corridor_distance_m
+        if corr is None or not _finite(corr):
+            return "corridor_unmeasured"
+        if float(corr) < self._cfg.corridor_abort_m:
+            return "corridor_obstacle"
+        return None
+
+    def _maybe_fresh(self, inp: GatePassInput) -> bool:
+        if inp.analysis is None or inp.frame_ts is None or not _finite(inp.frame_ts):
+            return False
+        if self._last_frame_ts is not None and inp.frame_ts == self._last_frame_ts:
+            return False
+        if (inp.now - inp.frame_ts) > self._cfg.fresh_frame_max_age_s:
+            return False
+        self._last_frame_ts = float(inp.frame_ts)
+        self._last_fresh_ts = inp.now
+        self._debouncer.update(inp.analysis, float(inp.frame_ts), inp.now)
+        return True
+
+    def _same_gate(self, analysis: GateAnalysis) -> bool:
+        ref = self._debouncer.closed_ref
+        if ref is None or analysis.gate_z_m is None or ref.gate_z_m is None:
+            return False
+        if abs(analysis.gate_z_m - ref.gate_z_m) > self._cfg.same_gate_z_tolerance_m:
+            return False
+        if analysis.x_left_m is None or analysis.x_right_m is None:
+            return False
+        if ref.barrier_x_min_m is None or ref.barrier_x_max_m is None:
+            return False
+        slack = self._cfg.cell_m
+        if analysis.x_left_m < ref.barrier_x_min_m - slack:
+            return False
+        if analysis.x_right_m > ref.barrier_x_max_m + slack:
+            return False
+        return True
+
+    def _integrate_watch_motion(self, inp: GatePassInput) -> Optional[str]:
+        if self._wheels_stale(inp) or self._heading_stale(inp):
+            return "odometry_stale" if self._wheels_stale(inp) else "heading_stale"
+        dt = 0.0 if self._last_now is None else max(0.0, inp.now - self._last_now)
+        mean = 0.5 * (float(inp.left_mps) + float(inp.right_mps))
+        if mean > 0.0:
+            self._watch_dist_m += mean * dt
+        if self._seen_heading is not None:
+            if abs(_heading_delta_deg(float(inp.heading_deg), self._seen_heading)) > self._cfg.moved_heading_deg:
+                return "robot_moved"
+        if self._watch_dist_m > self._cfg.moved_distance_m:
+            return "robot_moved"
+        return None
+
+    def _align_commands(self, analysis: GateAnalysis) -> tuple[float, float]:
+        bearing = float(analysis.bearing_deg or 0.0)
+        if abs(bearing) > self._cfg.align_pivot_deg:
+            span = max(1e-6, self._cfg.pivot_full_error_deg)
+            mag = self._cfg.pivot_yaw_min + (
+                self._cfg.pivot_yaw_max - self._cfg.pivot_yaw_min
+            ) * min(1.0, abs(bearing) / span)
+            yaw = math.copysign(mag, bearing)
+            return 0.0, float(yaw)
+        yaw = _clamp(self._cfg.k_bearing * bearing, -self._cfg.creep_yaw_max, self._cfg.creep_yaw_max)
+        return self._cfg.creep_v_cmd, float(yaw)
+
+    def _handoff_ready(self, inp: GatePassInput, analysis: GateAnalysis) -> bool:
+        if analysis.status is not GateVerdict.OPEN:
+            return False
+        if analysis.gate_z_m is None or analysis.center_x_m is None or analysis.bearing_deg is None:
+            return False
+        if analysis.gate_z_m > self._cfg.handoff_z_m:
+            return False
+        if abs(analysis.center_x_m) > self._cfg.handoff_max_offset_m:
+            return False
+        if abs(analysis.bearing_deg) > self._cfg.handoff_max_bearing_deg:
+            return False
+        if inp.yaw_rate_dps is None or not _finite(inp.yaw_rate_dps):
+            return False
+        if abs(float(inp.yaw_rate_dps)) > self._cfg.handoff_max_yaw_rate_dps:
+            return False
+        return True
+
+    def _commit_motion_abort(self, inp: GatePassInput) -> Optional[str]:
+        left = float(inp.left_mps)
+        right = float(inp.right_mps)
+        mean = 0.5 * (left + right)
+        if left < 0.0 or right < 0.0 or mean < 0.0:
+            return "collision"
+        moving = self._cfg.collision_moving_ratio * self._cfg.commit_speed_mps
+        dropped = self._cfg.collision_drop_ratio * self._cfg.commit_speed_mps
+        if self._prev_mean_mps is not None and self._prev_mean_mps >= moving and mean <= dropped:
+            return "collision"
+        if mean < self._cfg.stall_ratio * self._cfg.commit_speed_mps:
+            if self._stall_since is None:
+                self._stall_since = inp.now
+            elif (inp.now - self._stall_since) >= self._cfg.stall_s:
+                return "stall"
+        else:
+            self._stall_since = None
+        self._prev_mean_mps = mean
+        return None
+
+    def _commit_lane_blocked(self, analysis: GateAnalysis) -> bool:
+        if self._lane_left is None or self._lane_right is None:
+            return False
+        if analysis.column_free is None or analysis.column_visible is None:
+            return True
+        n = min(analysis.column_free.size, analysis.column_visible.size)
+        for ix in range(n):
+            x_l = _ix_to_x_left(ix, self._cfg)
+            x_r = _ix_to_x_right(ix, self._cfg)
+            if x_r <= self._lane_left or x_l >= self._lane_right:
+                continue
+            if not bool(analysis.column_visible[ix]):
+                continue
+            if not bool(analysis.column_free[ix]):
+                return True
+        return False
+
+    def update(self, inp: GatePassInput) -> GatePassOutput:
+        self._refused = None
+        self._exit_reason = None if self._state is not GatePassState.ABORTED else self._exit_reason
+        req = _coerce_request(inp.request)
+
+        if self._state in (GatePassState.COMPLETE, GatePassState.ABORTED):
+            prev_reason = self._exit_reason if self._state is GatePassState.ABORTED else "complete"
+            self._state = GatePassState.IDLE
+            self._reset_session()
+            self._exit_reason = prev_reason if prev_reason == "complete" else prev_reason
+            # Fall through as IDLE; a new request on this tick is allowed.
+
+        if self._state is GatePassState.IDLE:
+            if req is GatePassRequest.CANCEL:
+                self._refused = None
+                self._last_now = inp.now
+                return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
+            if req is GatePassRequest.GO:
+                self._refused = "go"
+                self._last_now = inp.now
+                return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
+            if req in (GatePassRequest.WATCH, GatePassRequest.ALREADY_OPEN):
+                refusal = self._start_refusal(inp)
+                if refusal is not None:
+                    self._refused = refusal
+                    self._last_now = inp.now
+                    return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
+                self._reset_session()
+                self._watch_since = inp.now
+                self._seen_heading = float(inp.heading_deg) if inp.heading_deg is not None else None
+                self._maybe_fresh(inp)
+                if req is GatePassRequest.WATCH:
+                    self._state = GatePassState.WATCHING_CLOSED
+                else:
+                    self._state = GatePassState.CONFIRM_OPEN
+                    self._confirm_since = inp.now
+                self._last_now = inp.now
+                return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
+            self._last_now = inp.now
+            return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
+
+        # Non-IDLE: abort beats GO. Check operator/global aborts first.
+        was_driving = self._state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+        if was_driving:
+            abort = self._driving_abort(inp)
+        else:
+            abort = self._watch_abort(inp)
+        if abort:
+            self._last_now = inp.now
+            return self._abort(abort, inp, was_driving)
+
+        fresh = self._maybe_fresh(inp)
+        analysis = inp.analysis
+        person_clear = self._update_person_clear(inp)
+
+        if self._state is GatePassState.WATCHING_CLOSED:
+            if self._watch_since is not None and (inp.now - self._watch_since) > self._cfg.watch_timeout_s:
+                self._last_now = inp.now
+                return self._abort("watch_timeout", inp, False)
+            moved = self._integrate_watch_motion(inp)
+            if moved:
+                self._last_now = inp.now
+                return self._abort(moved, inp, False)
+            if self._debouncer.seen_closed:
+                self._state = GatePassState.WATCHING_OPEN
+            self._last_now = inp.now
+            return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
+
+        if self._state is GatePassState.WATCHING_OPEN:
+            if self._watch_since is not None and (inp.now - self._watch_since) > self._cfg.watch_timeout_s:
+                self._last_now = inp.now
+                return self._abort("watch_timeout", inp, False)
+            moved = self._integrate_watch_motion(inp)
+            if moved:
+                self._last_now = inp.now
+                return self._abort(moved, inp, False)
+            if (
+                self._debouncer.open_and_clear
+                and analysis is not None
+                and self._same_gate(analysis)
+                and person_clear
+            ):
+                self._state = GatePassState.ALIGNING
+                self._align_since = inp.now
+                self._handoff_streak = 0
+                self._last_now = inp.now
+                v_cmd, yaw_cmd = self._align_commands(analysis)
+                return self._output(
+                    drive=True, v_cmd=v_cmd, yaw_cmd=yaw_cmd, enter=True, analysis=analysis
+                )
+            self._last_now = inp.now
+            return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
+
+        if self._state is GatePassState.CONFIRM_OPEN:
+            if self._confirm_since is not None and (inp.now - self._confirm_since) > self._cfg.confirm_window_s:
+                self._last_now = inp.now
+                return self._abort("confirm_timeout", inp, False)
+            if req is GatePassRequest.GO:
+                if self._debouncer.open_and_clear and person_clear and analysis is not None:
+                    self._state = GatePassState.ALIGNING
+                    self._align_since = inp.now
+                    self._handoff_streak = 0
+                    self._last_now = inp.now
+                    v_cmd, yaw_cmd = self._align_commands(analysis)
+                    return self._output(
+                        drive=True, v_cmd=v_cmd, yaw_cmd=yaw_cmd, enter=True, analysis=analysis
+                    )
+                self._refused = "go"
+            self._last_now = inp.now
+            return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
+
+        if self._state is GatePassState.ALIGNING:
+            if analysis is None:
+                self._last_now = inp.now
+                return self._abort("depth_stale", inp, True)
+            if self._align_since is not None and (inp.now - self._align_since) > self._cfg.align_timeout_s:
+                self._last_now = inp.now
+                return self._abort("align_timeout", inp, True)
+            if self._last_fresh_ts is not None and (inp.now - self._last_fresh_ts) > self._cfg.align_fresh_frame_s:
+                self._last_now = inp.now
+                return self._abort("depth_stale", inp, True)
+            if fresh:
+                if analysis.status is not GateVerdict.OPEN:
+                    if self._debouncer.non_open_streak >= self._cfg.open_lost_polls:
+                        self._last_now = inp.now
+                        return self._abort("gap_lost", inp, True)
+                    self._handoff_streak = 0
+                else:
+                    if (
+                        analysis.clear_width_m + 1e-9 < self._cfg.min_clear_width_m
+                    ):
+                        self._last_now = inp.now
+                        return self._abort("gap_lost", inp, True)
+                    if (
+                        self._last_open_center is not None
+                        and analysis.center_x_m is not None
+                        and abs(analysis.center_x_m - self._last_open_center) > self._cfg.lane_jump_m
+                    ):
+                        self._last_now = inp.now
+                        return self._abort("lane_jump", inp, True)
+                    if (
+                        self._last_gate_z is not None
+                        and self._last_gate_ts is not None
+                        and analysis.gate_z_m is not None
+                        and (inp.now - self._last_gate_ts) >= 0.5
+                    ):
+                        dt = inp.now - self._last_gate_ts
+                        odo = 0.0
+                        if not self._wheels_stale(inp):
+                            mean = 0.5 * (float(inp.left_mps) + float(inp.right_mps))
+                            odo = max(0.0, mean) * dt
+                        dz = self._last_gate_z - analysis.gate_z_m
+                        if dz > odo + self._cfg.gate_track_tolerance_m or dz < odo - self._cfg.gate_track_tolerance_m:
+                            self._last_now = inp.now
+                            return self._abort("gate_track", inp, True)
+                    if analysis.center_x_m is not None:
+                        self._last_open_center = analysis.center_x_m
+                    if analysis.gate_z_m is not None:
+                        self._last_gate_z = analysis.gate_z_m
+                        self._last_gate_ts = inp.now
+                    if analysis.gate_z_m is not None and analysis.gate_z_m < self._cfg.handoff_min_z_m:
+                        if not self._handoff_ready(inp, analysis):
+                            self._last_now = inp.now
+                            return self._abort("not_aligned", inp, True)
+                    if self._handoff_ready(inp, analysis):
+                        self._handoff_streak += 1
+                    else:
+                        self._handoff_streak = 0
+                    if self._handoff_streak >= self._cfg.handoff_polls:
+                        d = float(analysis.gate_z_m) + self._cfg.camera_to_rear_m + self._cfg.clear_past_m
+                        if d > self._cfg.max_commit_distance_m:
+                            self._last_now = inp.now
+                            return self._abort("commit_too_long", inp, True)
+                        self._commit_d = d
+                        self._travel_m = 0.0
+                        self._commit_since = inp.now
+                        self._target_heading = float(inp.heading_deg)
+                        self._lane_left = analysis.x_left_m
+                        self._lane_right = analysis.x_right_m
+                        self._stall_since = None
+                        self._prev_mean_mps = None
+                        self._state = GatePassState.COMMITTING
+                        self._last_now = inp.now
+                        return self._output(
+                            drive=True,
+                            v_cmd=self._cfg.creep_v_cmd,
+                            yaw_cmd=0.0,
+                            analysis=analysis,
+                        )
+            v_cmd, yaw_cmd = self._align_commands(analysis)
+            self._last_now = inp.now
+            return self._output(drive=True, v_cmd=v_cmd, yaw_cmd=yaw_cmd, analysis=analysis)
+
+        if self._state is GatePassState.COMMITTING:
+            if analysis is None:
+                self._last_now = inp.now
+                return self._abort("depth_stale", inp, True)
+            if self._heading_stale(inp):
+                self._last_now = inp.now
+                return self._abort("heading_stale", inp, True)
+            target = self._target_heading if self._target_heading is not None else inp.heading_deg
+            if abs(_heading_delta_deg(float(inp.heading_deg), float(target))) > self._cfg.heading_abort_deg:
+                self._last_now = inp.now
+                return self._abort("heading_deviation", inp, True)
+            motion = self._commit_motion_abort(inp)
+            if motion:
+                self._last_now = inp.now
+                return self._abort(motion, inp, True)
+            dt = 0.0 if self._last_now is None else max(0.0, inp.now - self._last_now)
+            mean = 0.5 * (float(inp.left_mps) + float(inp.right_mps))
+            if mean > 0.0:
+                self._travel_m += mean * dt
+            remaining = max(0.0, self._commit_d - self._travel_m)
+            timeout = min(
+                self._cfg.commit_timeout_max_s,
+                (self._commit_d / max(1e-6, self._cfg.commit_speed_mps)) * 1.5 + 2.0,
+            )
+            if self._commit_since is not None and (inp.now - self._commit_since) > timeout:
+                self._last_now = inp.now
+                return self._abort("commit_timeout", inp, True)
+            if fresh:
+                # Re-analyse is the caller's job; we inspect the provided analysis.
+                # committed_distance is remaining travel so look-ahead covers it.
+                if analysis.blocked_reason in ("low_valid", "tilt", "ground_mismatch"):
+                    self._last_now = inp.now
+                    return self._abort("gap_lost", inp, True)
+                if self._commit_lane_blocked(analysis):
+                    self._last_now = inp.now
+                    return self._abort("lane_blocked", inp, True)
+            if self._travel_m >= self._commit_d:
+                self._state = GatePassState.COMPLETE
+                self._exit_reason = "complete"
+                self._last_now = inp.now
+                return self._output(
+                    drive=False, v_cmd=0.0, yaw_cmd=0.0, exit_to_manual=True, analysis=analysis
+                )
+            self._last_now = inp.now
+            return self._output(
+                drive=True, v_cmd=self._cfg.creep_v_cmd, yaw_cmd=0.0, analysis=analysis
+            )
+
+        self._last_now = inp.now
+        return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
+
+
+# Names kept for the original contract aliases.
+GapStatus = GateVerdict
+GapAnalysis = GateAnalysis
+GatePassInputs = GatePassInput
+GatePassStateMachine = GatePassController
