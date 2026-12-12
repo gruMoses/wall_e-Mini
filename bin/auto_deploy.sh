@@ -12,7 +12,13 @@
 #      unreadable checks (15 min) the service is treated as hung and restarted.
 #   6. Smoke test after the pull: byte-compile + import the control stack. On
 #      failure, roll the checkout back to the previous SHA and do not restart.
+# After a deploy, a WARN line names any root service whose installed copy is
+# out of date (walle-power, i2c-bus-guard, wifi-watchdog). It never blocks
+# and never restarts them; reinstall by hand.
 # Every decision is appended to logs/deploy.log.
+#
+# Tests source this file with AUTO_DEPLOY_FUNCTIONS_ONLY=1: it then defines
+# the functions below and returns before doing anything.
 set -uo pipefail
 
 REPO=/home/pi/wall_e-Mini
@@ -23,8 +29,59 @@ LOCK=/tmp/walle_auto_deploy.lock
 STATE=/tmp/walle_auto_deploy.state
 TELEMETRY_URL=http://127.0.0.1:8080/api/telemetry
 MAX_UNKNOWN_HOLDS=3
+WALLE_POWER_LIB_DIR=${WALLE_POWER_LIB_DIR:-/usr/local/lib/walle-power}
+SYSTEMD_UNIT_DIR=${SYSTEMD_UNIT_DIR:-/etc/systemd/system}
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG"; }
+
+# Arm state from the first /api/telemetry SSE line: true, false or unknown.
+# Real JSON parsing (an optional "data:" prefix, spaced or compact JSON).
+# Only a JSON boolean counts; a missing, null or non-bool is_armed, or a line
+# that is not a JSON object, is unknown (the hold path), never false.
+arm_state_from_sse_line() {
+  printf '%s' "${1:-}" | python3 -I -c '
+import json, sys
+s = sys.stdin.read().strip()
+if s.startswith("data:"):
+    s = s[5:].strip()
+try:
+    v = json.loads(s)["is_armed"]
+except Exception:
+    v = None
+print("true" if v is True else "false" if v is False else "unknown")
+' 2>/dev/null || echo unknown
+}
+
+# One line per root service whose installed copy differs from the checkout.
+# $1 = repo dir, $2 = newline-separated paths changed by this deploy.
+# walle-power runs a copy in $WALLE_POWER_LIB_DIR; the I2C guard and the
+# Wi-Fi watchdog run from the checkout, so a pull that changes them leaves
+# the running process on the old code until a restart. Unit files are
+# copies in $SYSTEMD_UNIT_DIR. Missing installed files are skipped.
+root_service_drift() {
+  local repo=$1 changed=${2:-} entry unit script name installer
+  if [ -f "$WALLE_POWER_LIB_DIR/walle_power.py" ] \
+     && ! cmp -s "$repo/bin/walle_power.py" "$WALLE_POWER_LIB_DIR/walle_power.py"; then
+    echo "WARN root service walle-power out of date: $WALLE_POWER_LIB_DIR/walle_power.py differs from bin/walle_power.py; reinstall by hand: sudo bash bin/install_walle_power.sh"
+  fi
+  for entry in "i2c-bus-guard:i2c_bus_guard.py:install_i2c_bus_guard.sh" \
+               "wifi-watchdog:wifi_watchdog.py:install_wifi_watchdog.sh"; do
+    IFS=: read -r name script installer <<< "$entry"
+    if [ -f "$SYSTEMD_UNIT_DIR/$name.service" ] && printf '%s\n' "$changed" | grep -qx "bin/$script"; then
+      echo "WARN root service $name runs the old bin/$script until it is restarted; reinstall by hand: sudo bash bin/$installer"
+    fi
+  done
+  for unit in walle-power.service i2c-bus-guard.service wifi-watchdog.service; do
+    if [ -f "$SYSTEMD_UNIT_DIR/$unit" ] && [ -f "$repo/bin/$unit" ] \
+       && ! cmp -s "$repo/bin/$unit" "$SYSTEMD_UNIT_DIR/$unit"; then
+      echo "WARN installed unit $SYSTEMD_UNIT_DIR/$unit differs from bin/$unit; reinstall by hand"
+    fi
+  done
+}
+
+if [ "${AUTO_DEPLOY_FUNCTIONS_ONLY:-0}" = 1 ]; then
+  return 0 2>/dev/null || exit 0
+fi
 
 mkdir -p "$(dirname "$LOG")"
 exec 9>"$LOCK"
@@ -55,10 +112,7 @@ service_up=false
 if systemctl is-active --quiet "$SERVICE"; then
   service_up=true
   first=$(curl -s -N -m 4 "$TELEMETRY_URL" 2>/dev/null | head -n 1 || true)
-  case "$first" in
-    *'"is_armed": true'*)  armed=true ;;
-    *'"is_armed": false'*) armed=false ;;
-  esac
+  armed=$(arm_state_from_sse_line "$first")
 fi
 if [ "$armed" = true ]; then
   log "HOLD robot is armed; $REMOTE deferred"
@@ -117,3 +171,8 @@ if sudo -n systemctl restart "$SERVICE"; then
 else
   log "FAIL restart of $SERVICE after deploying $REMOTE; restart it by hand"
 fi
+# Root services are never restarted here; only warn.
+changed_paths=$(git diff --name-only "$LOCAL" "$REMOTE" 2>/dev/null || true)
+root_service_drift "$REPO" "$changed_paths" 2>/dev/null | while IFS= read -r line; do
+  log "$line"
+done

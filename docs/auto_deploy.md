@@ -8,10 +8,11 @@
 2. If the file `.deploy_hold` exists in the repo root, it holds all deploys.
 3. If the local `HEAD` is not an ancestor of `origin/main`, it refuses. Fix the checkout by hand.
 4. If tracked files are modified on the Pi, it refuses.
-5. It reads `is_armed` from the first event of `http://127.0.0.1:8080/api/telemetry`. If the robot is armed, it holds. If the service is up but the telemetry cannot be read, it holds. After 3 consecutive unreadable checks (15 minutes) it treats the service as hung and continues.
+5. It reads `is_armed` from the first event of `http://127.0.0.1:8080/api/telemetry` with a JSON parser (`data:` prefix optional). If the robot is armed, it holds. If the service is up but the telemetry cannot be read, or `is_armed` is missing or not a JSON boolean, it holds. After 3 consecutive unreadable checks (15 minutes) it treats the service as hung and continues.
 6. If the change touches only `docs/` or top-level `.md` files, it pulls and does not restart the service.
 7. It runs `git pull --ff-only`, then byte-compiles `pi_app` and `config.py`, then imports `config`, `pi_app.control.controller` and `pi_app.control.follow_me`. If any step fails, it resets the checkout to the previous SHA and does not restart the service.
 8. It runs `sudo -n systemctl restart wall-e.service`.
+9. It logs a `WARN` line for each root service that is out of date: `/usr/local/lib/walle-power/walle_power.py` differs from `bin/walle_power.py`; the deploy changed `bin/i2c_bus_guard.py` or `bin/wifi_watchdog.py` (they run from the checkout, so the running process keeps the old code); or an installed unit in `/etc/systemd/system` differs from its copy in `bin/`. It never restarts them. Reinstall by hand with the matching `bin/install_*.sh`.
 
 Each decision is one line in `logs/deploy.log`.
 
