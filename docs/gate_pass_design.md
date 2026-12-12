@@ -19,6 +19,14 @@ MUST-FIX, now the contract:
 7. Person-clear requires `vision_fresh` for the whole clear window. Stale vision never counts as `stop_tier=()`. A `"person"` abort zeroes yaw on that tick.
 8. BEV x-origin is the chassis centreline (`camera_x_offset_m`). If `"go"` and an abort condition are both true on the same tick, abort wins (`ABORTED`, `drive=False`).
 
+Phase 1 code review (Opus, 2026-12-12, of `d7d7ec3`), now the contract:
+
+9. Far-free evidence follows the ray. A return frees the nearer cells on its own bearing only (bearing bins one image column wide), not the nearer cells of its x-column: a ray off the axis crosses other columns on its way out. Each cell records whether its centre bearing is inside the image (`BevGrid.in_fov`); a cell outside it is never `FREE`. Before this, a dark or shiny object with no depth return read OPEN at the gate plane and off the axis.
+10. Every in-FOV cell from the nose to the gate plane must be `FREE` (`column_min_free_frac` 1.0, counted over in-FOV cells). The old rule let half of them be `UNKNOWN`.
+11. The tick that enters ALIGNING drives, so it passes every driving abort first (corridor, depth, heading, odometry). In WATCHING_OPEN the start waits; on GO the pass aborts (abort beats GO).
+12. COMMITTING drops the direct-return-at-the-gate-band rule (that band soon lies nearer than the nearest visible ground, about 1.1 m, so a clean pass aborted `"lane_blocked"` with 0.7 m to go, the rear still in the gateway) and checks every in-FOV cell out to the remaining travel. COMPLETE is checked before the lane.
+13. `gate_track` keeps its reference for 0.5 s (it was refreshed every poll and never fired). Watch motion counts travel in both directions. GO outside CONFIRM_OPEN is refused. Geometry caches are bounded.
+
 SHOULD-FIX, now the contract: `request` is a `GatePassRequest` enum; `analysis is None` in a driving state aborts `"depth_stale"`; ground floor stays 0.15 m; look-ahead `z_far = max(z_gate + look_ahead_past_gate_m, committed_distance_m)`.
 
 ## 1. Scope
@@ -92,7 +100,7 @@ Three cell states (`BevCell`):
 | State | Meaning |
 |---|---|
 | `UNKNOWN` | no valid driving-envelope evidence in this cell and no far return through it |
-| `FREE` | valid depth evidence that the driving envelope is empty here: a ground return (`h < obstacle_min_height_m`, still above -0.5 m) in the cell, or a far return in this column at greater z whose hit height is `<= obstacle_max_height_m` (the ray passed through this cell in the envelope) |
+| `FREE` | valid depth evidence that the driving envelope is empty here: a ground return (`h < obstacle_min_height_m`, still above -0.5 m) in the cell, or a farther return on a bearing that crosses this cell whose hit height is `<= obstacle_max_height_m` (the ray passed through this cell in the envelope). A cell outside the camera's horizontal FOV is never `FREE`. |
 | `OCCUPIED` | obstacle-band pixels (`obstacle_min_height_m <= h <= obstacle_max_height_m`) meet `cell_min_px` AND `cell_min_area_m2` |
 
 `OCCUPIED` wins over `FREE`. Sky, trees and anything with `h > obstacle_max_height_m` do not occupy and do not prove `FREE`: a sky pixel's ray is above the robot at gate depth, so treating it as free evidence would mark a stereo hole in the opening as `OPEN`.
@@ -116,13 +124,14 @@ Vectorised NumPy, no Python loop over pixels:
 6. keep_envelope = valid & h <= max_h & x in range (zf may exceed z_max: a far envelope return).
 7. `flat = iz * nx + ix`; obstacle `count = bincount(flat[keep_obs])`; obstacle `area = bincount(flat[keep_obs], weights = z^2/(fx*fy))`.
 8. `occupied = (count >= cell_min_px) & (area >= cell_min_area_m2)`.
-9. Per-column farthest envelope `iz` (or `nz` if zf >= z_max). Cells with `iz_cell < col_max_iz` get far-free evidence. Ground counts > 0 get ground-free evidence.
+9. Per bearing bin (`x_cam / zf`, one image column wide), the farthest envelope row (or `nz` if zf >= z_max). A cell gets far-free evidence when a bin across its bearing span has a hit in a farther row (range max by a sparse table). Cells whose centre bearing is outside the unmasked image are not in the FOV and get none. Ground counts > 0 get ground-free evidence.
 10. Cell state: `OCCUPIED` if occupied; else `FREE` if far-free or ground-free; else `UNKNOWN`.
 11. Quality numbers: `valid_frac` (valid pixels / all pixels) and `ground_fit_frac` (section 2.6).
 
 ### 2.5 Latency
 
 - Measured on Kevin's Mac, 2026-12-12, level-frame variant (`d = (0,1,0)`): 0.83-0.88 ms per frame for the two-state probe (mean of 20 runs). Three-state adds ground/far bincounts in the same pass; budget unchanged.
+- Phase 1 code, same Mac, `gate_open.npz`: `d7d7ec3` built in 4.3 ms and analysed in 0.5 ms (4.7-4.9 ms per frame in `--bench`). After the review (per-pixel direction coefficients cached per pose, one compaction to valid pixels, float32 keys cast once, two bincounts, sparse-table range max): build 2.0-2.6 ms, analyse 0.35-0.4 ms, `--bench` 2.2-2.6 ms per frame.
 - The vector form with a tilted `d` adds three multiply-adds per pixel; not timed (the probe was blocked).
 - Pi 5: NOT measured. Budget: 5 ms for `build_bev` + `analyze_gate_bev` at 15 fps. The replay tool (`--bench`) gives the number; run it on the Pi in Phase 2. If the budget fails: drop every second row (halves the cost; row pitch at 3 m is still 6.6 mm).
 - Where it runs (Phase 2): in the vision thread right after the depth poll, only while a gate pass is wanted (`set_gate_pass_wanted(True)`), including the whole of `COMMITTING`. It costs nothing otherwise. The controller reads the latest `GateAnalysis` with the depth frame's timestamp.
@@ -209,7 +218,7 @@ Input: `BevGrid`, `GatePassConfig`, optional `extra_blockers`, optional `committ
 3. Look-ahead: `z_far = gate_z_m + look_ahead_past_gate_m` (2.0). If `committed_distance_m` is finite and > 0: `z_far = max(z_far, committed_distance_m)`. If `z_far > z_max_m` (6.0): UNKNOWN "too_far".
 4. Column state over rows z_min..z_far (extra_blockers ORed into occupied):
    - `OCCUPIED` / blocked: any cell in the range is `OCCUPIED`.
-   - `FREE`: no occupied cell in the range, AND the column has driving-envelope evidence through to the gate (`max` FREE / far-evidence z >= `gate_z_m - 0.5`), AND the fraction of `FREE` cells in [z_min, gate_z] >= `column_min_free_frac` (0.50).
+   - `FREE`: no occupied cell in the range, AND the column has driving-envelope evidence through to the gate (`max` FREE / far-evidence z >= `gate_z_m - 0.5`), AND a direct envelope return within `gate_z_m` +/- 0.4 m (not asked for in COMMITTING), AND of the in-FOV cells in [z_min, gate_z] (in COMMITTING [z_min, max(gate_z, remaining travel)]) at least `column_min_free_frac` (1.0: all of them) are `FREE`.
    - `UNKNOWN`: everything else (stereo hole, zeros, depths < 0.35 m, sky-only).
    A column that is not visible (step 5) is not free.
 5. Visibility: a column is VISIBLE when its whole width is inside the image at depth `gate_z_m - 0.3`, with a margin of `fov_margin_deg` (2). Use the real asymmetric half-FOVs after the edge mask: left `atan((cx - edge)/fx)` (35.6 degrees), right `atan((W - edge - cx)/fx)` (33.0 degrees). A column that is not visible is not free.
@@ -395,7 +404,7 @@ A `"person"` abort in ALIGNING or COMMITTING zeroes `yaw_cmd` and `v_cmd` on the
 | `min_valid_frac` | 0.40 | 4 |
 | `min_ground_fit_frac` | 0.70 | 2.6 |
 | `ground_band_m` | 0.06 | 2.6 |
-| `column_min_free_frac` | 0.50 | 4 |
+| `column_min_free_frac` | 1.0 (of in-FOV cells) | 4 |
 | `lane_min_valid_frac` | 1.0 | 4 |
 | `gate_search_half_width_m` | 2.0 | 4 |
 | `gate_z_min_m`, `gate_z_max_m` | 1.5, 4.0 | 4 |
@@ -708,6 +717,12 @@ Do not touch `pi_app/control/controller.py`, `pi_app/hardware/oak_depth.py` or `
 3. Camera to the rear of the body, along the robot (for the commit distance), and any lateral offset of the camera from the centre line (`camera_x_offset_m`).
 4. Accept the "stand behind the robot" rule and the 8 m person/animal clear range (a goat in the near field blocks the start)?
 5. Accept the automatic start after seen-closed (watch mode) without a deadman, as chosen? Alternative: the phone shows GO when the gate is open, and the pass runs only while GO is held.
+
+Open design defects from the Phase 1 code review (2026-12-12). Both fail safe (no motion), but block Phase 2:
+
+6. The handoff cannot happen. The gate-plane search is [`gate_z_min_m` 1.5, 4.0] m, so a real BEV never reports `gate_z_m <= handoff_z_m` (1.30); at 1.4 m and nearer it is UNKNOWN "no_gate_plane" and the pass ends in ALIGNING. Visibility at `gate_z - 0.3` also caps the lane near 1.25 m at 1.30 m. Needs a search window that tracks the gate during ALIGNING (for example the last `gate_z_m` - 0.5 / + 0.3, down to `handoff_min_z_m`) and visibility taken at the posts. Pinned by a strict xfail test (`test_rendered_gate_at_handoff_distance_is_open`).
+7. The 30 % dropout check in 3.3 cannot pass as written: the snapshots are 43-50 % valid, so 30 % dropout puts them under `min_valid_frac` (0.40) and every verdict becomes UNKNOWN "low_valid". With that gate relaxed to 0.2, all three verdicts hold over 20 seeds (open width 1.35-1.55 m: dropout thins the 1.2 m line). Decide whether 0.40 is right for a frame that is half sky.
+8. `gate_track` as specified (0.3 m over 0.5 s) catches a jump of the tracked plane, not a plane that stops moving: at 0.39 m/s a frozen plane drifts 0.2 m per window.
 
 ## Appendix: probe method (2026-12-12)
 

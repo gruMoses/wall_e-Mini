@@ -1294,3 +1294,220 @@ def test_snapshot_regression_if_present():
         bev = build_bev(depth, tuple(meta["intrinsics"]), pose, cfg)
         a = analyze_gate_bev(bev, cfg)
         assert a.status is want, (name, a.status, a.blocked_reason, a.clear_width_m)
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (2026-12-12): ray-based free evidence, entry tick, commit end
+# ---------------------------------------------------------------------------
+
+
+def _dark(base: list, obj: tuple, cfg: GatePassConfig) -> np.ndarray:
+    """Render base + obj, then zero the obj pixels: an object that returns no depth."""
+    plain = render_scene(base, cfg=cfg)
+    with_obj = render_scene(base + [obj], cfg=cfg)
+    out = with_obj.copy()
+    out[with_obj != plain] = 0
+    return out
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        (-0.25, 0.25, 2.6, 2.9, 0.0, 1.0),  # at the gate plane, centre
+        (-0.70, -0.30, 1.3, 1.7, 0.0, 1.0),  # off-axis, near
+        (-0.25, 0.25, 1.9, 2.3, 0.0, 1.0),
+        (0.20, 0.60, 2.0, 2.3, 0.0, 1.7),
+    ],
+)
+def test_dark_object_in_lane_is_never_open(obj):
+    """A black or shiny object with no depth return leaves UNKNOWN cells, never OPEN.
+
+    Before the fix a far return in the same x-column freed every nearer cell
+    of that column, though the ray crossed other columns; and half the near
+    cells could be UNKNOWN. Both objects at the gate plane and off-axis read OPEN.
+    """
+    cfg = _cfg()
+    base = open_gate(1.6, z=3.0)
+    _b, a0 = _analyze(render_scene(base, cfg=cfg), cfg=cfg)
+    assert a0.status is GateVerdict.OPEN
+    _b, a = _analyze(_dark(base, obj, cfg), cfg=cfg)
+    assert a.status is not GateVerdict.OPEN, (a.blocked_reason, a.x_left_m, a.x_right_m)
+
+
+def test_far_return_frees_only_cells_on_its_own_bearing():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    depth = np.zeros((H, W), dtype=np.uint16)
+    u = int(CX + 0.3 * FX)  # bearing x/z = 0.3
+    depth[int(CY) - 5, u] = 5000  # 5 m, above the ground floor, below the ceiling
+    bev = build_bev(depth, K, pose, cfg)
+    free = bev.cells == int(BevCell.FREE)
+    z_c = 2.025  # a cell centre, away from cell edges
+    iz = int(math.floor((z_c - cfg.z_min_m) / cfg.cell_m))
+    on_ray = int(math.floor((0.3 * z_c - cfg.x_min_m) / cfg.cell_m))
+    off_ray = int(math.floor((1.5 + 0.025 - cfg.x_min_m) / cfg.cell_m))  # the hit's x-column, nearer in
+    assert free[iz, on_ray]
+    assert not free[iz, off_ray]
+    # Cells outside the camera FOV are never FREE.
+    assert bev.in_fov is not None
+    assert not free[~bev.in_fov].any()
+
+
+def test_committing_clean_pass_never_lane_blocked_and_dark_object_is():
+    """Through a clean open gate the live lane check holds to D; a hole in view aborts."""
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    ctl._lane_left, ctl._lane_right = -0.6, 0.6
+    d = 1.30 + cfg.camera_to_rear_m + cfg.clear_past_m
+    travel = 0.0
+    while travel < d - 0.05:
+        g = 1.30 - travel
+        boxes = open_gate(1.35, z=g) if g > 0.3 else []
+        _b, a = _analyze(render_scene(boxes, cfg=cfg), cfg=cfg, committed=d - travel)
+        assert not ctl._commit_lane_blocked(a), (travel, a.blocked_reason)
+        travel += 0.1
+    # Half way, a no-depth object in the lane ahead.
+    g = 1.30 - 0.5
+    base = open_gate(1.35, z=g)
+    dark = _dark(base, (-0.25, 0.25, 1.5, 1.8, 0.0, 1.0), cfg)
+    _b, a = _analyze(dark, cfg=cfg, committed=d - 0.5)
+    assert ctl._commit_lane_blocked(a)
+
+
+def test_complete_wins_over_empty_analysis_at_distance():
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    ctl._travel_m = ctl._commit_d  # distance reached on this tick
+    empty = GateAnalysis(
+        status=GateVerdict.UNKNOWN, blocked_reason="no_gate_plane", gate_z_m=None, barrier_score=0,
+        barrier_x_min_m=None, barrier_x_max_m=None, clear_width_m=0.0, x_left_m=None,
+        x_right_m=None, center_x_m=None, bearing_deg=None, free_runs=(), look_ahead_z_m=None,
+        lane_valid_frac=None,
+    )
+    out = ctl.update(
+        _inp(now=t, analysis=empty, frame_ts=t - 0.02, left_mps=0.39, right_mps=0.39, heading_deg=0.0)
+    )
+    assert out.state is GatePassState.COMPLETE
+    assert out.exit_reason == "complete"
+
+
+@pytest.mark.parametrize(
+    "reason,kwargs",
+    [
+        ("corridor_unmeasured", dict(corridor_distance_m=None)),
+        ("corridor_obstacle", dict(corridor_distance_m=0.5)),
+        ("depth_stale", dict(depth_age_s=0.9)),
+        ("odometry_stale", dict(wheel_age_s=1.0)),
+    ],
+)
+def test_start_tick_runs_the_driving_checks(reason, kwargs):
+    """The tick that enters ALIGNING drives, so it must pass every driving abort first."""
+    cfg = _cfg()
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    # Watch path: waits (no start, no abort) while the check fails, starts once it
+    # holds. Stale odometry already ends a watch on its own (the moved guard).
+    if reason != "odometry_stale":
+        ctl = GatePassController(cfg)
+        t = _step_watch_to_open(ctl)
+        for _ in range(n):
+            out = ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02, **kwargs))
+            t += 0.07
+            assert not out.drive
+        assert out.state is GatePassState.WATCHING_OPEN
+        out = ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        assert out.state is GatePassState.ALIGNING
+    # Two-step GO: abort beats GO.
+    ctl = GatePassController(cfg)
+    t = 0.0
+    ctl.update(_inp(now=t, request=GatePassRequest.ALREADY_OPEN, analysis=_open_a(), frame_ts=t - 0.02))
+    t += 0.07
+    for _ in range(n):
+        ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        t += 0.07
+    out = ctl.update(
+        _inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02, **kwargs)
+    )
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == reason
+    assert not out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
+    assert not out.enter_gate_pass_mode
+
+
+def test_watch_rolling_back_counts_as_moved():
+    ctl = GatePassController(_cfg())
+    t = _step_watch_to_open(ctl)
+    out = None
+    for _ in range(3):
+        out = ctl.update(_inp(now=t, analysis=_closed_a(), frame_ts=t - 0.02, left_mps=-0.3, right_mps=-0.3))
+        t += 0.07
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "robot_moved"
+
+
+def test_gate_track_aborts_on_a_gate_jump():
+    """z_gate must move with wheel travel; before the fix the 0.5 s reference never aged.
+
+    With a 0.5 s window at 0.39 m/s the check catches a jump of the tracked
+    plane (> 0.3 m against the wheels), not a plane that slowly stops moving.
+    """
+    # Robot stopped (wheels 0); after 0.5 s the gate plane reads 0.6 m nearer.
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    out = None
+    for i in range(20):
+        z = 3.0 if i < 8 else 2.4
+        out = ctl.update(
+            _inp(now=t, analysis=_open_a(gate_z=z), frame_ts=t - 0.02, left_mps=0.0, right_mps=0.0)
+        )
+        t += 0.07
+        if out.state is GatePassState.ABORTED:
+            break
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "gate_track"
+    # Consistent approach: no abort.
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    z = 3.0
+    for _ in range(20):
+        out = ctl.update(
+            _inp(now=t, analysis=_open_a(gate_z=z), frame_ts=t - 0.02, left_mps=0.39, right_mps=0.39)
+        )
+        t += 0.07
+        z -= 0.39 * 0.07
+    assert out.state is GatePassState.ALIGNING
+
+
+def test_go_outside_confirm_open_is_refused():
+    ctl = GatePassController(_cfg())
+    t = _step_watch_to_open(ctl)
+    out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.WATCHING_OPEN
+    assert out.refused == "go"
+    assert not out.drive
+
+
+def test_geometry_caches_are_bounded():
+    import pi_app.control.gate_pass as mod
+
+    cfg = _cfg()
+    depth = render_scene(open_gate(1.6), cfg=cfg)
+    for i in range(12):
+        pose = camera_pose_with_pitch_deg(0.2 * (i + 1), cfg)
+        build_bev(depth, K, pose, cfg)
+    assert len(mod._PIXEL_COEFF_CACHE) <= mod._CACHE_MAX
+    assert len(mod._XN_YN_CACHE) <= mod._CACHE_MAX
+    assert len(mod._CELL_BIN_CACHE) <= mod._CACHE_MAX
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Open Phase 1 design defect: the gate-plane search window is "
+        "[gate_z_min_m 1.5, 4.0] m, so a real BEV never reports gate_z <= "
+        "handoff_z_m (1.30); with visibility taken at gate_z - 0.3 the lane is "
+        "also FOV-limited near 1.25 m there. Every pass ends in ALIGNING "
+        "(fail-safe). Needs a tracked search window during ALIGNING."
+    ),
+)
+def test_rendered_gate_at_handoff_distance_is_open():
+    cfg = _cfg()
+    _b, a = _analyze(render_scene(open_gate(1.6, z=1.25), cfg=cfg), cfg=cfg)
+    assert a.status is GateVerdict.OPEN
+    assert a.gate_z_m is not None and a.gate_z_m <= cfg.handoff_z_m

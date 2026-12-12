@@ -215,13 +215,14 @@ def main(argv: list[str] | None = None) -> int:
         intrinsics = tuple(meta["intrinsics"])
         pose = _pose_from_meta(meta, cfg, args.pitch_deg)
         bev, analysis, build_ms, analyze_ms = _run_one(depth, intrinsics, pose, cfg)
+        bench_line = None
         if args.bench > 0:
             samples = []
             for _ in range(args.bench):
                 _, _, bms, ams = _run_one(depth, intrinsics, pose, cfg)
                 samples.append(bms + ams)
             arr = np.asarray(samples)
-            print(
+            bench_line = (
                 f"  bench N={args.bench} median={float(np.median(arr)):.2f} ms "
                 f"p95={float(np.percentile(arr, 95)):.2f} ms"
             )
@@ -242,6 +243,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(rec))
         else:
             _print_result(path, bev, analysis, build_ms, analyze_ms, args.ascii)
+        if bench_line is not None:
+            print(bench_line)
         if expect is not None and analysis.status.value != expect[i]:
             print(f"EXPECT FAIL {path.name}: got {analysis.status.value} want {expect[i]}", file=sys.stderr)
             rc = 1
