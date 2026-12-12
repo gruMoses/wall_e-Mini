@@ -26,8 +26,9 @@ and src/DFRobot_RTK_LoRa.cpp ``getGnssLen()`` / ``getAllGnss()``):
 
 So this read WRITES register 92 (0xAA, then 3), not only the offset
 register. That is a co-processor mode write. GpsConfig.gsv_logging_enabled
-is therefore False by default: the first run is the one-time probe of the
-test plan, on Kevin's word.
+was False until Kevin turned it on (2026-12-11); the first run is the
+one-time probe of the test plan, parked and disarmed, with the journal
+watched. False turns it off.
 
 Exit write (Grok reviews of 7488e96 and 749c1ee): from just before the
 first 0xAA write, an exit is owed until a write of 3 to register 92 is

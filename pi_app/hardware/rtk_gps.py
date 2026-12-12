@@ -11,7 +11,7 @@ Receiver: Quectel LC29HDA behind an I2C co-processor at 0x20.
 
 Optional per-satellite GSV logging from the full NMEA buffer (registers
 89-92) lives in rtk_gsv.py; this thread steps it after each good position
-poll (GpsConfig.gsv_logging_enabled, off by default).
+poll (GpsConfig.gsv_logging_enabled, on since 2026-12-11; False turns it off).
 """
 
 from __future__ import annotations

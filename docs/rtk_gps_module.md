@@ -44,7 +44,7 @@ without the vendor package installed.
 | 80 | Data-flush flag | vendor "new data available" flag — **not used for gating** here (see below) |
 | 83, 84 | RMC sentence length / data | see "Sentence read protocol" |
 | 87, 88 | VTG sentence length / data | course/speed fallback when RMC's course field is empty |
-| 89-92 | Full NMEA buffer: length (89-90), data (91), request/ready (92) | GSV logging only, off by default; see "Per-satellite signals" below |
+| 89-92 | Full NMEA buffer: length (89-90), data (91), request/ready (92) | GSV logging only (on since 2026-12-11); see "Per-satellite signals" below |
 | 93 | Operation mode | `10` = LoRa. Written only when it does not already read `10`; read back to confirm |
 
 ## Read order: register 32 before 0-31
@@ -135,7 +135,8 @@ against E5a, BeiDou B1I against B2a) and how strong each one is.
 
 Code: `pi_app/hardware/rtk_gsv.py` (protocol, parser, band table, outputs),
 stepped by `RtkGpsReader` after each good position poll. Config:
-`GpsConfig.gsv_logging_enabled` (default **False**), `gsv_read_every_s`
+`GpsConfig.gsv_logging_enabled` (**True** since 2026-12-11, Kevin; False
+turns it off), `gsv_read_every_s`
 (10 s), `gsv_max_bytes` (4096), `gsv_read_budget_s` (1.0 s).
 
 WARNING: The read writes register 92. It is a co-processor mode write, not

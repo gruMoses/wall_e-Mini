@@ -1377,12 +1377,14 @@ class GpsConfig:
     # (e.g. this logging work). Grepped for other readers first: none.
     # Per-satellite signal logging (GSV, 2026-11-25; pi_app/hardware/rtk_gsv.py,
     # docs/rtk_gps_module.md). Reads the co-processor's full NMEA buffer
-    # (registers 89-92) in the GPS thread, never in the control loop. OFF by
-    # default: the vendor read protocol WRITES register 92 (0xAA to request
-    # the buffer, 3 to leave "all data mode"), a co-processor mode write. The
-    # first run is the one-time probe of docs/rtk_test_plan_2026-11-25.md
-    # section 8, on Kevin's word.
-    gsv_logging_enabled: bool = False
+    # (registers 89-92) in the GPS thread, never in the control loop. The
+    # vendor read protocol WRITES register 92 (0xAA to request the buffer, 3
+    # to leave "all data mode"), a co-processor mode write. ON since
+    # 2026-12-11 (Kevin: "Turn on the logging"), to tell noise from a blocked
+    # sky with the antenna on and off the robot (docs/rtk_float_investigation.md
+    # 2.3h). The first run is the probe of docs/rtk_test_plan_2026-11-25.md
+    # section 8: parked, disarmed. False is the off switch.
+    gsv_logging_enabled: bool = True
     gsv_read_every_s: float = 10.0     # doubles on each failure, up to 300 s
     gsv_max_bytes: int = 4096          # a longer reported buffer is skipped
     # Bus work for one read, the vendor's sleeps and 0.1 s pause included. A

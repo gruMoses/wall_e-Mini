@@ -883,10 +883,11 @@ def _gps_reader(**kw) -> RtkGpsReader:
 
 
 class TestRtkGpsReaderIntegration(unittest.TestCase):
-    def test_default_config_gsv_off(self):
-        self.assertFalse(GpsConfig().gsv_logging_enabled)
+    def test_default_config_gsv_on_and_off_switch(self):
+        # On by default since 2026-12-11 (Kevin); False still turns it fully off.
+        self.assertTrue(GpsConfig().gsv_logging_enabled)
         self.assertEqual(GpsConfig().gsv_read_every_s, 10.0)
-        reader = RtkGpsReader(GpsConfig(read_nmea_sentences=False))
+        reader = RtkGpsReader(GpsConfig(gsv_logging_enabled=False, read_nmea_sentences=False))
         self.assertIsNone(reader._gsv)
         self.assertEqual(reader.get_health()["gsv_state"], "off")
         self.assertIsNone(reader.get_gsv_summary())
