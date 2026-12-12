@@ -111,6 +111,13 @@ class GatePassConfig:
     gate_z_max_m: float = 4.0
     gate_smooth_rows: int = 7
     min_gate_score: int = 20
+    # ALIGNING tracks the acquired gate plane in [last - below, last + above]
+    # (floored at z_min_m, so it reaches below handoff_min_z_m and the
+    # not_aligned abort can fire). Near the gate only the posts are in view,
+    # so the tracked window has its own, lower, score floor.
+    gate_track_below_m: float = 0.5
+    gate_track_above_m: float = 0.3
+    track_min_gate_score: int = 10
     min_closed_score: int = 60
     look_ahead_past_gate_m: float = 2.0
     fov_margin_deg: float = 2.0
@@ -183,6 +190,10 @@ class GatePassConfig:
             raise ValueError("robot_width_m must be > 0")
         if not (0.0 < self.column_min_free_frac <= 1.0):
             raise ValueError("column_min_free_frac must be in (0, 1]")
+        if not (1 <= self.track_min_gate_score <= self.min_gate_score):
+            raise ValueError("track_min_gate_score must be in [1, min_gate_score]")
+        if self.gate_track_below_m < 0.0 or self.gate_track_above_m < 0.0:
+            raise ValueError("gate_track_below_m / gate_track_above_m must be >= 0")
         for name in (
             "watch_timeout_s",
             "confirm_window_s",
@@ -746,8 +757,15 @@ def analyze_gate_bev(
     cfg: GatePassConfig,
     extra_blockers: Optional[np.ndarray] = None,
     committed_distance_m: Optional[float] = None,
+    track_gate_z_m: Optional[float] = None,
 ) -> GateAnalysis:
-    """Classify the BEV. UNKNOWN columns are never part of an OPEN lane."""
+    """Classify the BEV. UNKNOWN columns are never part of an OPEN lane.
+
+    track_gate_z_m: the gate plane ALIGNING is tracking
+    (`GatePassController.gate_search_hint_m`). None = acquisition window
+    [gate_z_min_m, gate_z_max_m]. Only the plane search and the visibility
+    depth change; every column test is the same.
+    """
     if bev.cells.size == 0 or bev.nx <= 0 or bev.nz <= 0:
         return _unknown_analysis("low_valid")
     if bev.valid_frac < cfg.min_valid_frac:
@@ -772,7 +790,15 @@ def analyze_gate_bev(
     k = max(1, int(cfg.gate_smooth_rows))
     kernel = np.ones(k, dtype=np.float64)
     smoothed = np.convolve(row_score, kernel, mode="same")
-    in_z = (z_centers >= cfg.gate_z_min_m) & (z_centers <= cfg.gate_z_max_m)
+    tracking = _finite(track_gate_z_m) and float(track_gate_z_m) > 0.0
+    if tracking:
+        z_lo = max(cfg.z_min_m, float(track_gate_z_m) - cfg.gate_track_below_m)
+        z_hi = min(cfg.gate_z_max_m, float(track_gate_z_m) + cfg.gate_track_above_m)
+        score_floor = int(cfg.track_min_gate_score)
+    else:
+        z_lo, z_hi = cfg.gate_z_min_m, cfg.gate_z_max_m
+        score_floor = int(cfg.min_gate_score)
+    in_z = (z_centers >= z_lo) & (z_centers <= z_hi)
     committing = _finite(committed_distance_m) and float(committed_distance_m) > 0.0
     gate_z_m: Optional[float] = None
     barrier_score = 0
@@ -782,7 +808,7 @@ def analyze_gate_bev(
         masked = np.where(in_z, smoothed, -1.0)
         best = int(np.argmax(masked))
         barrier_score = int(round(float(smoothed[best])))
-        if barrier_score >= int(cfg.min_gate_score):
+        if barrier_score >= score_floor:
             gate_z_m = float(z_centers[best])
             band = 0.175
             band_lo = _z_to_iz(gate_z_m - band, cfg)
@@ -842,8 +868,11 @@ def analyze_gate_bev(
         n_fov > 0, (near & near_fov).sum(axis=0) / np.maximum(n_fov, 1), 0.0
     )
 
-    # Visibility at gate_z - 0.3 m, whole column width inside FOV minus margin.
-    z_vis = max(cfg.z_min_m, gate_z_m - 0.3)
+    # Visibility: whole column width inside FOV minus margin, at gate_z - 0.3 m
+    # for acquisition and at the posts (gate_z) while tracking. Near the
+    # handoff the 0.3 m would cut the view to about 1.25 m at 1.30 m; the
+    # nearer cells are still checked by free_frac_near wherever they are in view.
+    z_vis = max(cfg.z_min_m, gate_z_m if tracking else gate_z_m - 0.3)
     left_lim = -z_vis * math.tan(math.radians(max(0.0, bev.half_fov_left_deg - cfg.fov_margin_deg)))
     right_lim = z_vis * math.tan(math.radians(max(0.0, bev.half_fov_right_deg - cfg.fov_margin_deg)))
     x_lefts = cfg.x_min_m + np.arange(bev.nx) * cfg.cell_m
@@ -1149,6 +1178,7 @@ class GatePassController:
         self._last_gate_ts: Optional[float] = None
         self._gate_ref_travel_m: float = 0.0
         self._align_travel_m: float = 0.0
+        self._track_gate_z: Optional[float] = None
         self._last_fresh_ts: Optional[float] = None
         self._handoff_streak: int = 0
         self._target_heading: Optional[float] = None
@@ -1163,6 +1193,17 @@ class GatePassController:
     @property
     def state(self) -> GatePassState:
         return self._state
+
+    @property
+    def gate_search_hint_m(self) -> Optional[float]:
+        """The caller passes this as analyze_gate_bev(track_gate_z_m=...).
+
+        The last gate plane seen in ALIGNING; None in every other state, so
+        acquisition from IDLE / WATCHING_* / CONFIRM_OPEN keeps the 1.5 m floor.
+        """
+        if self._state is not GatePassState.ALIGNING:
+            return None
+        return self._track_gate_z
 
     def snapshot(self) -> dict:
         return {
@@ -1189,6 +1230,7 @@ class GatePassController:
         self._last_gate_ts = None
         self._gate_ref_travel_m = 0.0
         self._align_travel_m = 0.0
+        self._track_gate_z = None
         self._last_fresh_ts = None
         self._handoff_streak = 0
         self._target_heading = None
@@ -1415,6 +1457,7 @@ class GatePassController:
         self._last_gate_ts = None
         self._align_travel_m = 0.0
         self._gate_ref_travel_m = 0.0
+        self._track_gate_z = analysis.gate_z_m
         self._last_now = inp.now
         v_cmd, yaw_cmd = self._align_commands(analysis)
         return self._output(drive=True, v_cmd=v_cmd, yaw_cmd=yaw_cmd, enter=True, analysis=analysis)
@@ -1642,6 +1685,10 @@ class GatePassController:
                             self._last_gate_z = analysis.gate_z_m
                             self._last_gate_ts = inp.now
                             self._gate_ref_travel_m = self._align_travel_m
+                        # Only an OPEN poll that passed the checks above moves
+                        # the search window; at most 2 non-OPEN polls in a row
+                        # (open_lost_polls) leave it about 8 cm behind.
+                        self._track_gate_z = analysis.gate_z_m
                     if analysis.center_x_m is not None:
                         self._last_open_center = analysis.center_x_m
                     if analysis.gate_z_m is not None and analysis.gate_z_m < self._cfg.handoff_min_z_m:

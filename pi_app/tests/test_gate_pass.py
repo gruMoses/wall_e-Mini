@@ -1270,6 +1270,30 @@ def test_import_hygiene():
     assert "time" not in imported
 
 
+@pytest.mark.parametrize("scene", ["closed", "partial", "open"])
+def test_15_percent_dropout_keeps_verdict_or_fails_closed(scene):
+    """15 % random pixel dropout (the replay expectation): same verdict, or
+    UNKNOWN "low_valid" (min_valid_frac stays 0.40); never a new OPEN."""
+    cfg = _cfg()
+    boxes = {
+        "closed": closed_gate(3.0),
+        "partial": open_gate(0.6, z=3.0),
+        "open": open_gate(1.6, z=3.0),
+    }[scene]
+    depth = render_scene(boxes, cfg=cfg)
+    _b, base = _analyze(depth, cfg=cfg)
+    valid = np.flatnonzero((depth >= cfg.depth_min_mm) & (depth <= cfg.depth_max_mm))
+    for seed in range(10):
+        rng = np.random.RandomState(seed)
+        punched = depth.copy()
+        punched.ravel()[rng.choice(valid, size=int(round(0.15 * valid.size)), replace=False)] = 0
+        _b, a = _analyze(punched, cfg=cfg)
+        if a.status is not base.status:
+            assert a.status is GateVerdict.UNKNOWN and a.blocked_reason == "low_valid", (scene, seed, a.status)
+        if a.status is GateVerdict.OPEN:
+            assert a.clear_width_m <= base.clear_width_m + 1e-9
+
+
 def test_snapshot_regression_if_present():
     root = Path(__file__).resolve().parents[2]
     folder = root / "docs" / "data" / "gate_snapshots"
@@ -1496,18 +1520,256 @@ def test_geometry_caches_are_bounded():
     assert len(mod._CELL_BIN_CACHE) <= mod._CACHE_MAX
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Open Phase 1 design defect: the gate-plane search window is "
-        "[gate_z_min_m 1.5, 4.0] m, so a real BEV never reports gate_z <= "
-        "handoff_z_m (1.30); with visibility taken at gate_z - 0.3 the lane is "
-        "also FOV-limited near 1.25 m there. Every pass ends in ALIGNING "
-        "(fail-safe). Needs a tracked search window during ALIGNING."
-    ),
-)
-def test_rendered_gate_at_handoff_distance_is_open():
+# ---------------------------------------------------------------------------
+# Tracked search window: ALIGNING -> COMMITTING handoff on rendered frames
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gap", [1.35, 1.6])
+def test_rendered_gate_at_handoff_distance_is_open(gap):
+    """At the handoff only the tracked window finds the gate; acquisition keeps 1.5 m."""
     cfg = _cfg()
-    _b, a = _analyze(render_scene(open_gate(1.6, z=1.25), cfg=cfg), cfg=cfg)
+    bev = _bev(render_scene(open_gate(gap, z=1.30), cfg=cfg), cfg=cfg)
+    a = analyze_gate_bev(bev, cfg, track_gate_z_m=1.30)
+    assert a.status is GateVerdict.OPEN, (a.blocked_reason, a.barrier_score)
+    assert a.gate_z_m is not None and cfg.handoff_min_z_m <= a.gate_z_m <= cfg.handoff_z_m
+    assert abs(a.center_x_m) <= cfg.handoff_max_offset_m
+    assert a.clear_width_m <= gap + 1e-9
+    acq = analyze_gate_bev(bev, cfg)
+    assert acq.status is GateVerdict.UNKNOWN and acq.blocked_reason == "no_gate_plane"
+
+
+def test_tracked_window_keeps_every_column_test():
+    """The tracked window changes only the plane search: a hole is still not OPEN."""
+    cfg = _cfg()
+    base = open_gate(1.35, z=1.30)
+    dark = _dark(base, (-0.20, 0.20, 0.95, 1.10, 0.0, 0.8), cfg)
+    a = analyze_gate_bev(_bev(dark, cfg=cfg), cfg, track_gate_z_m=1.30)
+    assert a.status is not GateVerdict.OPEN
+    solid = render_scene(base + [(-0.20, 0.20, 0.95, 1.10, 0.0, 0.8)], cfg=cfg)
+    a = analyze_gate_bev(_bev(solid, cfg=cfg), cfg, track_gate_z_m=1.30)
+    assert a.status is not GateVerdict.OPEN
+    # Low valid fraction still fails closed with a hint.
+    a = analyze_gate_bev(_bev(np.zeros((H, W), dtype=np.uint16), cfg=cfg), cfg, track_gate_z_m=1.30)
+    assert a.status is GateVerdict.UNKNOWN
+    # A hint never reaches outside its window: a gate at 3 m is not found from 1.3 m.
+    a = analyze_gate_bev(_bev(render_scene(open_gate(1.6, z=3.0), cfg=cfg), cfg=cfg), cfg, track_gate_z_m=1.30)
+    assert a.status is GateVerdict.UNKNOWN and a.blocked_reason == "no_gate_plane"
+
+
+def test_config_rejects_bad_track_window():
+    with pytest.raises(ValueError):
+        GatePassConfig(track_min_gate_score=0)
+    with pytest.raises(ValueError):
+        GatePassConfig(track_min_gate_score=25, min_gate_score=20)
+    with pytest.raises(ValueError):
+        GatePassConfig(gate_track_below_m=-0.1)
+
+
+def _sim_pass(frame_at, g0=2.4, max_ticks=400, yaw_rate_at=None):
+    """Closed loop on rendered frames, as Phase 2 will call the module.
+
+    frame_at(g, state) gives the depth frame with the gate posts at true
+    distance g. The caller passes `gate_search_hint_m` in ALIGNING and the
+    remaining travel in COMMITTING. The wheels follow the commanded creep
+    (0.39 m/s), and g shrinks by the wheel travel. Bearings stay near 0, so
+    rotation is not modelled. Returns (controller, trace, last output).
+    """
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    t, g, wheel = 0.0, g0, 0.0
+    trace = []
+
+    def analyse():
+        bev = _bev(frame_at(g, ctl.state), cfg=cfg)
+        committed = None
+        if ctl.state is GatePassState.COMMITTING:
+            committed = max(1e-3, ctl._commit_d - ctl._travel_m)
+        return analyze_gate_bev(
+            bev, cfg, committed_distance_m=committed, track_gate_z_m=ctl.gate_search_hint_m
+        )
+
+    out = ctl.update(_inp(now=t, request=GatePassRequest.ALREADY_OPEN, analysis=analyse(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.CONFIRM_OPEN
+    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
+    for i in range(n + 1):
+        t += 0.07
+        req = GatePassRequest.GO if i == n else None
+        out = ctl.update(_inp(now=t, request=req, analysis=analyse(), frame_ts=t - 0.02))
+    assert out.state is GatePassState.ALIGNING, (out.state, out.exit_reason)
+    trace.append((out.state, out.status.get("gate_z_m"), g, out))
+    for k in range(max_ticks):
+        t += 0.07
+        g -= wheel * 0.07
+        state_before = ctl.state
+        a = analyse()
+        yaw_rate = 0.0 if yaw_rate_at is None else yaw_rate_at(state_before, a)
+        out = ctl.update(
+            _inp(
+                now=t, analysis=a, frame_ts=t - 0.02, heading_deg=0.0, yaw_rate_dps=yaw_rate,
+                left_mps=wheel, right_mps=wheel,
+            )
+        )
+        trace.append((out.state, a.gate_z_m, g, out, state_before, a))
+        wheel = 0.39 if (out.drive and out.v_cmd > 0.0) else 0.0
+        if out.state in (GatePassState.COMPLETE, GatePassState.ABORTED):
+            break
+    return ctl, trace, out
+
+
+def _gate_frame(gap):
+    cache = {}
+
+    def frame(g, _state):
+        key = round(g, 4)
+        if key not in cache:
+            cfg = _cfg()
+            cache[key] = render_scene(open_gate(gap, z=g) if g > 0.3 else [], cfg=cfg)
+        return cache[key]
+
+    return frame
+
+
+def _handoff_tick(trace):
+    for i, row in enumerate(trace[1:], start=1):
+        if row[0] is GatePassState.COMMITTING and row[4] is GatePassState.ALIGNING:
+            return i, row
+    return None, None
+
+
+@pytest.mark.parametrize("gap", [1.35, 1.5])
+def test_end_to_end_aligning_committing_complete_on_rendered_frames(gap):
+    """The pass reaches COMPLETE: tracked window to 1.30 m, 3-poll handoff, commit D."""
+    cfg = _cfg()
+    ctl, trace, out = _sim_pass(_gate_frame(gap))
+    assert out.state is GatePassState.COMPLETE, (out.state, out.exit_reason)
+    assert out.exit_to_manual and not out.drive
+    i, row = _handoff_tick(trace)
+    assert i is not None
+    a = row[5]
     assert a.status is GateVerdict.OPEN
-    assert a.gate_z_m is not None and a.gate_z_m <= cfg.handoff_z_m
+    assert cfg.handoff_min_z_m <= a.gate_z_m <= cfg.handoff_z_m
+    # The 3 polls before and at the handoff were all OPEN at <= handoff_z_m.
+    last3 = [r[5] for r in trace[i - 2 : i + 1]]
+    assert all(x.status is GateVerdict.OPEN and x.gate_z_m <= cfg.handoff_z_m for x in last3)
+    # Every ALIGNING poll was OPEN (no single-frame dropouts on a clean scene).
+    aligning = [r for r in trace[1:] if r[4] is GatePassState.ALIGNING]
+    assert all(r[5].status is GateVerdict.OPEN for r in aligning)
+    # The commit ends behind the gate: posts (true z) + camera_to_rear + clear_past.
+    assert ctl._commit_d <= cfg.max_commit_distance_m
+    assert ctl._commit_d >= row[2] - 0.10 + cfg.camera_to_rear_m
+
+
+def test_wide_gate_posts_leave_fov_early_aborts_gap_lost():
+    """Both posts of a 2.4 m gap leave the FOV near 2 m: the plane is lost, the pass ends."""
+    cfg = _cfg()
+    _ctl, trace, out = _sim_pass(_gate_frame(2.4), g0=2.6)
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "gap_lost"
+    assert not out.drive and out.v_cmd == 0.0 and out.exit_to_manual
+    assert all(r[0] is not GatePassState.COMMITTING for r in trace)
+    assert trace[-1][2] > cfg.handoff_z_m
+
+
+def test_one_post_leaving_fov_never_widens_lane_past_view():
+    """The right post drops out of view mid-approach: the lane stops at the FOV edge."""
+    cfg = _cfg()
+    gap = 1.35
+
+    def frame(g, _state):
+        boxes = open_gate(gap, z=g)
+        if g < 1.8:
+            boxes = [b for b in boxes if b[0] < 0.0]  # right post and wing gone
+        return render_scene(boxes, cfg=cfg)
+
+    _ctl, trace, out = _sim_pass(frame)
+    for row in trace[1:]:
+        a = row[5]
+        if a.status is GateVerdict.OPEN and a.x_right_m is not None:
+            ix = np.nonzero(a.column_free)[0]
+            assert a.column_visible[ix].all()
+            # Never past the right FOV edge at the posts (with the margin).
+            right_lim = a.gate_z_m * math.tan(math.radians(33.0 - cfg.fov_margin_deg))
+            assert a.x_right_m <= right_lim + 1e-6
+    assert all(r[0] is not GatePassState.COMMITTING for r in trace), out.exit_reason
+    assert out.state is GatePassState.ABORTED
+    assert not out.drive and out.exit_to_manual
+
+
+@pytest.mark.parametrize("dark", [False, True])
+def test_obstacle_in_last_0_3_m_before_handoff_aborts(dark):
+    """An object steps into the lane 0.3 m before the handoff: no COMMITTING, gap_lost."""
+    cfg = _cfg()
+    gap = 1.35
+    appear_at = cfg.handoff_z_m + 0.075 + 0.30  # true post z when gate_z reads handoff + 0.3
+
+    def frame(g, _state):
+        base = open_gate(gap, z=g)
+        if g > appear_at:
+            return render_scene(base, cfg=cfg)
+        obj = (-0.15, 0.15, g - 0.55, g - 0.40, 0.0, 0.6)
+        if dark:
+            return _dark(base, obj, cfg)
+        return render_scene(base + [obj], cfg=cfg)
+
+    _ctl, trace, out = _sim_pass(frame)
+    assert all(r[0] is not GatePassState.COMMITTING for r in trace)
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "gap_lost"
+    assert not out.drive and out.v_cmd == 0.0 and out.exit_to_manual
+    # It ended within open_lost_polls of the object appearing.
+    first = next(i for i, r in enumerate(trace[1:], start=1) if r[2] <= appear_at)
+    assert len(trace) - 1 - first <= cfg.open_lost_polls
+
+
+def test_handoff_needs_three_consecutive_polls_on_rendered_frames():
+    """A yaw-rate spike on the 2nd handoff-ready poll resets the streak; 3 fresh ones commit."""
+    cfg = _cfg()
+    seen = {"ready": 0, "spiked": False}
+
+    def yaw_rate_at(state, a):
+        if (
+            state is GatePassState.ALIGNING
+            and a.status is GateVerdict.OPEN
+            and a.gate_z_m <= cfg.handoff_z_m
+        ):
+            seen["ready"] += 1
+            if seen["ready"] == 2:
+                seen["spiked"] = True
+                return cfg.handoff_max_yaw_rate_dps + 1.0
+        return 0.0
+
+    _ctl, trace, out = _sim_pass(_gate_frame(1.35), yaw_rate_at=yaw_rate_at)
+    assert seen["spiked"]
+    assert out.state is GatePassState.COMPLETE, out.exit_reason
+    i, row = _handoff_tick(trace)
+    ready = [
+        k for k, r in enumerate(trace[1:], start=1)
+        if r[4] is GatePassState.ALIGNING
+        and r[5].status is GateVerdict.OPEN
+        and r[5].gate_z_m <= cfg.handoff_z_m
+    ]
+    first_ready = ready[0]
+    # Without the spike the handoff is the 3rd ready poll; with it, at least 2 later.
+    assert i >= first_ready + 4
+    assert trace[i - 1][0] is GatePassState.ALIGNING and trace[i - 2][0] is GatePassState.ALIGNING
+
+
+def test_gate_search_hint_only_in_aligning():
+    cfg = _cfg()
+    ctl = GatePassController(cfg)
+    assert ctl.gate_search_hint_m is None
+    t = _step_watch_to_open(ctl)
+    assert ctl.gate_search_hint_m is None  # WATCHING_OPEN: acquisition window
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    assert ctl.gate_search_hint_m == pytest.approx(3.0)
+    out = ctl.update(
+        _inp(now=t, analysis=_open_a(gate_z=2.98), frame_ts=t - 0.02, left_mps=0.39, right_mps=0.39)
+    )
+    assert out.state is GatePassState.ALIGNING
+    assert ctl.gate_search_hint_m == pytest.approx(2.98)
+    # A non-OPEN poll does not move the window.
+    ctl.update(_inp(now=t + 0.07, analysis=_closed_a(), frame_ts=t + 0.05, left_mps=0.39, right_mps=0.39))
+    assert ctl.gate_search_hint_m == pytest.approx(2.98)
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    assert ctl.gate_search_hint_m is None

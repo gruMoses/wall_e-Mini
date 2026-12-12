@@ -250,9 +250,13 @@ def main(argv: list[str] | None = None) -> int:
             rc = 1
 
         if args.dropout > 0.0:
+            # Pass: each seed keeps the verdict, or fails closed to UNKNOWN
+            # "low_valid" (min_valid_frac 0.40 is kept on purpose; a 43 % valid
+            # frame cannot lose 15 % and stay above it). Any other change fails.
             valid = (depth >= cfg.depth_min_mm) & (depth <= cfg.depth_max_mm)
             widths = []
             changed = False
+            fail_closed = 0
             for seed in range(args.seeds):
                 rng = np.random.RandomState(seed)
                 punched = np.array(depth, copy=True)
@@ -263,11 +267,16 @@ def main(argv: list[str] | None = None) -> int:
                     punched.ravel()[drop] = 0
                 _bev, a2, _, _ = _run_one(punched, intrinsics, pose, cfg)
                 widths.append(a2.clear_width_m)
-                if a2.status is not analysis.status:
+                if a2.status is analysis.status:
+                    continue
+                if a2.status is GateVerdict.UNKNOWN and a2.blocked_reason == "low_valid":
+                    fail_closed += 1
+                else:
                     changed = True
             print(
                 f"  dropout p={args.dropout} seeds={args.seeds} "
-                f"width min={min(widths):.2f} max={max(widths):.2f} verdict_changed={changed}"
+                f"width min={min(widths):.2f} max={max(widths):.2f} "
+                f"fail_closed_low_valid={fail_closed} verdict_changed={changed}"
             )
             if changed:
                 rc = 1
