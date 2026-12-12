@@ -327,6 +327,26 @@ Kevin fitted clip-on ferrites to the Tripp Lite cord of 2.3g (type and exact pos
 3. Not PV: the house battery was full from 10:00 and PV followed the load. PV was highest (up to 2 kW) from 09:45 to 10:30, while the fix was good, and from 11:30 it cycled 60-530 W exactly as it had from 11:00 to 11:30, while the fix was still good. Same rejection as 2.3a.
 4. What changes at a fixed spot with the time of day is the sky: which satellites are up and how their signals reflect off the house and the robot. If the rover needs the satellites that also send the second band (L5/E5a; cause 2 of section 3), a midday shortage of them would do this. Test: the same spot at the same hours on another day. A GPS sky repeats about 4 min earlier each day, so if the bad window moves with it, the cause is the sky (geometry or multipath), not the robot or the base.
 
+**Afternoon: near the base, then the antenna off the robot (2026-12-11, 13:19-18:38).** Same robot, cord and settings as the morning; disarmed except the moves; charger off.
+
+| Window (CST) | Setup | Fix | Satellites |
+|---|---|---|---|
+| 13:34-15:19 | morning spot (3 m from it), antenna on the robot | float to 15:19:09 (float since 11:46, 3 h 33 min) | 26-31 |
+| 15:19-15:32 | same | fixed, drops of 1-34 s | 26-28 |
+| 15:32:07-15:34:42 | drive to the base: parked 87 m east of the morning spot (bearing 100°), the base is about 90 m from the yard | float 12 s after arming | |
+| 15:34:42-16:20:30 | near the base, antenna on the robot | first fix 15:50:10 (15.5 min), held 4.3 min, float from 15:54:29 | 29-31 |
+| 16:21:50-17:06:43 | near the base, **antenna off the robot** on Kevin's utility bed, sitting on wood and fiberglass (no metal) | first fix 16:35:48 (14 min), one 13 s drop, then **fixed 30 min without a drop** | 32-37 (median 35) |
+| 17:06:48-18:37:51 | same spot, **antenna on a metal plate** (size not recorded) | 5 s drop as the plate went on, then **fixed on 1090 of 1090 lines (91 min)** | 27-33, setting after sunset |
+
+Corrections were 2 s old or less on every line. Nobody was near the robot during the antenna runs; someone unknown stood at it at the morning spot at 14:48-14:54 (float before and after).
+
+1. Off the robot the fix held 30 min, then 91 min on the plate; on the robot at the same spot 40 min earlier it held 4.3 min. The antenna saw 4-6 more satellites as soon as it left the robot (29-31 to 32-37). So the robot as an antenna mount is a large part of the fragile fix (cause 4 of section 3): its body shading and reflecting signals, its own noise, or both.
+2. Caveat: the off-robot runs fell in the evening window, which is good anyway (the fix came back by itself at the morning spot at 15:19). The 4.3 min on the robot was also inside that window, 15:50-15:54, so the comparison mostly holds, but a same-hour repeat would settle it.
+3. The first fix took about as long off the robot (14 min) as on it (15.5 min). Getting the first fix is slow either way; holding it is what the robot spoils.
+4. Near the base with the antenna on the robot it was no better than the yard (4.3 min against 2-36 min that morning), so the 90 m distance and the radio link are not the limit.
+5. Plate against bare wood: both held without a real drop, so this evening cannot separate them.
+6. Next: mount the antenna high on the robot (the handlebars, Kevin's 2026-11-10 idea) on a metal plate, with the cord and the Pi below the plate, and repeat a parked hold test and a short drive. If it holds like today's off-robot runs, that is the fix; if not, the robot's noise (not its shape) is the suspect.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,
