@@ -362,11 +362,38 @@ Corrections were 2 s old or less on every line. Nobody was near the robot during
 **GSV logging live; first per-satellite data (2026-12-11 and 12-12).** `gsv_logging_enabled = True` deployed (`4594bf1`). From the Pi logs:
 
 - 2026-12-11 19:00:18, first open: register 92 read `0x00`, the exit read back `0x03` (confirmed), `bad: 0`, `sig_ids: True`. Bus work about 370-395 ms per read.
-- 2026-12-12 09:09-11:11 CST, parked outside, antenna in its usual place: `fix=5` (float), `diff_age=1.0s`, 611 GSV epochs.
+- 2026-12-12 09:09-11:11 CST, parked under a wooden deck and a black tarp (rain), about 6 m out from the garage charger spot, antenna on the metal plate raised to about handlebar height (Kevin; corrected 12-12, first written as "antenna in its usual place"): `fix=5` (float), `diff_age=1.0s`, 611 GSV epochs.
 
-1. The rover tracks every dual-band signal: GPS L1 + L5, Galileo E1 + E5a, BeiDou B1I + B2a, and GLONASS L1. Median 12 dual-band satellites above 15°. Clear-sky peaks: 49 dB-Hz B1I, 42 dB-Hz B2a, 43 dB-Hz L1, 40 dB-Hz L5. So the LNA is alive, and there is no severe broadband GNSS jamming at the rover.
+1. The rover tracks every dual-band signal: GPS L1 + L5, Galileo E1 + E5a, BeiDou B1I + B2a, and GLONASS L1. Median 12 dual-band satellites above 15°. Peaks under the deck: 49 dB-Hz B1I, 42 dB-Hz B2a, 43 dB-Hz L1, 40 dB-Hz L5 (open-sky values with the plate are in the next note). So the LNA is alive, and there is no severe broadband GNSS jamming at the rover.
 2. The azimuth/elevation map shows a sharp shadow below about 72° elevation across NW-N-NE (azimuth about 290°-60°). GPS 4 and GAL 3 stayed at 14-26 dB-Hz until they cleared 72°. BDS 36 fell from 44-49 dB-Hz in the west to 13-21 dB-Hz in the north and north-east.
-3. Result: a median of only 2 dual-band satellites at 35 dB-Hz or more per epoch (median 0 at 40 dB-Hz or more), although 28-30 satellites were used and HDOP was 0.83. The position solution has plenty of satellites; the carrier-phase fix has too few strong dual-band ones. This fits the antenna-mount result above: the robot (or something to the north of the spot) blocks a large part of the sky. `tools/analyze_gsv.py` prints these tables from `logs/gsv_*.jsonl`.
+3. Result: a median of only 2 dual-band satellites at 35 dB-Hz or more per epoch (median 0 at 40 dB-Hz or more), although 28-30 satellites were used and HDOP was 0.83. The position solution has plenty of satellites; the carrier-phase fix has too few strong dual-band ones. The shadow is the deck and tarp overhead (and the house), not the robot: in the open at noon the same mount fixed within a minute (next note). `tools/analyze_gsv.py` prints these tables from `logs/gsv_*.jsonl`.
+
+**Raised plate at handlebar height: under a deck, then in the open at midday; plate off and on (2026-12-12, 09:08-12:22).** Kevin raised the metal plate of 12-11 with the antenna on it above the robot, at about the height of the planned handlebar mount. Rain, so the morning was under cover. Disarmed except the moves; charger unplugged.
+
+| Time (CST) | Where / antenna | Fix | Satellites |
+|---|---|---|---|
+| 09:09:27-11:50:38 | under a wooden deck and a black tarp, about 6 m out from the garage charger spot; raised plate | float for 2 h 41 min, never fixed; corrections 1 s throughout | 23-32 |
+| 11:51:25 | moved about 15 m west, to within 2 m of the 12-11 morning spot (open) | first fix 11:51:58, about 30 s after parking (not a cold start: 2.7 h of corrections under the deck before) | 33 |
+| 11:51:58-12:05:41 | open, raised plate | fixed on every line for 13.7 min, until the plate came off | 33-36 |
+| 12:05:41-about 12:16 | open, plate removed, antenna in the same place | float 6.1 min, fixed 12:11:49, two short drops, fixed again 12:13:15 | 36-37 |
+| about 12:16 | plate back on | no drop; fixed from 12:13:15 to at least 12:21:38 | 36 |
+
+Signal strength, median change per satellite and band (the same satellites minutes apart, `logs/gsv_20261212.jsonl`):
+
+| Elevation | Plate to no plate | No plate to plate again | Plate vs plate again | Signals |
+|---|---|---|---|---|
+| below 20° | -2.0 dB | +5.0 dB | +3.0 dB | 19-20 |
+| 20-45° | -5.0 dB | +4.8 dB | 0.0 dB | 24 |
+| 45° and up | -4.0 dB | +4.5 dB | -1.0 dB | 20 |
+
+With the plate in the open, satellites at 45° or higher read (median, max): L1 48/51, L5 50/52, E1 45/49, E5a 48/51, B1I 44/49, B2a 48/51 dB-Hz.
+
+1. The plate adds 4-5 dB to every satellite above 20°, and the loss comes back when the plate goes back on, so it is the plate and not the sky. Without it the fix took 6 min to return and dropped twice in the first minute. The antenna needs a ground plane: the handlebar mount must have a metal plate under the antenna.
+2. With the plate the rover antenna gives 48-50 dB-Hz overhead, a healthy antenna. A new rover antenna is not needed (Kevin asked, 12-12).
+3. It fixed at noon at the spot where the usual mount stayed float from 11:30 to 15:19 on 12-11 (12-08 also turned bad at 11:29). That argues against the sky explanation of the 12-11 morning note (item 4): the mount was the cause there too.
+4. Under the deck and tarp it never fixed in 2 h 41 min. Wet wood and a tarp overhead cost too much signal; do not test there.
+5. Still open: the slow first fix from a cold start in the open (11-15 min on 12-11), and the base end (tap on P1, 2.6), which matters only if the mount does not fix the fix.
+6. Next: build the handlebar mount with a metal plate (this size or bigger) under the antenna and the cord and Pi below it; then a parked hold over a whole day and a drive.
 
 ### 2.4 Listener results (2026-11-12)
 
