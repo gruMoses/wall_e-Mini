@@ -37,6 +37,7 @@ from pi_app.control.geo_transform import (
     gps_to_pixel_pt,
 )
 from pi_app.control.waypoint_nav import Waypoint
+from pi_app.web.peer_guard import local_peer_required
 from config import config
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -2576,6 +2577,7 @@ def create_nav_blueprint(controller=None, estop_check=None) -> Blueprint:
     # ── Save route ──
 
     @bp.route("/api/nav/waypoints", methods=["POST"])
+    @local_peer_required
     def save_waypoints():
         data = request.get_json(force=True)
         name = data.get("name", "").strip()
@@ -2598,6 +2600,7 @@ def create_nav_blueprint(controller=None, estop_check=None) -> Blueprint:
     # ── Load route ──
 
     @bp.route("/api/nav/load", methods=["POST"])
+    @local_peer_required
     def load_route():
         data = request.get_json(force=True)
         name = data.get("name", "").strip()
@@ -2615,6 +2618,7 @@ def create_nav_blueprint(controller=None, estop_check=None) -> Blueprint:
     # ── Delete route ──
 
     @bp.route("/api/nav/waypoints/<name>", methods=["DELETE"])
+    @local_peer_required
     def delete_route(name):
         safe_name = "".join(c for c in name if c.isalnum() or c in '-_ ').strip()
         path = _ROUTES_DIR / f"{safe_name}.json"
@@ -2627,6 +2631,7 @@ def create_nav_blueprint(controller=None, estop_check=None) -> Blueprint:
     # ── Start navigation ──
 
     @bp.route("/api/nav/start", methods=["POST"])
+    @local_peer_required
     def start_nav():
         if controller is None:
             return _json_resp({"ok": False, "error": "no controller"}, 503)
@@ -2691,6 +2696,7 @@ def create_nav_blueprint(controller=None, estop_check=None) -> Blueprint:
     # ── Stop navigation ──
 
     @bp.route("/api/nav/stop", methods=["POST"])
+    @local_peer_required
     def stop_nav():
         if controller is None:
             return _json_resp({"ok": False, "error": "no controller"}, 503)
@@ -2705,6 +2711,7 @@ def create_nav_blueprint(controller=None, estop_check=None) -> Blueprint:
     # ── Skip waypoint ──
 
     @bp.route("/api/nav/skip", methods=["POST"])
+    @local_peer_required
     def skip_waypoint():
         if controller is None:
             return _json_resp({"ok": False, "error": "no controller"}, 503)
@@ -2767,6 +2774,7 @@ def create_nav_blueprint(controller=None, estop_check=None) -> Blueprint:
     # ── Go to GPS waypoint (absolute or relative) ──
 
     @bp.route("/api/nav/go", methods=["POST"])
+    @local_peer_required
     def nav_go():
         """Send the robot to a GPS waypoint without the map UI.
 

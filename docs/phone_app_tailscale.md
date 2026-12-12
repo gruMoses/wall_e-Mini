@@ -9,7 +9,7 @@ The drive page (`/drive`) already has an app manifest (name "WALL-E Drive", stan
 - Started with `tailscale up --reset --accept-dns=false --hostname=walle`.
   - `--accept-dns=false`: Tailscale must not take over `/etc/resolv.conf`. The robot needs its normal DNS (192.168.86.1) for the auto-deploy `git fetch` and NTP.
   - No `--accept-routes`: the old state had it on. It would let another tailnet device's subnet route capture the robot's home-network traffic (charger plug, base listener).
-- HTTPS: `tailscale serve --bg --https=443 http://127.0.0.1:8080`. The setting persists across reboots. Address: `https://walle.tail67f7fa.ts.net` (tailnet only). WARNING: never turn on Funnel for this. The web POST routes have no authentication except the drive token (`docs/status_audit_2026-11-25.md`, section 2, item 3).
+- HTTPS: `tailscale serve --bg --https=443 http://127.0.0.1:8080`. The setting persists across reboots. Address: `https://walle.tail67f7fa.ts.net` (tailnet only). WARNING: never turn on Funnel for this. The web POST routes have no authentication except the drive token (`docs/status_audit_2026-11-25.md`, section 2, item 3). Since 2026-12-12 the control routes (follow-me, netting mute, waypoint nav, charger) refuse a peer that is not loopback, private LAN or Tailscale, and refuse a Funnel request (`pi_app/web/peer_guard.py`); any device on the home LAN or the tailnet still passes.
 - Node key expiry: 2027-05-24. To avoid a re-approval then, disable key expiry for `walle` in the Tailscale admin console (Kevin's account).
 
 ## Checked after the install (2026-11-25)

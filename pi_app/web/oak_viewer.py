@@ -32,6 +32,7 @@ import sys
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from config import OakWebViewerConfig
+from pi_app.web.peer_guard import local_peer_required
 
 
 # ---------------------------------------------------------------------------
@@ -2626,6 +2627,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
         return Response(json.dumps(body), content_type="application/json")
 
     @app.route("/api/charger/mode", methods=["POST"])
+    @local_peer_required
     def api_charger_mode():
         """Operator mode: JSON {"mode": "hold"|"full"|"on"|"off"}. Applies at once."""
         if charge_manager is None:
@@ -2639,6 +2641,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                         content_type="application/json")
 
     @app.route("/api/charger/clear_fault", methods=["POST"])
+    @local_peer_required
     def api_charger_clear_fault():
         """Operator: clear a latched charger fault. It latches again if the cause persists."""
         if charge_manager is None:
@@ -2660,6 +2663,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
     # -- Follow Me toggle API ------------------------------------------------
 
     @app.route("/api/follow_me", methods=["POST"])
+    @local_peer_required
     def api_follow_me_toggle():
         """Start or stop FOLLOW_ME.
 
@@ -2790,6 +2794,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
         return Response(json.dumps(body), content_type="application/json")
 
     @app.route("/api/manual/netting_mute", methods=["POST"])
+    @local_peer_required
     def api_netting_mute():
         """Operator netting mute (2026-10-08): JSON {"on": true|false}.
 
@@ -2841,6 +2846,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                         content_type="application/json")
 
     @app.route("/api/follow_me/params", methods=["POST"])
+    @local_peer_required
     def api_follow_me_params_set():
         """Apply a subset of the five tunable params to the live controller.
 
