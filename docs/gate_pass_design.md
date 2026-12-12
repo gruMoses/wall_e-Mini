@@ -1,10 +1,25 @@
 # Design: Gate Pass v1
 
-Status: DRAFT for adversarial review (Grok), 2026-12-12. Nothing is built. Phase 1 (section 9) is pure code, tests and an offline tool: it cannot move the robot. Phase 2 (section 10) wires it into the controller and needs Kevin's go after the Phase 1 review.
+Status: Phase 1 implementation target after Grok adversarial review (`PROCEED_WITH_FIXES`, 2026-12-12, of commit `4bedb4a`). Phase 1 (section 9) is pure code, tests and an offline tool: it cannot move the robot. Phase 2 (section 10) wires it into the controller and needs Kevin's go after the Phase 1 review. Physical measurements in section 11 stay open until Kevin answers; they are not guessed here.
 
 The robot drives itself through an open farm gate: straight through, slowly, and stops on the far side in MANUAL. The camera finds the opening in a bird's-eye grid built from the depth frame. The robot lines up while it can still see both posts, then holds its gyro heading and counts wheel distance through the part the camera cannot see.
 
 Safety rules that apply here come from `CLAUDE.md`, "Safety principle (Kevin, 2026-09-27)": autonomous input must not cause human harm. GATE_PASS is an autonomous mode and keeps every protection FOLLOW_ME and WAYPOINT_NAV keep.
+
+## 0. Review fixes folded into this spec (2026-12-12)
+
+MUST-FIX, now the contract:
+
+1. Three-state BEV cells (`UNKNOWN`, `FREE`, `OCCUPIED`). `FREE` needs valid depth evidence (ground or far returns in the driving envelope) and must not be occupied. A candidate lane with any `UNKNOWN` column is never `OPEN`. `corridor_distance_m` that is `None`, non-finite or rejected aborts `"corridor_unmeasured"` on that tick in `ALIGNING` / `COMMITTING`.
+2. Tighter heading abort. Default `heading_abort_deg` is 3.0. `GatePassConfig.__post_init__` rejects a config whose max lateral drift at abort exceeds `(min_clear_width_m - robot_width_m) / 2`.
+3. BEV stays active in `COMMITTING`. Abort the same tick if any still-visible column of the committed lane becomes `OCCUPIED` or `UNKNOWN`. `ALIGNING -> COMMITTING` needs 3 consecutive fresh polls that meet the handoff gate.
+4. `obstacle_max_height_m` is a Phase 2 measurement (robot height including the GPS plate). 1.5 m is a placeholder. The replay tool must run at 1.0 m and 1.5 m.
+5. Stall / collision compare measured wheel speed to configured `commit_speed_mps`, never to the last emitted `commanded_mps`. Reverse wheel speed or a sudden drop from moving aborts `"collision"`.
+6. Phase 2 controller wiring uses `_is_autonomous_mode()` so `GATE_PASS` is included everywhere FOLLOW_ME / WAYPOINT_NAV are treated as autonomous (section 10).
+7. Person-clear requires `vision_fresh` for the whole clear window. Stale vision never counts as `stop_tier=()`. A `"person"` abort zeroes yaw on that tick.
+8. BEV x-origin is the chassis centreline (`camera_x_offset_m`). If `"go"` and an abort condition are both true on the same tick, abort wins (`ABORTED`, `drive=False`).
+
+SHOULD-FIX, now the contract: `request` is a `GatePassRequest` enum; `analysis is None` in a driving state aborts `"depth_stale"`; ground floor stays 0.15 m; look-ahead `z_far = max(z_gate + look_ahead_past_gate_m, committed_distance_m)`.
 
 ## 1. Scope
 
@@ -21,7 +36,7 @@ Safety rules that apply here come from `CLAUDE.md`, "Safety principle (Kevin, 20
 | Not in v1 | Why | Hook left in v1 |
 |---|---|---|
 | 2-wire electric fence "gates" (auto-detect that the wires are down) | Depth does not see a 4 mm wire reliably. The open snapshot shows a thin line at 1.2 m that is found over 0.6 m of a 1.35 m span and missed over the rest (section 3.3). | `analyze_gate_bev()` takes an optional `extra_blockers` mask (bool, same shape as the grid). A later RGB wire check ORs its cells in. v1 passes `None`. |
-| S-curve repositioning (gate at an angle, jogged approach, inner fence in the way) | Needs path planning around obstacles and a larger blind-zone model. | `GapAnalysis` reports every free run, not only the chosen one (`free_runs`), so a planner can choose. v1 uses one straight lane only; a jog is PARTIAL. |
+| S-curve repositioning (gate at an angle, jogged approach, inner fence in the way) | Needs path planning around obstacles and a larger blind-zone model. | `GateAnalysis` reports every free run, not only the chosen one (`free_runs`), so a planner can choose. v1 uses one straight lane only; a jog is PARTIAL. |
 | Man gates with about 5 cm (2 in) of clearance each side | The heading-hold error budget (section 5.6) needs 0.215 m per side. A tight gate needs side sensors, a rolling costmap or a 2D LiDAR. | The robot-frame BEV grid is the costmap seed: `BevGrid` carries cell size and origin so a later rolling map can accumulate it with odometry. |
 | Reverse through a gate, or a turn after the gate | No rear sensors (as in `docs/backup_pump_design.md`). | None. |
 | Gates on a slope or a slope change at the gate | Height-above-ground is wrong when the ground ahead is not the ground under the robot. | `CameraPose` is a separate input; a later ground-plane fit can replace it. |
@@ -40,8 +55,11 @@ Frames. Camera frame RDF (x right, y down, z forward), as the OAK depth and the 
 
 For a pixel (u, v) with depth z (m): `p = z * ((u - cx)/fx, (v - cy)/fy, 1)`.
 - height above ground: `h = height_m - d . p`
-- lateral: `x = r . p`
+- lateral, camera frame: `x_cam = r . p`
+- lateral, chassis centreline: `x = x_cam + camera_x_offset_m`
 - forward: `zf = f . p`
+
+`camera_x_offset_m` is the camera's lateral offset from the chassis centreline, positive to the robot's right. The BEV x-origin is the chassis centreline, so a post on the robot's centreline is at x = 0 even if the camera sits off to one side. Default 0.0 until Kevin measures it (section 11). Tests shift a synthetic post by this offset and check the column.
 
 Sources of `d`, in order:
 1. Gravity. `d = -a / |a|` from the OAK accelerometer (`_ImuState.ax_mss, ay_mss, az_mss`; at rest it reads about -1 g on Y, i.e. it points up). Accepted only when: the mean over at least 0.5 s while the robot is stationary (wheel eRPM 0, `stationary` true), `| |a| - 9.81 | <= 0.5 m/s^2`, and the tilt (angle between `d` and +y) is at most `max_tilt_deg` = 5. Latched at the start of a watch (the robot stands still) and not updated while the wheels turn: the accelerometer then carries motion.
@@ -62,34 +80,52 @@ NOTE: v1 uses no IMU-to-CAM_A extrinsic. The BMI270 RDF axes are assumed paralle
 | `z_min_m`, `z_max_m` | 0.35, 6.0 | 113 rows; 0.35 m = `min_depth_mm` |
 | `depth_min_mm`, `depth_max_mm` | 350, 6500 | pixels outside are invalid; 6500 leaves room for `zf` up to 6.0 m off-axis |
 | `edge_mask_px` | 8 | the first and last 8 columns are dropped (stereo edge artefacts; section 3.3) |
-| `obstacle_min_height_m` | 0.15 | grass, leaves and ground noise below; 0.10 and 0.20 gave the same verdicts (section 3.3) |
-| `obstacle_max_height_m` | robot height + 0.10 m; **robot height not measured** | 1.5 is the placeholder; it changes the OPEN result (section 3.3) |
+| `obstacle_min_height_m` | 0.15 | grass, leaves and ground noise below; 0.10 and 0.20 gave the same verdicts (section 3.3). Kept at 0.15 m (review SHOULD-FIX). |
+| `obstacle_max_height_m` | **Phase 2 measurement gate** | Robot height including the GPS plate (and any mast). 1.5 m is the placeholder until Kevin measures it. The 1.2 m line in the open snapshot is inside a 1.5 m ceiling and outside a 1.0 m ceiling (section 3.3). The replay tool (`--max-height-m`) must be able to run both. |
 | `cell_min_px` | 3 | |
-| `cell_min_area_m2` | 2.0e-4 | metric area of the pixels in the cell |
+| `cell_min_area_m2` | 2.0e-4 | metric area of the pixels in the cell; this is the distance-weighted obstacle support |
+| `camera_x_offset_m` | 0.0 | until measured |
+| `robot_width_m` | 0.82 | chassis width used by the heading-abort budget |
 
-A cell is OCCUPIED when its pixel count is at least `cell_min_px` AND its metric area is at least `cell_min_area_m2`. The metric area of one pixel at depth z is `z^2 / (fx * fy)`. The area rule scales the speckle threshold with range: a 4 cm post 0.3 m tall is about 0.012 m^2 at any range (60 times the threshold), a 3 cm rail across a 5 cm cell is about 0.0015 m^2, and the near sky speckle of the partial snapshot (up to 18 px at 0.4 m) is at most 1.4e-5 m^2. A plain pixel count cannot do both: 6 px at 3 m (2.6e-4 m^2) is kept, 18 px at 0.4 m is noise. At 3 m the area rule needs at least 5 px per cell, so it, not `cell_min_px`, sets the floor beyond about 2.3 m.
+Three cell states (`BevCell`):
+
+| State | Meaning |
+|---|---|
+| `UNKNOWN` | no valid driving-envelope evidence in this cell and no far return through it |
+| `FREE` | valid depth evidence that the driving envelope is empty here: a ground return (`h < obstacle_min_height_m`, still above -0.5 m) in the cell, or a far return in this column at greater z whose hit height is `<= obstacle_max_height_m` (the ray passed through this cell in the envelope) |
+| `OCCUPIED` | obstacle-band pixels (`obstacle_min_height_m <= h <= obstacle_max_height_m`) meet `cell_min_px` AND `cell_min_area_m2` |
+
+`OCCUPIED` wins over `FREE`. Sky, trees and anything with `h > obstacle_max_height_m` do not occupy and do not prove `FREE`: a sky pixel's ray is above the robot at gate depth, so treating it as free evidence would mark a stereo hole in the opening as `OPEN`.
+
+A cell is OCCUPIED when its obstacle-band pixel count is at least `cell_min_px` AND its metric area is at least `cell_min_area_m2`. The metric area of one pixel at depth z is `z^2 / (fx * fy)`. The area rule scales the speckle threshold with range: a 4 cm post 0.3 m tall is about 0.012 m^2 at any range (60 times the threshold), a 3 cm rail across a 5 cm cell is about 0.0015 m^2, and the near sky speckle of the partial snapshot (up to 18 px at 0.4 m) is at most 1.4e-5 m^2. A plain pixel count cannot do both: 6 px at 3 m (2.6e-4 m^2) is kept, 18 px at 0.4 m is noise. At 3 m the area rule needs at least 5 px per cell, so it, not `cell_min_px`, sets the floor beyond about 2.3 m.
 
 CAUTION: a single thin wire (about 4 mm) is at the threshold. v1 does not claim to see wires (section 1.2).
 
 Persons are NOT masked out of the BEV (the corridor masks them; the BEV must not). A person in the lane is an obstacle.
+
+Structured holes are never `OPEN`. Zeroing a 1.25 m rectangle over the opening, or replacing those pixels with depths `< 0.35 m`, removes driving-envelope evidence. Those columns become `UNKNOWN`. `UNKNOWN` in the candidate lane is never `OPEN`. The replay tool `--stress-holes` and the unit tests both assert this on the real snapshots and on synthetic gates.
 
 ### 2.4 Algorithm (`build_bev`)
 
 Vectorised NumPy, no Python loop over pixels:
 1. Precompute per column `xn = (u - cx)/fx` and per row `yn = (v - cy)/fy` (float32, cached per intrinsics).
 2. `z = depth_mm * 0.001` (float32); valid = depth in [350, 6500] and column not in the edge mask.
-3. `h`, `x`, `zf` as in 2.2 (three broadcast multiply-adds each).
-4. keep = valid & h in [min_h, max_h] & x in [x_min, x_max) & zf in [z_min, z_max).
-5. `flat = iz * nx + ix`; `count = bincount(flat)`; `area = bincount(flat, weights = z^2/(fx*fy))`.
-6. `occupied = (count >= cell_min_px) & (area >= cell_min_area_m2)`.
-7. Quality numbers: `valid_frac` (valid pixels / all pixels) and `ground_fit_frac` (section 2.6).
+3. `h`, `x`, `zf` as in 2.2 (three broadcast multiply-adds each), with `x` on the chassis centreline.
+4. keep_obs = valid & h in [min_h, max_h] & x in [x_min, x_max) & zf in [z_min, z_max).
+5. keep_ground = valid & h in (-0.5, min_h) & x in range & zf in range.
+6. keep_envelope = valid & h <= max_h & x in range (zf may exceed z_max: a far envelope return).
+7. `flat = iz * nx + ix`; obstacle `count = bincount(flat[keep_obs])`; obstacle `area = bincount(flat[keep_obs], weights = z^2/(fx*fy))`.
+8. `occupied = (count >= cell_min_px) & (area >= cell_min_area_m2)`.
+9. Per-column farthest envelope `iz` (or `nz` if zf >= z_max). Cells with `iz_cell < col_max_iz` get far-free evidence. Ground counts > 0 get ground-free evidence.
+10. Cell state: `OCCUPIED` if occupied; else `FREE` if far-free or ground-free; else `UNKNOWN`.
+11. Quality numbers: `valid_frac` (valid pixels / all pixels) and `ground_fit_frac` (section 2.6).
 
 ### 2.5 Latency
 
-- Measured on Kevin's Mac, 2026-12-12, level-frame variant (`d = (0,1,0)`): 0.83-0.88 ms per frame for steps 1-6 (mean of 20 runs).
+- Measured on Kevin's Mac, 2026-12-12, level-frame variant (`d = (0,1,0)`): 0.83-0.88 ms per frame for the two-state probe (mean of 20 runs). Three-state adds ground/far bincounts in the same pass; budget unchanged.
 - The vector form with a tilted `d` adds three multiply-adds per pixel; not timed (the probe was blocked).
 - Pi 5: NOT measured. Budget: 5 ms for `build_bev` + `analyze_gate_bev` at 15 fps. The replay tool (`--bench`) gives the number; run it on the Pi in Phase 2. If the budget fails: drop every second row (halves the cost; row pitch at 3 m is still 6.6 mm).
-- Where it runs (Phase 2): in the vision thread right after the depth poll, only while a gate pass is wanted (`set_gate_pass_wanted(True)`), so it costs nothing otherwise. The controller reads the latest `GapAnalysis` with the depth frame's timestamp.
+- Where it runs (Phase 2): in the vision thread right after the depth poll, only while a gate pass is wanted (`set_gate_pass_wanted(True)`), including the whole of `COMMITTING`. It costs nothing otherwise. The controller reads the latest `GateAnalysis` with the depth frame's timestamp.
 
 ### 2.6 Ground check
 
@@ -128,7 +164,7 @@ The fallback pose (0.497 m, level) is within 9 mm and about 1.1 degrees. At |x| 
 
 ### 3.3 BEV and gap results (fallback pose, z_gate search 1.0-4.5 m, look-ahead z_gate + 2.0 m, FOV margin 2 degrees)
 
-Baseline settings of section 2.3 (`edge_mask_px` 8, area 2e-4, min height 0.15, max height 1.5):
+Baseline settings of section 2.3 (`edge_mask_px` 8, area 2e-4, min height 0.15, max height 1.5), two-state probe (occupied vs not). Phase 1 three-state replay must keep the three classes separate (CLOSED / PARTIAL / OPEN) and must not report OPEN on a structured hole. Widths may shrink by a cell relative to this table because `UNKNOWN` is no longer treated as free.
 
 | | occupied cells | z_gate | barrier score | widest straight free run | its centre x | verdict at 1.25 m |
 |---|---|---|---|---|---|---|
@@ -148,7 +184,7 @@ Sensitivity (widest run, closed / partial / open):
 | max height 1.0 | 0.05 | 0.45 (z_gate jumps to 4.12) | 2.20 (-1.55 to +0.65, centre -0.45) |
 
 What bounds the lanes (cells inspected one by one):
-- Open, right edge at x = -0.20: a thin horizontal line at height 1.20-1.24 m, depth 3.20-3.25 m, image rows 95-99, columns 308-400 (x -0.20 to +0.40), 20-32 px per cell. It is at the gate plane and flat in depth. Most likely a wire across the gateway (the closed RGB shows a wire from post to post above the top rail). It is found over 0.6 m and missed further left, under which the free run passes. **Ask Kevin** (section 11).
+- Open, right edge at x = -0.20: a thin horizontal line at height 1.20-1.24 m, depth 3.20-3.25 m, image rows 95-99, columns 308-400 (x -0.20 to +0.40), 20-32 px per cell. It is at the gate plane and flat in depth. Most likely a wire across the gateway (the closed RGB shows a wire from post to post above the top rail). It is found over 0.6 m and missed further left, under which the free run passes. **Ask Kevin** (section 11). This is why `obstacle_max_height_m` is a Phase 2 measurement gate: 1.0 m ignores the line (OPEN 2.20 m); 1.5 m keeps it (OPEN 1.35 m). Do not pick a production ceiling until the robot height including the GPS plate is measured.
 - Open, left edge at x = -1.55: the left post area, image columns 8-16, depth 2.2-2.3 m, height 0.26-0.58 m. The inner fence T-post is further out at x -1.70 to -1.80, depth 3.70-3.95 m (columns 125-132).
 - Open, the open leaf: a diagonal band from about (x +1.4, z 3.1) at the hinge to (x +0.5...+0.9, z 5.9); the look-ahead to z_gate + 2.0 m catches it.
 - Partial: the leaf crosses the centre between z 2.0 and 2.6 m (x -0.35 to +0.15, height 0.36-0.86 m) and continues to z 5.9 m. The only free run is 0.60 m at the left post.
@@ -160,33 +196,39 @@ Conclusions:
 2. The OPEN margin is thin and depends on two things not yet known: the robot height (max height) and whether the 1.2 m line is a real wire. With a short robot (max height 1.0) the open lane is 2.20 m.
 3. The edge mask and the area rule each move OPEN by 0.25 m. Both are kept; they only remove cells with measured artefact signatures.
 4. One frame per class, one gate, one light. This is not a validation. Section 10 item 7 is.
+5. Stereo dropout in the opening is the failure the two-state grid missed. Three-state cells close it: no evidence means `UNKNOWN`, and `UNKNOWN` is never `OPEN`.
 
-NOT measured (the replay tool must produce them before the Grok review of Phase 1 closes): `ground_fit_frac` on each snapshot; timing of the tilted-pose variant; robustness to 30 % random pixel dropout (20 seeded runs per snapshot; the verdict must not change).
+NOT measured (the replay tool must produce them before the Grok review of Phase 1 closes): `ground_fit_frac` on each snapshot; timing of the tilted-pose variant; robustness to 30 % random pixel dropout (20 seeded runs per snapshot; the verdict must not change); `--stress-holes` on each snapshot (must not yield OPEN).
 
 ## 4. Gap analysis (`analyze_gate_bev`)
 
-Input: `BevGrid`, `GatePassConfig`, optional `extra_blockers`. Output: `GapAnalysis`. Pure; one call per depth frame.
+Input: `BevGrid`, `GatePassConfig`, optional `extra_blockers`, optional `committed_distance_m`. Output: `GateAnalysis`. Pure; one call per depth frame.
 
 1. Quality gates, in order (first failure gives UNKNOWN with that reason): `valid_frac < min_valid_frac` (0.40) "low_valid"; `pose_tilt_deg > max_tilt_deg` "tilt"; `ground_fit_frac < min_ground_fit_frac` "ground_mismatch".
-2. Gate plane. Row score = occupied cells with |x| <= `gate_search_half_width_m` (2.0) per grid row; smooth with a box of 7 rows (0.35 m); `z_gate_m` = centre of the best row with z in [`gate_z_min_m` 1.5, `gate_z_max_m` 4.0]. `barrier_score` = the smoothed value. Below `min_gate_score` (20): UNKNOWN "no_gate_plane" (the robot does not know where the gate is). The barrier x-extent (`barrier_x_min_m`, `barrier_x_max_m`) is the span of occupied cells in rows z_gate +/- 0.175 m.
-3. Look-ahead: `z_far = z_gate + look_ahead_past_gate_m` (2.0). If `z_far > z_max_m` (6.0): UNKNOWN "too_far".
-4. Projection: a column is BLOCKED when any cell in rows z_min..z_far is occupied (or set in `extra_blockers`). This is the straight lane along the robot's heading: an oblique approach narrows the projected gap, which is correct.
-5. Visibility: a column is VISIBLE when its whole width is inside the image at depth `z_gate - 0.3`, with a margin of `fov_margin_deg` (2). Use the real asymmetric half-FOVs after the edge mask: left `atan((cx - edge)/fx)` (35.6 degrees), right `atan((W - edge - cx)/fx)` (33.0 degrees). A column that is not visible is not free.
-6. Free runs: maximal runs of columns that are visible and not blocked. `free_runs` lists all of them (start, end in m).
-7. Lane: among the runs at least `min_clear_width_m` wide, the one whose centre has the smallest |x|. Report `clear_width_m`, `x_left_m`, `x_right_m`, `x_center_m`, and `bearing_deg = atan2(x_center_m, z_gate_m)`. With no such run, report the widest run for display.
+2. Gate plane. Row score = occupied cells with |x| <= `gate_search_half_width_m` (2.0) per grid row; smooth with a box of 7 rows (0.35 m); `gate_z_m` = centre of the best row with z in [`gate_z_min_m` 1.5, `gate_z_max_m` 4.0]. `barrier_score` = the smoothed value. Below `min_gate_score` (20): UNKNOWN "no_gate_plane" (the robot does not know where the gate is). The barrier x-extent (`barrier_x_min_m`, `barrier_x_max_m`) is the span of occupied cells in rows z_gate +/- 0.175 m.
+3. Look-ahead: `z_far = gate_z_m + look_ahead_past_gate_m` (2.0). If `committed_distance_m` is finite and > 0: `z_far = max(z_far, committed_distance_m)`. If `z_far > z_max_m` (6.0): UNKNOWN "too_far".
+4. Column state over rows z_min..z_far (extra_blockers ORed into occupied):
+   - `OCCUPIED` / blocked: any cell in the range is `OCCUPIED`.
+   - `FREE`: no occupied cell in the range, AND the column has driving-envelope evidence through to the gate (`max` FREE / far-evidence z >= `gate_z_m - 0.5`), AND the fraction of `FREE` cells in [z_min, gate_z] >= `column_min_free_frac` (0.50).
+   - `UNKNOWN`: everything else (stereo hole, zeros, depths < 0.35 m, sky-only).
+   A column that is not visible (step 5) is not free.
+5. Visibility: a column is VISIBLE when its whole width is inside the image at depth `gate_z_m - 0.3`, with a margin of `fov_margin_deg` (2). Use the real asymmetric half-FOVs after the edge mask: left `atan((cx - edge)/fx)` (35.6 degrees), right `atan((W - edge - cx)/fx)` (33.0 degrees). A column that is not visible is not free.
+6. Free runs: maximal runs of columns that are visible and `FREE`. `UNKNOWN` holes break a run. `free_runs` lists all of them (start, end in m). A run with an `UNKNOWN` column is not a free run.
+7. Lane: among the runs at least `min_clear_width_m` wide, the one whose centre has the smallest |x|. Report `clear_width_m`, `x_left_m`, `x_right_m`, `center_x_m`, `lane_valid_frac` (FREE cells / cells in the lane rectangle [x_left, x_right] x [z_min, z_far]), and `bearing_deg = atan2(center_x_m, gate_z_m)`. With no such run, report the widest run for display. OPEN requires `lane_valid_frac >= lane_min_valid_frac` (1.0 of the *columns* in the run are `FREE` by construction; the cell fraction is reported).
 8. Status:
-   - OPEN: a lane exists and |`bearing_deg`| <= `max_lane_bearing_deg` (20).
+   - OPEN: a lane exists, |`bearing_deg`| <= `max_lane_bearing_deg` (20), every column of the lane is `FREE` (no `UNKNOWN` hole), and `lane_valid_frac` meets the floor.
    - CLOSED: no lane, `barrier_score >= min_closed_score` (60), and the widest run < `closed_max_gap_m` (0.40).
-   - PARTIAL: everything else with a gate plane ("too_narrow", "bearing", or "jog").
+   - PARTIAL: everything else with a gate plane ("too_narrow", "bearing", "jog", or "unknown_hole").
+   - UNKNOWN: quality / plane failures above.
 
-Quantisation is conservative: a cell with any qualifying pixels is fully occupied, so the reported width is at most 0.10 m smaller than the true one, never larger.
+Quantisation is conservative: a cell with any qualifying obstacle pixels is fully occupied, so the reported width is at most 0.10 m smaller than the true one, never larger.
 
 ### 4.1 Debounce (`GapDebouncer`)
 
 Counts only FRESH polls: a new depth frame timestamp, frame age <= 0.2 s. A repeated frame changes nothing.
-- SEEN_CLOSED: CLOSED on `closed_polls` (8, about 0.53 s at 15 fps) consecutive fresh polls. Latches the closed reference (`z_gate_m`, barrier x-extent).
-- OPEN_AND_CLEAR: OPEN on `open_polls` (15, about 1.0 s) consecutive fresh polls, with `x_center_m` within 0.15 m of its running mean over those polls. Any non-OPEN poll resets the count to 0.
-- In ALIGNING: `open_lost_polls` (3) consecutive non-OPEN fresh polls ends the pass ("gap_lost"). A single bad frame does not.
+- SEEN_CLOSED: CLOSED on `closed_polls` (8, about 0.53 s at 15 fps) consecutive fresh polls. Latches the closed reference (`gate_z_m`, barrier x-extent).
+- OPEN_AND_CLEAR: OPEN on `open_polls` (15, about 1.0 s) consecutive fresh polls, with `center_x_m` within 0.15 m of its running mean over those polls. Any non-OPEN poll resets the count to 0.
+- In ALIGNING: `open_lost_polls` (3) consecutive non-OPEN fresh polls ends the pass ("gap_lost"). A single bad frame does not. `UNKNOWN` is non-OPEN.
 
 ## 5. State machine and safety
 
@@ -195,14 +237,17 @@ Counts only FRESH polls: a new depth frame timestamp, frame age <= 0.2 s. A repe
 ```
 IDLE --watch--> WATCHING_CLOSED --SEEN_CLOSED--> WATCHING_OPEN --OPEN_AND_CLEAR + same gate + person clear--> ALIGNING
 IDLE --already_open--> CONFIRM_OPEN --go (OPEN_AND_CLEAR + person clear, within 15 s)--> ALIGNING
-ALIGNING --handoff--> COMMITTING --distance reached--> COMPLETE
+ALIGNING --3 consecutive handoff polls--> COMMITTING --distance reached--> COMPLETE
 any non-terminal state --abort--> ABORTED
 COMPLETE / ABORTED --(next tick)--> IDLE, controller mode MANUAL
 ```
 
 - IDLE, WATCHING_CLOSED, WATCHING_OPEN and CONFIRM_OPEN do not drive. The controller stays in MANUAL; the module outputs no motion. Any stick outside the auto-disarm deadband, disarm, or `cancel` ends the watch.
-- The controller mode becomes `GATE_PASS` only on the tick that enters ALIGNING, and becomes `MANUAL` on the tick that leaves COMMITTING or aborts.
+- The controller mode becomes `GATE_PASS` only on the tick that enters ALIGNING, and becomes `MANUAL` on the tick that leaves COMMITTING or aborts from a driving state.
 - `go` is honoured only in CONFIRM_OPEN, and only when OPEN_AND_CLEAR and person-clear are true on that tick. There is no other path into ALIGNING.
+- Abort precedence: if `go` and any abort condition are both true on the same tick, abort wins. Output is `ABORTED`, `drive=False`, `v_cmd=0`. `"person"` also forces `yaw_cmd=0` on that tick (every abort zeroes yaw; the person case is named so a test pins it).
+
+`request` is `GatePassRequest` (`WATCH`, `ALREADY_OPEN`, `GO`, `CANCEL`) or `None`. Strings are accepted only by coercing to that enum.
 
 ### 5.2 Watch-for-open (default; Kevin's choice)
 
@@ -222,10 +267,17 @@ COMPLETE / ABORTED --(next tick)--> IDLE, controller mode MANUAL
 1. Tap **GATE: ALREADY OPEN**: CONFIRM_OPEN (same start gates). The phone shows the live status.
 2. **GO** is enabled only while OPEN_AND_CLEAR and person-clear are true. GO must come within `confirm_window_s` (15) of step 1, else ABORTED "confirm_timeout".
 3. There is no closed reference, so the "same gate" rule does not apply. The operator's look at the gate replaces it. A robot never starts on a gate it has not seen closed without this GO.
+4. A single-step GO from IDLE, WATCHING_*, ALIGNING or COMMITTING is refused. GO is not a start request.
 
 ### 5.4 Person / animal clear (before ALIGNING)
 
-Clear means, over the last `person_clear_s` with a fresh detection stream: no stop-tier detection (person or any animal class, `OakDetectionConfig` stop tier) with a range below `person_clear_range_m` (8.0) or with an unknown range, anywhere in the frame; and no person stop hold active. Goats in the field beyond 8 m do not block; a goat at 6 m does. This is strict on purpose: the robot cannot see a person beside its body once it is in the gate.
+Clear means, over the last `person_clear_s` with `vision_fresh` true on every tick of that window: no stop-tier detection (person or any animal class, `OakDetectionConfig` stop tier) with a range below `person_clear_range_m` (8.0) or with an unknown range, anywhere in the frame; and no person stop hold active. Goats in the field beyond 8 m do not block; a goat at 6 m does.
+
+`vision_fresh` is required for the whole window. A stale detection stream never counts as "no one there". Passing `stop_tier=()` while `vision_fresh=False` does not start the clear timer and does not keep it running; the timer resets. Phase 2 must pass the live freshness flag, not invent an empty list on stale.
+
+This is strict on purpose: the robot cannot see a person beside its body once it is in the gate.
+
+A `"person"` abort in ALIGNING or COMMITTING zeroes `yaw_cmd` and `v_cmd` on the same tick (`drive=False`). The 0.8 m stop already zeroes the forward part; this also kills the pivot so the robot does not spin toward the person.
 
 ### 5.5 ALIGNING (visual, the camera sees both posts)
 
@@ -233,29 +285,39 @@ Clear means, over the last `person_clear_s` with a fresh detection stream: no st
 - Steering: target bearing `bearing_deg` of the lane. |bearing| > `align_pivot_deg` (10): pivot in place, forward 0, yaw proportional as WAYPOINT_NAV ALIGN (`pivot_yaw_cmd` 0.35 max, 0.18 min). Otherwise creep with `yaw_cmd = clamp(k_bearing * bearing_deg, +/-0.15)`, `k_bearing` 0.015 per degree.
 - Every fresh poll re-analyses. Abort reasons specific to ALIGNING:
   - "gap_lost": 3 consecutive fresh non-OPEN polls, or the lane narrower than `min_clear_width_m`;
-  - "lane_jump": |x_center change| > 0.25 m between consecutive fresh OPEN polls;
+  - "lane_jump": |center_x change| > 0.25 m between consecutive fresh OPEN polls;
   - "gate_track": z_gate drops by more than odometry distance + 0.3 m, or by less than odometry distance - 0.3 m, between polls 0.5 s apart while creeping;
   - "align_timeout": `align_timeout_s` (20);
-  - "not_aligned": z_gate < `handoff_min_z_m` (1.0) before the handoff.
-- Handoff to COMMITTING when, on one fresh OPEN poll: `z_gate_m <= handoff_z_m` (1.30), |x_center_m| <= `handoff_max_offset_m` (0.08), |bearing| <= 3 degrees, |yaw rate| <= 3 deg/s.
+  - "not_aligned": z_gate < `handoff_min_z_m` (1.0) before the 3-poll handoff completes.
+- Handoff to COMMITTING when **3 consecutive** fresh OPEN polls each satisfy: `gate_z_m <= handoff_z_m` (1.30), `|center_x_m| <= handoff_max_offset_m` (0.08), |bearing| <= 3 degrees, |yaw rate| <= 3 deg/s. One poll is not enough. A poll that misses the gate resets the streak to 0.
   - Why 1.30 m: at 1.30 m the half-FOV covers 0.88-0.91 m each side, so both posts of a 1.25 m opening (0.625 m) are still in view. At 0.90 m they leave it.
-- Commit distance at handoff: `D = z_gate_m + camera_to_rear_m + clear_past_m` (0.5). If D > `max_commit_distance_m` (5.5), ABORTED "commit_too_long" before any blind travel. `camera_to_rear_m` is NOT measured (placeholder 1.0; section 11).
+- Commit distance at handoff: `D = gate_z_m + camera_to_rear_m + clear_past_m` (0.5). If D > `max_commit_distance_m` (5.5), ABORTED "commit_too_long" before any blind travel. `camera_to_rear_m` is NOT measured (placeholder 1.0; section 11).
+- `analysis is None` aborts `"depth_stale"` on this tick.
 
-### 5.6 COMMITTING (blind at the sides)
+### 5.6 COMMITTING (blind at the sides; BEV still runs)
 
-- Heading: frozen at the handoff heading. The module outputs `target_heading_deg` and `yaw_cmd` 0; the controller sets `imu_compensator.set_target_heading()` as WAYPOINT_NAV DRIVE does, and the existing IMU correction holds it. No per-tick re-capture (`CLAUDE.md`: never re-apply a heading target every tick in MANUAL; here it is set once).
-- Speed: `creep_v_cmd`.
+- Heading: frozen at the handoff heading. The module outputs `target_heading_deg` and `yaw_cmd` 0; the controller sets `imu_compensator.set_target_heading()` as WAYPOINT_NAV DRIVE does, and the existing IMU correction holds it. No per-tick re-capture (`CLAUDE.md`: never re-apply a heading target every tick in MANUAL; here it is set once). Phase 2 suppresses IMU heading-hold during ALIGNING (visual yaw only) and enables it only in COMMITTING.
+- Speed: `creep_v_cmd`. Stall and collision compare the measured mean wheel speed to configured `commit_speed_mps` (0.39), never to the last emitted `commanded_mps`. `commanded_mps` on the input is ignored for these checks (Phase 2 may still send it for telemetry).
 - Distance: integrate the signed mean of the measured left and right wheel speeds (`erpm_to_wheel_mps` with `wheel_ground_scale` 0.815) over the tick interval. Only forward counts. Wheel slip reads long, so the robot stops early (inside the gate at worst; nobody is hurt). A slide reads short: the time cap bounds it.
+- BEV on every fresh depth frame, with `committed_distance_m` = remaining commit distance so `z_far = max(gate_z + 2.0, remaining)`. Abort `"lane_blocked"` the same tick if any still-visible column of the committed lane (`x_left_m`..`x_right_m` latched at handoff) is `OCCUPIED` or `UNKNOWN`. A column that has left the FOV is skipped (that is the blind zone). Columns still in the FOV are not allowed to become holes or obstacles.
 - COMPLETE when distance >= D. Output neutral; the controller exits to MANUAL.
-- Abort reasons specific to COMMITTING: "heading_deviation" (|heading - target| > 6 degrees); "stall" (measured mean wheel speed < 30 % of commanded for 0.5 s); "commit_timeout" (D / 0.39 m/s x 1.5 + 2 s, at most 16 s).
-- Lateral error budget for a 1.25 m lane (0.215 m each side): handoff offset 0.08 m + heading error 2 degrees over 2.3 m (gate plane plus body length) 0.08 m = 0.16 m. 0.055 m spare. This is why v1 needs 1.25 m and does not do man gates.
+- Abort reasons specific to COMMITTING:
+  - "heading_deviation": `|heading - target| > heading_abort_deg` (3.0);
+  - "stall": measured mean wheel speed < `stall_ratio` (0.30) of `commit_speed_mps` for `stall_s` (0.5 s), including from the first COMMITTING tick (a start at 0 m/s that never moves);
+  - "collision": reverse wheel speed (either side or the mean < 0) on any COMMITTING tick, including the first; or a sudden drop from moving (previous mean >= 0.5 * `commit_speed_mps` and current mean <= 0.2 * `commit_speed_mps`);
+  - "commit_timeout": D / `commit_speed_mps` x 1.5 + 2 s, at most 16 s;
+  - "lane_blocked": BEV check above;
+  - "corridor_unmeasured" / "corridor_obstacle" / "depth_stale": section 5.7.
+- Lateral error budget for a 1.25 m lane (0.215 m each side): handoff offset 0.08 m + heading error 3 degrees over 2.3 m (handoff_z 1.30 + camera_to_rear 1.0) = 0.08 + 0.120 = 0.200 m. 0.015 m spare. `GatePassConfig.__post_init__` computes `handoff_max_offset_m + tan(heading_abort_deg) * (handoff_z_m + camera_to_rear_m)` and rejects the config when that exceeds `(min_clear_width_m - robot_width_m) / 2`. A 6 degree abort at 1.25 m / 0.82 m fails this check; 3 degrees passes. This is why v1 needs 1.25 m and does not do man gates.
 
 ### 5.7 Safety invariants (every state)
 
 1. The 0.8 m person/animal hard stop (`safety_stop_radius_m`) and `PersonStopHold` stay active and unchanged. Gate pass reads them and never writes them. `main.py` passes `autonomous = mode != "MANUAL"`, so the hold treats GATE_PASS as autonomous with no change. A hold engaged during the pass stays when the mode returns to MANUAL until the sticks are neutral for 0.25 s (existing rule).
-2. The front depth corridor and `ObstacleAvoidanceController.compute_throttle_scale(is_manual=False)` stay active in ALIGNING and COMMITTING, never muted. The netting mute is MANUAL only and stays so. The pass also aborts ("corridor_obstacle") when the corridor distance is below `corridor_abort_m` (1.0) in ALIGNING or COMMITTING.
-   - CAUTION: the corridor ROI is the middle 50 % of rows. At 1.0 m it sees heights of about 0.28-0.71 m only. It is not a full-height guard in the blind zone; the last BEV before the handoff is.
-3. The pass is ended (ABORTED, controller to MANUAL) on the tick any of these is seen, in ALIGNING and COMMITTING, and also in the watch states where it applies:
+2. The front depth corridor and `ObstacleAvoidanceController.compute_throttle_scale(is_manual=False)` stay active in ALIGNING and COMMITTING, never muted. The netting mute is MANUAL only and stays so. The pass also aborts:
+   - `"corridor_unmeasured"` when `corridor_distance_m` is `None`, non-finite, or otherwise rejected, on that tick in ALIGNING or COMMITTING;
+   - `"corridor_obstacle"` when a finite corridor distance is below `corridor_abort_m` (1.0) in ALIGNING or COMMITTING.
+   - CAUTION: the corridor ROI is the middle 50 % of rows. At 1.0 m it sees heights of about 0.28-0.71 m only. It is not a full-height guard in the blind zone; the live BEV in COMMITTING is, for columns still in the FOV.
+3. The pass is ended (ABORTED, controller to MANUAL if it was driving) on the tick any of these is seen, in ALIGNING and COMMITTING, and also in the watch states where it applies. Abort wins over GO.
 
 | Reason | Source (existing code) |
 |---|---|
@@ -264,26 +326,27 @@ Clear means, over the last `person_clear_s` with a fresh detection stream: no st
 | "phone_estop" | `_operator_estop_latched()` |
 | "mode_change" | ch4 FOLLOW_ME edge, gesture, waypoint start, calibration, emergency |
 | "rc_stale" | RC link not live |
-| "depth_stale" | depth age > `obstacle_avoidance.stale_timeout_s` (0.5 s), or no fresh frame for 0.3 s in ALIGNING |
+| "depth_stale" | depth age > `obstacle_avoidance.stale_timeout_s` (0.5 s), or no fresh frame for 0.3 s in ALIGNING, or `analysis is None` in ALIGNING / COMMITTING |
 | "vision_stale" | `_vision_is_stale()` or not `session_seen` |
 | "heading_stale" | heading age > `waypoint_nav.heading_stale_s` (0.5 s), or `_imu_heading_valid_for_odometry()` false |
 | "odometry_stale" | wheel telemetry older than 0.2 s, or RPM unavailable |
 | "charger" | `_charger_inhibit` |
 | "pack_guard" | `_pack_guard_autonomy_block()` not None |
-| "person" | person stop hold active, or a stop-tier detection closer than `person_clear_range_m` or with an unknown range |
+| "person" | person stop hold active, or a stop-tier detection closer than `person_clear_range_m` or with an unknown range; yaw 0 on this tick |
 | "gap_lost", "lane_jump", "gate_track", "not_aligned", "commit_too_long" | 5.5 |
-| "heading_deviation", "stall" | 5.6 |
-| "corridor_obstacle" | invariant 2 |
+| "heading_deviation", "stall", "collision", "lane_blocked" | 5.6 |
+| "corridor_obstacle", "corridor_unmeasured" | invariant 2 |
 | "align_timeout", "commit_timeout", "watch_timeout", "confirm_timeout" | timers |
 | "robot_moved" | 5.2 item 5 |
 | "operator_cancel" | phone CANCEL |
 
 4. Every exit goes to MANUAL through the slew limiter at the MANUAL rates, like the WAYPOINT_NAV exits: this tick's target is the sticks (neutral when untouched). The slew limiter is never bypassed on the exit (`CLAUDE.md`: a held stick would jump to the motors).
-5. GATE_PASS slew rates: the WAYPOINT_NAV rates (140 / 220 bytes per second). `_slew_rates_for_mode` today returns the MANUAL rates for an unknown mode; Phase 2 must add GATE_PASS.
+5. GATE_PASS slew rates: the WAYPOINT_NAV rates (140 / 220 bytes per second). `_slew_rates_for_mode` today returns the MANUAL rates for an unknown mode; Phase 2 must add GATE_PASS via `_is_autonomous_mode()` / an explicit branch.
 6. No reverse output in any state (`v_cmd >= 0`).
 7. The module has no output that can mute, scale, release or bypass any safety layer. Its only outputs are the state, `v_cmd`, `yaw_cmd`, `target_heading_deg`, an exit reason and a status dict.
 8. A start needs a fresh operator request each time. COMPLETE and ABORTED do not restart.
 9. GPS is not used and not required.
+10. Time is an input (`GatePassInput.now`). The module does not call `time.time()` or `time.monotonic()`. Callers pass a monotonic clock.
 
 ### 5.8 Operator UX
 
@@ -294,8 +357,8 @@ Clear means, over the last `person_clear_s` with a fresh detection stream: no st
 
 ## 6. Residual risks for the review
 
-1. A person hidden behind the open leaf, beside the lane, is not seen and is passed at 0.2-1.0 m in the blind zone. The UX rule is "stand behind the robot". A person who steps into the lane in the blind zone is seen only by the corridor (middle heights) and the 0.8 m stop.
-2. Thin wires are not reliably seen (section 3.3). An electric wire across the opening at a height the robot can hit must be taken down by the operator.
+1. A person hidden behind the open leaf, beside the lane, is not seen and is passed at 0.2-1.0 m in the blind zone. The UX rule is "stand behind the robot". A person who steps into the lane in the blind zone is seen only by the corridor (middle heights) and the 0.8 m stop. Columns still in the FOV are now re-checked in COMMITTING; columns that have left the FOV are not.
+2. Thin wires are not reliably seen (section 3.3). An electric wire across the opening at a height the robot can hit must be taken down by the operator. The production height ceiling waits on the robot-height measurement.
 3. Single-frame evidence only (one gate, one light, one day). Dusk, sun into the lens, rain and welded-wire panels are untested.
 4. The pose is assumed fixed after the watch latches it. A bump during ALIGNING changes the true pitch; at creep speed on a farm track this is expected to be small; the ground check (UNKNOWN) and "gap_lost" catch a large one.
 5. Slope change beyond the gate (downhill) lowers obstacles behind the gate in the level frame. The tall leaf and posts are still seen; a low object behind the gate on a downhill may not be.
@@ -308,8 +371,8 @@ Clear means, over the last `person_clear_s` with a fresh detection stream: no st
 | Needs RTK | no | yes | no |
 | Speed | up to 1.61 m/s | cruise 40 bytes | 0.39 m/s (38 bytes) |
 | Person stop + hold | yes | yes | yes |
-| Corridor | yes | yes | yes, plus abort below 1.0 m |
-| Blind travel | pivot search | none | up to `max_commit_distance_m`, heading hold + wheel distance |
+| Corridor | yes | yes | yes, plus abort below 1.0 m and abort if unmeasured |
+| Blind travel | pivot search | none | up to `max_commit_distance_m`, heading hold + wheel distance; BEV still runs on visible columns |
 
 ## 8. Parameters (`GatePassConfig`, Phase 1 defaults)
 
@@ -321,15 +384,19 @@ Clear means, over the last `person_clear_s` with a fresh detection stream: no st
 | `depth_min_mm`, `depth_max_mm` | 350, 6500 | 2.3 |
 | `edge_mask_px` | 8 | 2.3 |
 | `obstacle_min_height_m` | 0.15 | 2.3 |
-| `obstacle_max_height_m` | 1.5 (placeholder until the robot height is measured) | 2.3 |
+| `obstacle_max_height_m` | 1.5 (placeholder; Phase 2 measurement = robot height including GPS plate) | 2.3 |
 | `cell_min_px` | 3 | 2.3 |
 | `cell_min_area_m2` | 2.0e-4 | 2.3 |
 | `camera_height_m` | 0.497 | 2.2 |
+| `camera_x_offset_m` | 0.0 (placeholder, measure) | 2.2 |
+| `robot_width_m` | 0.82 | 5.6 |
 | `max_tilt_deg` | 5.0 | 2.2 |
 | `gravity_tolerance_mss` | 0.5 | 2.2 |
 | `min_valid_frac` | 0.40 | 4 |
 | `min_ground_fit_frac` | 0.70 | 2.6 |
 | `ground_band_m` | 0.06 | 2.6 |
+| `column_min_free_frac` | 0.50 | 4 |
+| `lane_min_valid_frac` | 1.0 | 4 |
 | `gate_search_half_width_m` | 2.0 | 4 |
 | `gate_z_min_m`, `gate_z_max_m` | 1.5, 4.0 | 4 |
 | `gate_smooth_rows` | 7 | 4 |
@@ -356,22 +423,38 @@ Clear means, over the last `person_clear_s` with a fresh detection stream: no st
 | `align_timeout_s` | 20 | 5.5 |
 | `handoff_z_m`, `handoff_min_z_m` | 1.30, 1.00 | 5.5 |
 | `handoff_max_offset_m`, `handoff_max_bearing_deg`, `handoff_max_yaw_rate_dps` | 0.08, 3.0, 3.0 | 5.5 |
+| `handoff_polls` | 3 | 5.5 |
 | `camera_to_rear_m` | 1.0 (placeholder, measure) | 5.5 |
 | `clear_past_m` | 0.5 | 5.5 |
 | `max_commit_distance_m` | 5.5 | 5.5 |
-| `heading_deviation_deg` | 6.0 | 5.6 |
+| `heading_abort_deg` | 3.0 | 5.6 |
 | `stall_ratio`, `stall_s` | 0.30, 0.5 | 5.6 |
-| `commit_speed_mps` (for the time cap) | 0.39 | 5.6 |
+| `commit_speed_mps` | 0.39 | 5.6 |
+| `collision_moving_ratio` | 0.50 | 5.6 |
+| `collision_drop_ratio` | 0.20 | 5.6 |
 | `commit_timeout_max_s` | 16 | 5.6 |
 | `corridor_abort_m` | 1.0 | 5.7 |
 | `odometry_max_age_s` | 0.2 | 5.7 |
+| `depth_stale_s` | 0.5 | 5.7 |
+| `align_fresh_frame_s` | 0.3 | 5.7 |
+| `heading_stale_s` | 0.5 | 5.7 |
 | `moved_distance_m`, `moved_heading_deg` | 0.05, 2.0 | 5.2 |
+| `sticks_neutral_required_s` | 0.5 | 5.2 |
 
-`GatePassConfig.__post_init__` rejects: cell <= 0; min height >= max height; `min_clear_width_m` < robot width + 0.2; `handoff_z_m` <= `handoff_min_z_m`; `creep_v_cmd` outside (0, 0.4]; `max_commit_distance_m` > 6.0; any negative time.
+`GatePassConfig.__post_init__` rejects: cell <= 0; min height >= max height; `min_clear_width_m` < robot width + 0.2; `handoff_z_m` <= `handoff_min_z_m`; `creep_v_cmd` outside (0, 0.4]; `max_commit_distance_m` > 6.0; any negative time; `heading_abort_deg` <= 0; and the geometric clearance budget:
+
+```
+half_clear = (min_clear_width_m - robot_width_m) / 2
+travel = handoff_z_m + camera_to_rear_m
+drift = handoff_max_offset_m + tan(radians(heading_abort_deg)) * travel
+reject if drift > half_clear
+```
+
+A default config (3.0 deg, 1.25 m, 0.82 m) passes. The same config with `heading_abort_deg=6.0` raises.
 
 ## 9. Phase 1 contract (implementation target)
 
-Three new files. Nothing else changes. stdlib + NumPy only; no import from `pi_app.hardware`, `config`, `depthai`, threading or time. Time is an input.
+Three new files. Nothing else changes. stdlib + NumPy only; no import from `pi_app.hardware`, `config`, `depthai`, threading or `time`. Time is an input.
 
 ### 9.1 `pi_app/control/gate_pass.py`
 
@@ -382,7 +465,10 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence
 import numpy as np
 
-class GapStatus(str, enum.Enum):
+class BevCell(enum.IntEnum):
+    UNKNOWN = 0; FREE = 1; OCCUPIED = 2
+
+class GateVerdict(str, enum.Enum):
     UNKNOWN = "UNKNOWN"; CLOSED = "CLOSED"; PARTIAL = "PARTIAL"; OPEN = "OPEN"
 
 class GatePassState(str, enum.Enum):
@@ -390,8 +476,12 @@ class GatePassState(str, enum.Enum):
     CONFIRM_OPEN = "CONFIRM_OPEN"; ALIGNING = "ALIGNING"; COMMITTING = "COMMITTING"
     COMPLETE = "COMPLETE"; ABORTED = "ABORTED"
 
+class GatePassRequest(str, enum.Enum):
+    WATCH = "watch"; ALREADY_OPEN = "already_open"; GO = "go"; CANCEL = "cancel"
+
 @dataclass(frozen=True)
 class GatePassConfig: ...            # every row of section 8, same names and defaults
+    def __post_init__(self) -> None: ...  # includes the geometric heading-abort budget
 
 @dataclass(frozen=True)
 class CameraPose:
@@ -408,7 +498,8 @@ def camera_pose_from_gravity(accel_mean_mss: Optional[Sequence[float]],
 
 @dataclass(frozen=True)
 class BevGrid:
-    occupied: np.ndarray       # bool (nz, nx), row 0 = z_min
+    cells: np.ndarray          # uint8 (nz, nx), BevCell; row 0 = z_min
+    occupied: np.ndarray       # bool (nz, nx), convenience view of cells == OCCUPIED
     count: np.ndarray          # int32 (nz, nx)
     area_m2: np.ndarray        # float32 (nz, nx)
     cell_m: float; x_min_m: float; z_min_m: float; nx: int; nz: int
@@ -422,30 +513,33 @@ def build_bev(depth_mm: np.ndarray, intrinsics: Sequence[float],
               pose: CameraPose, cfg: GatePassConfig) -> BevGrid: ...
 
 @dataclass(frozen=True)
-class GapAnalysis:
-    status: GapStatus
-    reason: str                       # "ok" | "low_valid" | "tilt" | "ground_mismatch" | "no_gate_plane" | "too_far" | "too_narrow" | "bearing" | "closed"
-    z_gate_m: Optional[float]
+class GateAnalysis:
+    status: GateVerdict
+    blocked_reason: str              # "ok" | "low_valid" | "tilt" | "ground_mismatch" | "no_gate_plane" | "too_far" | "too_narrow" | "bearing" | "closed" | "unknown_hole"
+    gate_z_m: Optional[float]
     barrier_score: int
     barrier_x_min_m: Optional[float]
     barrier_x_max_m: Optional[float]
-    clear_width_m: float              # chosen lane, else widest run, else 0.0
+    clear_width_m: float             # chosen lane, else widest run, else 0.0
     x_left_m: Optional[float]
     x_right_m: Optional[float]
-    x_center_m: Optional[float]
+    center_x_m: Optional[float]
     bearing_deg: Optional[float]
     free_runs: tuple[tuple[float, float], ...]
     look_ahead_z_m: Optional[float]
+    lane_valid_frac: Optional[float] # FREE cells / cells in the chosen lane rectangle
+    column_valid_frac: Optional[np.ndarray]  # (nx,) FREE-cell fraction per column over the look-ahead
 
 def analyze_gate_bev(bev: BevGrid, cfg: GatePassConfig,
-                     extra_blockers: Optional[np.ndarray] = None) -> GapAnalysis: ...
+                     extra_blockers: Optional[np.ndarray] = None,
+                     committed_distance_m: Optional[float] = None) -> GateAnalysis: ...
 
 class GapDebouncer:
     def __init__(self, cfg: GatePassConfig) -> None: ...
     def reset(self) -> None: ...
-    def update(self, analysis: GapAnalysis, frame_ts: float, now: float) -> None: ...
+    def update(self, analysis: GateAnalysis, frame_ts: float, now: float) -> None: ...
     seen_closed: bool                 # latched until reset
-    closed_ref: Optional[GapAnalysis] # the analysis that completed SEEN_CLOSED
+    closed_ref: Optional[GateAnalysis] # the analysis that completed SEEN_CLOSED
     open_and_clear: bool              # true only on the current streak
     open_streak: int; non_open_streak: int
 
@@ -455,9 +549,9 @@ class StopTierDet:
     range_m: Optional[float]          # None = unknown
 
 @dataclass(frozen=True)
-class GatePassInputs:
+class GatePassInput:
     now: float
-    request: Optional[str]            # "watch" | "already_open" | "go" | "cancel" | None
+    request: Optional[GatePassRequest]
     armed: bool
     rc_live: bool
     sticks_neutral: bool              # within the auto-disarm deadband
@@ -468,7 +562,7 @@ class GatePassInputs:
     pack_guard_block: bool
     depth_age_s: float
     frame_ts: Optional[float]         # timestamp of the frame `analysis` came from
-    analysis: Optional[GapAnalysis]
+    analysis: Optional[GateAnalysis]
     vision_fresh: bool                # detection stream fresh and session_seen
     stop_tier: tuple[StopTierDet, ...]
     person_hold_active: bool
@@ -479,7 +573,7 @@ class GatePassInputs:
     left_mps: Optional[float]         # measured, wheel_ground_scale applied
     right_mps: Optional[float]
     wheel_age_s: float
-    commanded_mps: float              # last emitted forward speed, for the stall check
+    commanded_mps: float              # telemetry only; stall/collision ignore it
     corridor_distance_m: Optional[float]
     in_calibration: bool
 
@@ -496,9 +590,9 @@ class GatePassOutput:
     refused: Optional[str]            # a request refused this tick, with the reason
     status: dict                      # JSON-safe, for SSE / UI (section 5.8)
 
-class GatePassStateMachine:
+class GatePassController:
     def __init__(self, cfg: GatePassConfig) -> None: ...
-    def update(self, inp: GatePassInputs) -> GatePassOutput: ...
+    def update(self, inp: GatePassInput) -> GatePassOutput: ...
     def snapshot(self) -> dict: ...
     @property
     def state(self) -> GatePassState: ...
@@ -508,12 +602,12 @@ Invariants (each has a test):
 - I1 `0 <= v_cmd <= cfg.creep_v_cmd`; `|yaw_cmd| <= cfg.pivot_yaw_max`; all finite.
 - I2 `drive` False implies `v_cmd == 0` and `yaw_cmd == 0`.
 - I3 `drive` True only in ALIGNING or COMMITTING.
-- I4 An abort condition true on a tick gives that tick `drive` False, state ABORTED, `exit_to_manual` True when it was driving. No one-tick lag.
-- I5 ALIGNING is entered only from WATCHING_OPEN (debouncer `seen_closed` true in the same session, same-gate rule met) or from CONFIRM_OPEN on a "go" request. Never from IDLE, COMPLETE or ABORTED.
+- I4 An abort condition true on a tick gives that tick `drive` False, state ABORTED, `exit_to_manual` True when it was driving. No one-tick lag. GO on the same tick does not win.
+- I5 ALIGNING is entered only from WATCHING_OPEN (debouncer `seen_closed` true in the same session, same-gate rule met) or from CONFIRM_OPEN on a "go" request. Never from IDLE, COMPLETE or ABORTED. A single-step GO without seen-closed is refused.
 - I6 COMPLETE and ABORTED go to IDLE on the next tick; leaving IDLE needs a new request, and every request is checked against the start gates.
 - I7 Distance in COMMITTING never exceeds `min(D, max_commit_distance_m)` by more than one tick of travel at the measured speed; D > cap aborts at the handoff.
 - I8 Deterministic: the same input sequence gives the same outputs. No wall clock, no randomness, no globals.
-- I9 `build_bev` and `analyze_gate_bev` do not modify their inputs; an all-zero, all-65535 or empty frame gives UNKNOWN, never an exception and never OPEN.
+- I9 `build_bev` and `analyze_gate_bev` do not modify their inputs; an all-zero, all-65535 or empty frame gives UNKNOWN, never an exception and never OPEN. A zeroed 1.25 m rectangle over an opening, or `< 0.35 m` depths there, is never OPEN.
 - I10 A depth frame with a different shape than the cached intrinsics is accepted (the column/row vectors are rebuilt).
 - I11 Non-finite or missing inputs (None heading, NaN speed) are treated as stale, which aborts in a driving state and refuses a start.
 
@@ -522,58 +616,84 @@ Invariants (each has a test):
 ```
 python3 tools/replay_gate_snapshots.py FILE.npz [FILE.npz ...]
     [--expect closed|partial|open ...]   # one per file, in order; exit 1 on a mismatch
-    [--ascii]                            # BEV map at 0.1 m (# occupied, . free, ' ' not visible)
-    [--bench N]                          # median and p95 of N runs of build_bev + analyze (default 50)
-    [--dropout P --seeds K]              # P of the valid pixels set to 0, K seeded runs; reports min/max width and any verdict change
+    [--max-height-m M]                   # override obstacle_max_height_m (1.0 and 1.5)
+    [--pitch-deg D]                      # pitch the fallback pose about camera x
+    [--dropout P --seeds K]              # P of the valid pixels set to 0, K seeded runs
+    [--stress-holes]                     # zero a 1.25 m rectangle over the opening, and
+                                         # separately write <0.35 m there; fail if either is OPEN
+    [--ascii]                            # always-on compact BEV: # OCCUPIED, . FREE, ? UNKNOWN
+    [--bench N]                          # median and p95 of N runs of build_bev + analyze
     [--set name=value ...]               # override GatePassConfig fields (sweeps)
     [--json]                             # one JSON object per file
 ```
 
 - Loads with `np.load(path, allow_pickle=False)`. Keys: `depth` (uint16 2D), `meta` (JSON string with `intrinsics` [fx, fy, cx, cy]); optional `accel_mss` [ax, ay, az] in `meta` gives the gravity pose, otherwise the fallback.
-- Prints per file: valid_frac, ground_fit_frac, pose source and tilt, occupied cells, z_gate, barrier score, barrier x-extent, every free run, the chosen lane, status and reason, and timing.
-- Read-only. No hardware import. Runs on the Mac and on the Pi.
+- Prints per file: verdict, clear width, center offset, gate depth, per-lane valid %, `valid_frac`, `ground_fit_frac`, pose source and tilt, occupied cells, barrier score, every free run, blocked reason, build/analyze timing (ms), and a compact ASCII top-down BEV (`#` OCCUPIED, `.` FREE, `?` UNKNOWN).
+- `--stress-holes` locates the opening from the un-punched analysis (chosen lane if present, else 1.25 m about x=0 at `gate_z_m`) and asserts both punched frames are not OPEN.
+- Read-only. No hardware import. Runs on the Mac and on the Pi. Does not import `config`, `depthai` or `pi_app.hardware`.
 
 ### 9.3 `pi_app/tests/test_gate_pass.py` (pytest)
 
 Synthetic scenes come from a small ray-caster in the test file: given intrinsics (this unit's), a `CameraPose` and a list of boxes (x0, x1, z0, z1, h0, h1), it renders the ground plane and the boxes into a uint16 depth frame (nearest hit per pixel; sky = 0). Gate parts: two posts 0.1 m wide, 1.5 m tall; a leaf of 6 rails 0.04 m high from 0.2 to 1.27 m; a closed leaf spans the posts; an open leaf is a set of short boxes along a line from the hinge.
 
 Tests:
-1. Projection: a single wall at z = 3.0 m across the frame lands in grid rows 3.0 +/- 0.05 m; a post at x = +1.0 m lands in column x 1.0 +/- 0.05 m; cx is not assumed to be W/2.
-2. Height slice: a box 0-0.12 m tall is not occupied; 0.15-0.4 m is; a box entirely above `obstacle_max_height_m` is not.
-3. Area rule: 18 px at 0.4 m (sky speckle) is not occupied; 6 px at 3.0 m is; 4 px at 3.0 m is not.
-4. Edge mask: a column of pixels at u < 8 is ignored.
-5. Pose: `camera_pose_from_gravity((0, -9.81, 0))` is level; a 3 degree pitch rotates a rendered scene back to the same grid (+/- 1 cell); |a| = 8.0 gives the fallback; 7 degrees tilt gives UNKNOWN "tilt".
-6. Ground check: a frame rendered 0.15 m too high (wrong camera height) gives UNKNOWN "ground_mismatch".
-7. Classification on synthetic gates: closed -> CLOSED; a 0.6 m gap -> PARTIAL "too_narrow"; a 1.5 m gap -> OPEN with the width within 0.10 m below the truth and never above; an open leaf that swings into the lane 1.5 m behind the gate plane -> PARTIAL; a post 1.9 m behind the gate plane in the lane -> PARTIAL; the same post 2.3 m behind -> OPEN (outside the look-ahead).
-8. Visibility: a 1.5 m gap at x = 2.0 m (partly outside the FOV at the gate depth) is not OPEN; a lane with bearing 25 degrees is PARTIAL "bearing".
-9. Quantisation: reported `clear_width_m` <= true width for 50 random gap positions and widths.
-10. `extra_blockers` turns an OPEN lane into PARTIAL.
-11. Robustness: all-zero, all-65535, 1x1 and NaN-free random frames give UNKNOWN or a valid analysis, never an exception, never OPEN on all-zero.
-12. Debouncer: 7 CLOSED + 1 PARTIAL + 7 CLOSED does not latch SEEN_CLOSED; 8 in a row does; a repeated frame_ts does not count; 14 OPEN then 1 UNKNOWN resets the open streak; a 0.3 m x_center wobble blocks OPEN_AND_CLEAR.
-13. State machine, happy path watch: IDLE -watch-> WATCHING_CLOSED -> (8 CLOSED) WATCHING_OPEN -> (15 OPEN, clear 2 s) ALIGNING -> (z_gate falling with odometry) COMMITTING -> (distance D) COMPLETE -> IDLE; `enter_gate_pass_mode` and `exit_to_manual` each true on exactly one tick.
-14. Already-open: "go" before OPEN_AND_CLEAR is refused; "go" after 15 s is refused (ABORTED "confirm_timeout"); "go" in IDLE is refused; a valid "go" enters ALIGNING.
-15. Never auto-start without seen-closed: a watch that sees only OPEN never enters ALIGNING.
-16. Same gate: OPEN with z_gate 1.0 m nearer than the closed reference, or a lane outside the closed barrier extent, does not start.
-17. Person: a stop-tier detection at 7.9 m or with range None blocks the start and resets the 2 s clear timer; at 8.1 m it does not; a detection in ALIGNING or COMMITTING aborts "person"; `person_hold_active` aborts.
-18. One test per abort reason in section 5.7 table, in ALIGNING and in COMMITTING: the tick it appears gives ABORTED, `drive` False, `exit_to_manual` True, and the reason string.
-19. Start gates: each start gate failing alone refuses "watch" and "already_open" with its reason.
-20. Handoff: not centred at z_gate 0.99 m aborts "not_aligned"; D > 5.5 m aborts "commit_too_long" with no COMMITTING tick.
-21. COMMITTING: distance from wheel speeds stops at D; reverse wheel speed does not add distance; stalled wheels for 0.5 s abort "stall"; heading 6.1 degrees off aborts; the time cap aborts.
-22. Invariants I1-I3 and I8 checked on every output of a 2,000-tick randomised input sequence (seeded).
-23. Snapshot regression: if `docs/data/gate_snapshots/*.npz` exist, the three files give CLOSED, PARTIAL and OPEN at the defaults (skipped when absent, with the reason printed).
-24. Import hygiene: importing `pi_app.control.gate_pass` does not import `depthai`, `pi_app.hardware` or `config` (check `sys.modules`).
+1. `GatePassConfig.__post_init__`: default config (3 deg, 1.25 m) is accepted; `heading_abort_deg=6.0` with 1.25 m / 0.82 m raises; 3 deg passes. Negative times, `creep_v_cmd` 0, min_clear too tight, also raise.
+2. Projection: a single wall at z = 3.0 m across the frame lands in grid rows 3.0 +/- 0.05 m; a post at x = +1.0 m lands in column x 1.0 +/- 0.05 m; cx is not assumed to be W/2. `camera_x_offset_m=0.20` shifts that post by 0.20 m.
+3. Height slice: a box 0-0.12 m tall is not occupied; 0.15-0.4 m is; a box entirely above `obstacle_max_height_m` is not. Ground floor stays 0.15 m.
+4. Area rule: 18 px at 0.4 m (sky speckle) is not occupied; 6 px at 3.0 m is; 4 px at 3.0 m is not.
+5. Edge mask: a column of pixels at u < 8 is ignored. A left post whose image column sits near `edge_mask_px` is not required to occupy (the mask may eat it); the test pins that u < 8 never occupies.
+6. Pose: `camera_pose_from_gravity((0, -9.81, 0))` is level; a 3 degree pitch rotates a rendered scene back to the same grid (+/- 1 cell); |a| = 8.0 gives the fallback; 7 degrees tilt gives UNKNOWN "tilt".
+7. Ground check: a frame rendered 0.15 m too high (wrong camera height) gives UNKNOWN "ground_mismatch".
+8. Three-state holes: zero a 1.25 m rectangle over a synthetic OPEN opening -> not OPEN; write `< 0.35 m` in that rectangle -> not OPEN; all-zero frame -> UNKNOWN, never OPEN.
+9. Classification on synthetic gates: closed -> CLOSED; a 0.6 m gap -> PARTIAL "too_narrow"; a 1.5 m gap -> OPEN with the width within 0.10 m below the truth and never above; an open leaf that swings into the lane 1.5 m behind the gate plane -> PARTIAL; a post 1.9 m behind the gate plane in the lane -> PARTIAL; the same post 2.3 m behind -> OPEN (outside the look-ahead). Tall grass below 0.15 m and sky noise above the ceiling do not occupy.
+10. Visibility: a 1.5 m gap at x = 2.0 m (partly outside the FOV at the gate depth) is not OPEN; a lane with bearing 25 degrees is PARTIAL "bearing".
+11. Quantisation: reported `clear_width_m` <= true width for 50 random gap positions and widths.
+12. `extra_blockers` turns an OPEN lane into PARTIAL.
+13. Robustness: all-zero, all-65535, 1x1 and NaN-free random frames give UNKNOWN or a valid analysis, never an exception, never OPEN on all-zero.
+14. Debouncer: 7 CLOSED + 1 PARTIAL + 7 CLOSED does not latch SEEN_CLOSED; 8 in a row does; a repeated frame_ts does not count; 14 OPEN then 1 UNKNOWN resets the open streak; a 0.3 m center wobble blocks OPEN_AND_CLEAR.
+15. State machine, happy path watch: IDLE -watch-> WATCHING_CLOSED -> (8 CLOSED) WATCHING_OPEN -> (15 OPEN, clear 2 s) ALIGNING -> (z_gate falling with odometry, 3 handoff polls) COMMITTING -> (distance D) COMPLETE -> IDLE; `enter_gate_pass_mode` and `exit_to_manual` each true on exactly one tick.
+16. Already-open: "go" before OPEN_AND_CLEAR is refused; "go" after 15 s is refused (ABORTED "confirm_timeout"); "go" in IDLE is refused; a valid two-step GO enters ALIGNING. A single-step GO when the gate was never seen closed is refused.
+17. Never auto-start without seen-closed: a watch that sees only OPEN never enters ALIGNING.
+18. Same gate: OPEN with z_gate 1.0 m nearer than the closed reference, or a lane outside the closed barrier extent, does not start.
+19. Person: a stop-tier detection at 7.9 m or with range None blocks the start and resets the 2 s clear timer; at 8.1 m it does not; a detection in ALIGNING or COMMITTING aborts "person" and that tick has `yaw_cmd==0`; `person_hold_active` aborts. `vision_fresh=False` with `stop_tier=()` never starts or holds the clear timer.
+20. One test per abort reason in section 5.7 table, in ALIGNING and in COMMITTING: the tick it appears gives ABORTED, `drive` False, `exit_to_manual` True, and the reason string. Includes `corridor_unmeasured` on `None` and on `inf`, `depth_stale` on `analysis is None`, RC override / disarm / E-STOP, heading abort > 3°, distance cap and time cap.
+21. Handoff: not centred at z_gate 0.99 m aborts "not_aligned"; D > 5.5 m aborts "commit_too_long" with no COMMITTING tick; one poll at the handoff gate does not commit, three consecutive do.
+22. COMMITTING: distance from wheel speeds stops at D; reverse wheel speed aborts "collision" on the first tick too; stalled wheels for 0.5 s against `commit_speed_mps` abort "stall"; a sudden drop from ~`commit_speed_mps` to ~0 aborts "collision"; heading 3.1 degrees off aborts; the time cap aborts; a still-visible committed-lane column turning OCCUPIED or UNKNOWN aborts "lane_blocked" the same tick.
+23. Abort beats simultaneous GO: CONFIRM_OPEN with GO and phone E-STOP on the same tick is ABORTED, `drive=False`.
+24. Invariants I1-I3 and I8 checked on every output of a 2,000-tick randomised input sequence (seeded).
+25. Snapshot regression: if `docs/data/gate_snapshots/*.npz` exist, the three files give CLOSED, PARTIAL and OPEN at the defaults (skipped when absent, with the reason printed).
+26. Import hygiene: importing `pi_app.control.gate_pass` does not import `depthai`, `pi_app.hardware` or `config` (check `sys.modules`).
 
-Pass criteria for Phase 1: all tests pass with `python3 -m pytest pi_app/tests -q` (whole suite, nothing else changed), the replay tool reports the numbers listed as NOT measured in section 3.3, and Grok's adversarial review of the code finds no open safety defect.
+Pass criteria for Phase 1: `python3 -m pytest pi_app/tests/test_gate_pass.py -q` is 100 % green, the replay tool reports the numbers listed as NOT measured in section 3.3 (including `--stress-holes` and `--max-height-m 1.0`), and Grok's adversarial review of the code finds no open safety defect. Phase 2 is not started until that review and Kevin's answers in section 11.
 
 ## 10. Phase 2 checklist (NOT to be built until Phase 1 and its review pass; Kevin's go)
 
-1. Config: add `GatePassConfig` to `config.py` with `enabled = False`; map it to the module's dataclass. Measure and set `obstacle_max_height_m` (robot height with the GPS plate and any mast) and `camera_to_rear_m`.
-2. Vision thread: `OakDepthReader.set_gate_pass_wanted()`; when wanted, `build_bev` + `analyze_gate_bev` after each depth poll; publish `(analysis, frame_ts)` under the lock; latch the gravity pose from the stationary accelerometer mean. Log the latency each minute.
-3. Controller:
-   - new mode string `GATE_PASS`; a helper `_is_autonomous_mode()` used everywhere the code now lists FOLLOW_ME and WAYPOINT_NAV: the phone E-STOP exit, the pack-guard exit, the vision-stale exit, `_slew_rates_for_mode`, the hold's `autonomous` flag, `_detections_floor_reason`. A test lists every `"WAYPOINT_NAV"` literal in `pi_app/` and fails when a new one has no GATE_PASS decision.
-   - feed `GatePassInputs` each tick before the command is computed; on `enter_gate_pass_mode` set the mode; on `exit_to_manual` set MANUAL with the exit reason in telemetry, like `waypoint_nav_exit_reason`;
-   - command: `mix_to_bytes(v_cmd, yaw_cmd)` as WAYPOINT_NAV; in COMMITTING `set_target_heading(target_heading_deg)` once at the handoff; then the IMU correction, the obstacle scaling, charger, disarm, pack limit and the slew limiter, unchanged and in the same order.
-   - the person stop, the corridor and the 0.8 m stop are not touched (diff review checks this).
+Do not touch `pi_app/control/controller.py`, `pi_app/hardware/oak_depth.py` or `config.py` in Phase 1.
+
+1. Config: add `GatePassConfig` to `config.py` with `enabled = False`; map it to the module's dataclass. Measure and set `obstacle_max_height_m` (robot height with the GPS plate and any mast) and `camera_to_rear_m` and `camera_x_offset_m`. Do not ship the 1.5 m placeholder as if it were measured.
+2. Vision thread: `OakDepthReader.set_gate_pass_wanted()`; when wanted, `build_bev` + `analyze_gate_bev` after each depth poll, **including the whole of COMMITTING**; publish `(analysis, frame_ts)` under the lock; latch the gravity pose from the stationary accelerometer mean. Log the latency each minute.
+3. Controller — introduce `_is_autonomous_mode()` and use it everywhere the code now lists FOLLOW_ME and WAYPOINT_NAV as the autonomous set. GATE_PASS is autonomous. The helper is `return self._mode in ("FOLLOW_ME", "WAYPOINT_NAV", "GATE_PASS")`. Wiring checklist (every row is a code site, not a comment):
+
+   | Site | Today | Phase 2 |
+   |---|---|---|
+   | `_leave_autonomy_on_operator_estop` | `self._mode not in ("FOLLOW_ME", "WAYPOINT_NAV")` | `_is_autonomous_mode()`; phone E-STOP ends GATE_PASS on that tick |
+   | `_leave_autonomy_if_pack_guarded` | same set | pack guard ends GATE_PASS on that tick |
+   | `process()` command routing | `if WAYPOINT_NAV ... elif FOLLOW_ME ... else RC/phone` | `elif GATE_PASS:` feeds `GatePassController.update`, `mix_to_bytes(v_cmd, yaw_cmd)` |
+   | `_slew_rates_for_mode` | unknown mode → MANUAL rates | GATE_PASS uses the WAYPOINT_NAV rates (140 / 220 B/s) |
+   | vision-stale exit | FOLLOW_ME has `_leave_follow_me_if_vision_stale`; WAYPOINT_NAV has `_leave_waypoint_nav_if_unsafe` | GATE_PASS aborts `"vision_stale"` on that tick (module already does; controller must not keep commanding) |
+   | disarm | WAYPOINT_NAV dropped when `not is_armed`; FOLLOW_ME via safety events | GATE_PASS dropped on disarm on that tick |
+   | IMU heading hold | WAYPOINT_NAV ALIGN is visual; DRIVE holds heading | suppress IMU correction during ALIGNING (visual yaw only); set `set_target_heading` once at COMMITTING handoff and hold; never re-capture every tick |
+   | `main.py` person-hold `autonomous=` | `mode != "MANUAL"` | already true for GATE_PASS; do not change it to an explicit two-mode list |
+   | `_detections_floor_reason` | comments name FOLLOW_ME / WAYPOINT_NAV | GATE_PASS is autonomous: stale detections cap forward at 0 |
+   | phone override bytes | ignored in FOLLOW_ME / WAYPOINT_NAV | ignored in GATE_PASS too |
+
+   Grep test (required): list every `"WAYPOINT_NAV"` and `"FOLLOW_ME"` literal in `pi_app/` (controller, main, web). Fail when a new autonomous decision has no GATE_PASS / `_is_autonomous_mode()` branch. The test is the checklist, not a comment in this doc.
+
+   Other controller work:
+   - feed `GatePassInput` each tick before the command is computed; on `enter_gate_pass_mode` set the mode; on `exit_to_manual` set MANUAL with the exit reason in telemetry, like `waypoint_nav_exit_reason`;
+   - command: `mix_to_bytes(v_cmd, yaw_cmd)` as WAYPOINT_NAV; in COMMITTING `set_target_heading(target_heading_deg)` once at the handoff; then the IMU correction (COMMITTING only), the obstacle scaling, charger, disarm, pack limit and the slew limiter, unchanged and in the same order;
+   - the person stop, the corridor and the 0.8 m stop are not touched (diff review checks this);
+   - pass `vision_fresh` as the real freshness flag; never synthesise `stop_tier=()` on stale to satisfy person-clear.
 4. Web: `POST /api/gate_pass` (`watch`, `already_open`, `go`, `cancel`) under the existing control-route peer rule (local and tailnet only); `gate_pass` in SSE telemetry; the MORE panel buttons and status line.
 5. Logging: one JSON event per state change with the analysis; the depth frame at SEEN_CLOSED, at the start and at the handoff saved as `.npz` in the same format as the snapshots (for replay).
 6. Stand test (wheels off the ground; ask Kevin whether the wheels are blocked before any test that can spin them): gravity tilt vs ground fit within 1.5 degrees; Pi latency within 5 ms; each abort reason forced once (stick, disarm, phone E-STOP, ch4, unplug the OAK, charger, cancel) and the wheels go to neutral through the slew ramp; no motion in the watch states.
@@ -583,12 +703,12 @@ Pass criteria for Phase 1: all tests pass with `python3 -m pytest pi_app/tests -
 
 ## 11. Open items for Kevin
 
-1. Robot height with the GPS plate (and the planned handlebar mount): sets `obstacle_max_height_m`. It decides whether the 1.2 m line in the open snapshot blocks (OPEN 1.35 m at a max height of 1.5; OPEN 2.20 m at 1.0).
+1. Robot height with the GPS plate (and the planned handlebar mount): sets `obstacle_max_height_m`. It decides whether the 1.2 m line in the open snapshot blocks (OPEN 1.35 m at a max height of 1.5; OPEN 2.20 m at 1.0). Phase 2 does not pick a production ceiling without this number.
 2. Is there a wire across that gateway at about 1.2 m (post to post, above the top rail)? If it is an electric wire, it must be down before a pass.
-3. Camera to the rear of the body, along the robot (for the commit distance), and any lateral offset of the camera from the centre line.
+3. Camera to the rear of the body, along the robot (for the commit distance), and any lateral offset of the camera from the centre line (`camera_x_offset_m`).
 4. Accept the "stand behind the robot" rule and the 8 m person/animal clear range (a goat in the near field blocks the start)?
 5. Accept the automatic start after seen-closed (watch mode) without a deadman, as chosen? Alternative: the phone shows GO when the gate is open, and the pass runs only while GO is held.
 
 ## Appendix: probe method (2026-12-12)
 
-All numbers in section 3 come from NumPy probes run on Kevin's Mac against the three `.npz` files, read-only. Back-projection as in 2.2 with the fallback pose; the grid, the area rule and the gap finder as in 2.3 and 4, with the z_gate search to 4.5 m (4.0 in the spec; all three snapshots found z_gate between 3.08 and 3.18 m, so the result is the same). Ground plane: RANSAC (200 iterations on 4,000 sampled points, 3 cm threshold) over pixels below row cy + 40 at 0.5-3.0 m, then a least-squares refit on all inliers. The replay tool replaces these probes and must reproduce the section 3.3 baseline table within one cell (0.05 m).
+All numbers in section 3 come from NumPy probes run on Kevin's Mac against the three `.npz` files, read-only. Back-projection as in 2.2 with the fallback pose; the grid, the area rule and the gap finder as in 2.3 and 4, with the z_gate search to 4.5 m (4.0 in the spec; all three snapshots found z_gate between 3.08 and 3.18 m, so the result is the same). Ground plane: RANSAC (200 iterations on 4,000 sampled points, 3 cm threshold) over pixels below row cy + 40 at 0.5-3.0 m, then a least-squares refit on all inliers. The replay tool replaces these probes and must reproduce the section 3.3 class separation (CLOSED / PARTIAL / OPEN) within one cell (0.05 m) at the 1.5 m ceiling, and must not report OPEN under `--stress-holes`.
