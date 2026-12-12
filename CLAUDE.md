@@ -38,6 +38,7 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 - The IMU-stall watchdog is not verified on a real stall. The new Arduino RC sketch is not flashed yet (flash only with `wall-e` stopped and Kevin's word).
 
 ## Do not (each has cost a drive or nearly hurt someone)
+- `gps_heading_align.displacement_lock_enabled` stays False. On 2026-12-12 15:39:17 the 0.8 m displacement lock froze a -102.3° offset (57.3° off) after a reverse and turn; 6-epoch Doppler COG is the default lock. Do not turn the displacement path back on without Kevin's word.
 - IMU sign: if steering turns the wrong way, fix the sign at the reader and re-chalk. Never add a second inversion downstream (two compensating inversions made the D-term anti-damping, fixed 2026-09-19).
 - `OakDetectionConfig.camera_fps = 15.0` is load-bearing. Never remove it without re-measuring `oak.det_latency_s` (latency was 0.80 s at 8 fps, 2026-09-20).
 - Arms-up twitch latch (`POST /api/arms_up/twitch_test`): do not reuse it for the continuous back-up feature; that needs its own latch and its own independent safety review by a second model (Grok) (2026-09-22).
@@ -60,6 +61,7 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 - Accepted residual risk: with the transmitter switched off, the receiver failsafe reads like switch-off on ch3, so the robot re-arms when the transmitter comes back with the switch up.
 
 ## Incidents (details in `docs/known-issues-history.md`)
+- 2026-12-12: GPS displacement heading lock froze -102.3° (57.3° off) after a reverse and turn; COG verifier corrected 5 min later. Displacement lock now off by default.
 - 2026-09-20: FOLLOW_ME near-run-over; identity gates now never hide a closer range from the speed command.
 - 2026-09-25: CAM_A stall; stale detections drove FOLLOW_ME in a left circle for 44 s.
 - 2026-09-25: I2C bus 1 lock-up, GPS and UPS dark for 17 h (`docs/i2c_bus_guard.md`).

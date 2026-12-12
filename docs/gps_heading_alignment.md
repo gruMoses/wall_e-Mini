@@ -14,17 +14,22 @@ maintains this offset for consumers (waypoint nav, straight-drive heading hold).
 
 ## When the offset locks
 
+The default lock path is the 6-epoch Doppler COG lock in `update_cog()`
+(see "Per-epoch course-over-ground lock" below). The displacement gates
+in this table apply only when `displacement_lock_enabled` is True.
+
 All gates must pass on **distinct GPS samples** (deduped by `GpsReading.timestamp`):
 
 | Gate | Default (`config.gps_heading_align`) | Meaning |
 |------|--------------------------------------|---------|
 | `enabled` | `True` | Feature on |
+| `displacement_lock_enabled` | `False` | Legacy 0.8 m displacement lock (`update()`). Off since 2026-12-12; see below |
 | `min_fix_quality` | `4` | **RTK fixed only** (not float/GPS/DGPS) |
-| `min_distance_m` | `0.8` | Displacement in rolling window |
-| `min_speed_mps` | `0.12` | COG speed from GPS sample timestamps |
-| `history_seconds` | `8.0` | Rolling GPS window |
+| `min_distance_m` | `0.8` | Displacement in rolling window (used only if displacement lock is on) |
+| `min_speed_mps` | `0.12` | COG speed from GPS sample timestamps (displacement path) |
+| `history_seconds` | `8.0` | Rolling GPS window (displacement path) |
 | manual forward-straight intent | required | Both RC tracks must command forward; equal reverse never qualifies |
-| `max_lock_yaw_rate_dps` | `3.0` | Curved/turning motion clears lock history |
+| `max_lock_yaw_rate_dps` | `3.0` | Curved/turning motion clears lock history (displacement path) |
 
 Fix quality in this codebase (`rtk_gps.py`): `0=none`, `1=GPS`, `2=DGPS`,
 `4=RTK fixed`, `5=RTK float`.
@@ -119,8 +124,9 @@ Dashboard heading card shows `raw° → corrected°` when locked.
 ## Field gate checklist (upcoming validation)
 
 1. Arm on level ground with RTK fixed (fix quality **4**).
-2. Drive forward straight ≥1 m with equal manual RC commands — confirm
-   `heading_offset_locked=true`, `heading_offset_frozen=true`, and CLI
+2. Drive forward at walking pace for about 10 s (path need not be
+   straight) — confirm `heading_offset_locked=true`,
+   `heading_offset_frozen=true`, `lock_source=cog`, and CLI
    `HDG_OFF(… F)`.
 3. Command a short turn; confirm the offset does not change.
 4. Start waypoint nav — it must succeed only after lock.
@@ -144,7 +150,20 @@ Gates (all fail-closed):
 
 Procedure: with the robot armed and the fix at 4, drive forward at walking pace for about 10 seconds. The path does not need to be straight. The nav page shows "GPS heading alignment locked" and the journal shows the lock line with the sample count and the spread.
 
-The displacement method stays in place; either method can lock first. The offset stays frozen for the life of the process, including disarm.
+Since 2026-12-12, `displacement_lock_enabled` defaults to `False`. That day
+at 15:39:17, right after a reverse and turn (`324° -> 214° -> 200.8°`),
+`update()` locked on `displacement=0.87 m` (`yaw_rate=2.9°/s`, just under
+the 3.0°/s cap) and froze offset `-102.3°` — **57.3° off** the later
+verified `-159.5°`. Five minutes later (15:44:42) `update_cog()` collected
+6 clean forward epochs (spread 1.8°) and relocked. Any bad displacement
+lock inside `cog_verify_max_error_deg` (15°) would never have been
+corrected, and a waypoint mission started in those five minutes would have
+used a wildly wrong true-north offset.
+
+The 6-epoch Doppler COG lock is now the sole default lock path.
+`displacement_lock_enabled = True` restores the legacy 0.8 m path if it is
+ever needed. The offset stays frozen for the life of the process, including
+disarm.
 
 ### Lock persistence and verification (2026-09-19)
 

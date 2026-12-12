@@ -10,10 +10,11 @@ from dataclasses import dataclass
 class GpsHeadingAlignConfig:
     """One-shot GPS alignment for the gyro-only IMU.
 
-    The displacement lock below wants a forward straight manual run.
-    The COG lock (``cog_lock_enabled``) does not need a straight path.
-    Once locked, the offset is kept for the life of the process, including
-    disarm. A service restart or an IMU frame break clears it.
+    The 6-epoch Doppler COG lock (``cog_lock_enabled``) is the default lock
+    path. The legacy 0.8 m displacement lock is off unless
+    ``displacement_lock_enabled`` is set True. Once locked, the offset is
+    kept for the life of the process, including disarm. A service restart
+    or an IMU frame break clears it.
     """
     enabled: bool = True
     # Calibrated for slower forward manual runs.
@@ -26,6 +27,13 @@ class GpsHeadingAlignConfig:
     # Initial lock is permitted only during an explicit manual straight run
     # and while body yaw rate remains below this threshold.
     max_lock_yaw_rate_dps: float = 3.0
+    # Off by default since 2026-12-12. Field incident 15:39:17 on walle:
+    # after a reverse and turn (324° -> 214° -> 200.8°), update() locked on
+    # displacement=0.87 m at yaw_rate=2.9°/s (just under the 3.0°/s cap)
+    # and froze offset=-102.3° — 57.3° off the later verified -159.5°.
+    # update_cog() (6-epoch Doppler COG) is now the sole default lock path.
+    # True restores the legacy displacement path if it is ever needed.
+    displacement_lock_enabled: bool = False
 
     # ── Per-epoch course-over-ground lock (2026-09-19) ─────────────────────
     # The receiver reports its own Doppler course over ground each epoch

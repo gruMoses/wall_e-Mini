@@ -18,6 +18,9 @@ def _cfg(**overrides) -> GpsHeadingAlignConfig:
         min_fix_quality=4,
         alpha=0.1,
         history_seconds=8.0,
+        # Legacy update() tests must opt into the displacement path.
+        # Default GpsHeadingAlignConfig() has this False since 2026-12-12.
+        displacement_lock_enabled=True,
     )
     defaults.update(overrides)
     return GpsHeadingAlignConfig(**defaults)
@@ -481,3 +484,107 @@ class TestCourseOverGroundLock(unittest.TestCase):
         self._feed(aligner, [(30.0, 160.0)] * 8, fix=5, t0=3_000.0)      # float: clears candidates, lock stays
         self.assertTrue(aligner.locked)
         self.assertAlmostEqual(aligner.offset_deg, 90.0, places=3)
+
+
+class TestDisplacementLockDisabledByDefault(unittest.TestCase):
+    """2026-12-12 field incident: displacement lock froze a 57.3° error."""
+
+    # 1 deg latitude ≈ 111194.93 m; 0.87 m is the field lock displacement.
+    _LAT_087M = 0.87 / 111194.92664455873
+    # Field IMU heading after the reverse-and-turn (324° -> 214° -> 200.8°).
+    _IMU_DEG = 200.8
+    # Doppler COG that later verified as true: offset -159.5°.
+    _TRUE_COG_DEG = 41.3
+    # Displacement-path COG implied by the bad lock (offset -102.3°).
+    _BAD_COG_DEG = 98.5
+
+    def _displacement_after_turn(self, aligner: GpsHeadingAligner) -> None:
+        """Replay 15:39:17: 0.87 m of motion at yaw_rate=2.9°/s right after a turn."""
+        aligner.update(
+            40.0, -74.0, self._IMU_DEG, 4, 1_000.0,
+            lock_allowed=True, yaw_rate_dps=30.0,  # the turn: would clear history
+        )
+        aligner.update(
+            40.0, -74.0, self._IMU_DEG, 4, 1_001.0,
+            lock_allowed=True, yaw_rate_dps=2.9,
+        )
+        aligner.update(
+            40.0 + self._LAT_087M, -74.0, self._IMU_DEG, 4, 1_002.0,
+            lock_allowed=True, yaw_rate_dps=2.9,
+        )
+
+    def test_default_config_flags(self):
+        cfg = GpsHeadingAlignConfig()
+        self.assertIs(cfg.displacement_lock_enabled, False)
+        self.assertIs(cfg.cog_lock_enabled, True)
+
+    def test_field_incident_does_not_lock_under_default_config(self):
+        aligner = GpsHeadingAligner(GpsHeadingAlignConfig())
+        self._displacement_after_turn(aligner)
+        self.assertFalse(aligner.locked)
+        self.assertIsNone(aligner.lock_source)
+        self.assertEqual(aligner.status().history_samples, 0)
+        self.assertEqual(aligner.offset_deg, 0.0)
+
+    def test_disabled_displacement_update_does_not_interfere_with_cog(self):
+        aligner = GpsHeadingAligner(GpsHeadingAlignConfig())
+        for i in range(3):
+            aligner.update_cog(
+                self._IMU_DEG, self._TRUE_COG_DEG, 0.6, 4, 1_000.0 + i,
+                forward_intent=True, yaw_rate_dps=0.5,
+            )
+        self.assertEqual(aligner.status().cog_samples, 3)
+        self._displacement_after_turn(aligner)
+        self.assertFalse(aligner.locked)
+        self.assertEqual(aligner.status().cog_samples, 3)
+        self.assertEqual(aligner.status().history_samples, 0)
+
+    def test_default_config_locks_from_six_agreeing_cog_epochs(self):
+        aligner = GpsHeadingAligner(GpsHeadingAlignConfig())
+        # Field 15:44:42: 6 forward epochs, spread 1.8°.
+        wobbled = [
+            (self._IMU_DEG, self._TRUE_COG_DEG + w)
+            for w in (0.0, 0.9, -0.7, 1.2, -1.1, 0.4)
+        ]
+        for i, (raw, cog) in enumerate(wobbled):
+            aligner.update_cog(
+                raw, cog, 0.6, 4, 1_000.0 + i,
+                forward_intent=True, yaw_rate_dps=0.5,
+            )
+        self.assertTrue(aligner.locked)
+        self.assertEqual(aligner.lock_source, "cog")
+        self.assertAlmostEqual(aligner.offset_deg, -159.5, places=0)
+        self.assertLess(aligner.status().cog_spread_deg, 8.0)
+
+    def test_verification_relock_still_works_under_default_config(self):
+        aligner = GpsHeadingAligner(GpsHeadingAlignConfig())
+        # Pretend the old displacement path had already frozen the bad offset.
+        aligner._locked = True
+        aligner._offset_deg = -102.3
+        aligner._lock_source = "displacement"
+        wobbled = [
+            (self._IMU_DEG, self._TRUE_COG_DEG + w)
+            for w in (0.0, 0.9, -0.7, 1.2, -1.1, 0.4)
+        ]
+        with self.assertLogs("pi_app.control.gps_heading_align", level="WARNING") as cm:
+            for i, (raw, cog) in enumerate(wobbled):
+                aligner.update_cog(
+                    raw, cog, 0.6, 4, 2_000.0 + i,
+                    forward_intent=True, yaw_rate_dps=0.5,
+                )
+        self.assertTrue(aligner.locked)
+        self.assertEqual(aligner.lock_source, "cog-relock")
+        self.assertEqual(aligner.status().relock_count, 1)
+        self.assertAlmostEqual(aligner.offset_deg, -159.5, places=0)
+        self.assertGreater(aligner.status().cog_verify_error_deg, 15.0)
+        self.assertTrue(any("DISAGREED" in m for m in cm.output))
+
+    def test_opting_in_preserves_legacy_displacement_lock(self):
+        aligner = GpsHeadingAligner(
+            GpsHeadingAlignConfig(displacement_lock_enabled=True)
+        )
+        self._displacement_after_turn(aligner)
+        self.assertTrue(aligner.locked)
+        self.assertEqual(aligner.lock_source, "displacement")
+        self.assertGreaterEqual(aligner.status().last_displacement_m, 0.8)
+        self.assertAlmostEqual(aligner.status().last_displacement_m, 0.87, places=2)

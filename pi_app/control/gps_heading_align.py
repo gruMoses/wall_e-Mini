@@ -217,6 +217,11 @@ class GpsHeadingAligner:
         cfg = self._cfg
         if not cfg.enabled:
             return
+        # Off by default since 2026-12-12 (field: 0.87 m after a turn froze
+        # offset=-102.3°, 57.3° off). Returning here leaves history, offset,
+        # and lock_source untouched so this path cannot race update_cog().
+        if not bool(getattr(cfg, "displacement_lock_enabled", False)):
+            return
 
         if self._locked:
             return

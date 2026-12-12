@@ -195,6 +195,7 @@ class TestHeadingAlignManualForwardGate(unittest.TestCase):
         return GpsHeadingAligner(
             GpsHeadingAlignConfig(
                 enabled=True,
+                displacement_lock_enabled=True,
                 min_distance_m=0.5,
                 min_speed_mps=0.1,
                 max_lock_yaw_rate_dps=3.0,
@@ -236,6 +237,26 @@ class TestHeadingAlignManualForwardGate(unittest.TestCase):
 
         self.assertTrue(aligner.locked)
         self.assertAlmostEqual(aligner.offset_deg, -5.0, places=1)
+
+    def test_default_config_does_not_lock_from_short_forward_displacement(self):
+        """2026-12-12: 0.87 m after a turn must not freeze the offset."""
+        aligner = GpsHeadingAligner(GpsHeadingAlignConfig())
+        ctrl = _make_controller(aligner=aligner, imu=FakeImu(heading_deg=200.8))
+        ctrl._safety_state.is_armed = True
+        forward_rc = replace(
+            _fresh_armed_rc(),
+            ch1_us=1700,
+            ch2_us=1700,
+        )
+        # ~0.87 m north (1 deg lat ≈ 111195 m).
+        ctrl._gps_reading = _gps(lat=40.0, ts=1_000.0)
+        ctrl.process(forward_rc)
+        ctrl._gps_reading = _gps(lat=40.0 + 0.87 / 111194.92664455873, ts=1_001.0)
+        ctrl.process(forward_rc)
+
+        self.assertFalse(aligner.locked)
+        self.assertIsNone(aligner.lock_source)
+        self.assertEqual(aligner.status().history_samples, 0)
 
 
 class TestWaypointNavActivationGate(unittest.TestCase):
@@ -354,6 +375,7 @@ class TestWaypointHeadingTargetOwnership(unittest.TestCase):
     def test_waypoint_mode_cannot_collect_history_or_change_frozen_offset(self):
         cfg = GpsHeadingAlignConfig(
             enabled=True,
+            displacement_lock_enabled=True,
             min_distance_m=0.5,
             min_speed_mps=0.1,
         )
@@ -429,3 +451,22 @@ class TestCourseOverGroundLockThroughController(unittest.TestCase):
             ctrl.process(rc, bt_override_bytes=(90, 90))
         self.assertFalse(aligner.locked)
         self.assertEqual(aligner.status().cog_samples, 0)
+
+    def test_default_config_locks_from_cog_without_displacement(self):
+        """update_cog() must lock under shipped defaults; update() must not."""
+        aligner = GpsHeadingAligner(GpsHeadingAlignConfig())
+        self.assertFalse(aligner._cfg.displacement_lock_enabled)
+        ctrl = _make_controller(aligner=aligner, imu=FakeImu(heading_deg=200.8))
+        ctrl._safety_state.is_armed = True
+        rc = _fresh_armed_rc()
+        for i in range(40):
+            ctrl._gps_reading = replace(
+                _gps(lat=40.0 + i * 0.00001, ts=1_000.0 + i),
+                cog_deg=41.3,
+                sog_mps=0.6,
+            )
+            ctrl.process(rc, bt_override_bytes=(160, 160))
+        self.assertTrue(aligner.locked)
+        self.assertEqual(aligner.lock_source, "cog")
+        self.assertAlmostEqual(aligner.offset_deg, -159.5, places=0)
+        self.assertEqual(aligner.status().history_samples, 0)
