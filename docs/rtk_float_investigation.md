@@ -359,6 +359,15 @@ Corrections were 2 s old or less on every line. Nobody was near the robot during
 2. With the off-robot runs above, this makes the antenna mount the main lever: higher, on a plate, clear of the robot. Build it at the handlebars (or on top) with a plate under the antenna and the cord and Pi below it.
 3. The corrections stopped in the garage 16 s after the charger came on: the charger's 915 MHz noise of 2.3d, inside the garage where the link is thin (2.3c). Expected; no fix is needed there.
 
+**GSV logging live; first per-satellite data (2026-12-11 and 12-12).** `gsv_logging_enabled = True` deployed (`4594bf1`). From the Pi logs:
+
+- 2026-12-11 19:00:18, first open: register 92 read `0x00`, the exit read back `0x03` (confirmed), `bad: 0`, `sig_ids: True`. Bus work about 370-395 ms per read.
+- 2026-12-12 09:09-11:11 CST, parked outside, antenna in its usual place: `fix=5` (float), `diff_age=1.0s`, 611 GSV epochs.
+
+1. The rover tracks every dual-band signal: GPS L1 + L5, Galileo E1 + E5a, BeiDou B1I + B2a, and GLONASS L1. Median 12 dual-band satellites above 15°. Clear-sky peaks: 49 dB-Hz B1I, 42 dB-Hz B2a, 43 dB-Hz L1, 40 dB-Hz L5. So the LNA is alive, and there is no severe broadband GNSS jamming at the rover.
+2. The azimuth/elevation map shows a sharp shadow below about 72° elevation across NW-N-NE (azimuth about 290°-60°). GPS 4 and GAL 3 stayed at 14-26 dB-Hz until they cleared 72°. BDS 36 fell from 44-49 dB-Hz in the west to 13-21 dB-Hz in the north and north-east.
+3. Result: a median of only 2 dual-band satellites at 35 dB-Hz or more per epoch (median 0 at 40 dB-Hz or more), although 28-30 satellites were used and HDOP was 0.83. The position solution has plenty of satellites; the carrier-phase fix has too few strong dual-band ones. This fits the antenna-mount result above: the robot (or something to the north of the spot) blocks a large part of the sky. `tools/analyze_gsv.py` prints these tables from `logs/gsv_*.jsonl`.
+
 ### 2.4 Listener results (2026-11-12)
 
 The receive-only listener of option 2 is built: Heltec WiFi LoRa 32 V3,

@@ -1,5 +1,7 @@
 # Next session: start here
 
+Updated 2026-12-12: the OAK runs at USB 3 for good (`max_usb_speed = "SUPER"`, 3 ft Tripp Lite cord with ferrites; Kevin: no going back to USB 2). The USB 2 cap notes of 2026-11-06 below are history. If the RTK corrections drop, check the cord and the ferrites first. Per-satellite GSV logging is live (`gsv_logging_enabled = True`, `logs/gsv_YYYYMMDD.jsonl`; first results in `docs/rtk_float_investigation.md` 2.3h, analyzer `tools/analyze_gsv.py`). Next for RTK: the antenna high on a metal plate at the handlebars.
+
 Updated 2026-11-25: the current audit is `docs/status_audit_2026-11-25.md`. Start there. It has the open safety gaps in priority order and the list of stale statements. The older audit, `docs/status_audit_2026-11-10.md`, is history (it has the UPS battery incident of 2026-11-08). Kevin's answers on 2026-11-10: the BMS targets in `docs/battery_settings.md` are applied; VESC part A was applied on 2026-11-11 (commit `886bbb6`, `docs/battery_settings.md`); the new UPS cells stay; the east-field test plan is still wanted, but not now. This document does not have the 2026-11-08 drive review or the RTK sunset work (refer to `docs/rtk_float_investigation.md`).
 
 Updated 2026-11-06 (evening): the VIO runs are DONE (`docs/depthai_upgrade.md`
