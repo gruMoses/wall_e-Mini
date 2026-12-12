@@ -1,0 +1,15 @@
+# What `python3 -m pytest pi_app/tests -q` needs on a machine with no robot
+# hardware (.github/workflows/tests.yml). Hardware-only packages stay out:
+# depthai, mediapipe, blobconverter and bleak are imported lazily inside
+# try blocks, and pi_app/tests/conftest.py stubs the SparkFun qwiic modules.
+# scikit-optimize stays out too; test_fm_autotune skips without it.
+pytest
+numpy>=1.21
+flask>=3.0
+flask-sock>=0.7               # teleop /drive WebSocket route
+pyserial>=3.5,<4              # test_arduino_rc_monotonic_stamp, test_rc_no_signal_parser
+opencv-python-headless>=4.8   # depth snapshot and corridor tests use cv2 when present
+Pillow>=9.0                   # property map
+smbus2>=0.4
+python-can>=4.0
+mcap>=1.1
