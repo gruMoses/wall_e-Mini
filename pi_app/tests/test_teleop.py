@@ -14,6 +14,7 @@ import pytest
 from pi_app.control.mapping import CENTER_OUTPUT_VALUE
 from pi_app.io.bt_proto import floats_to_bytes
 from pi_app.web.teleop import (
+    DEADMAN_DISARM_TIMEOUT_S,
     TeleopSession,
     make_recorder_rc_state_provider,
     resolve_teleop_token,
@@ -58,15 +59,17 @@ def arm(s, now=0.0):
 # --------------------------------------------------------------------------
 
 def test_deadman_trips_to_neutral_and_disarm_past_500ms():
+    """500 ms still commands neutral immediately. It pauses; it does not disarm."""
     s, motor = make_session()
     arm(s, now=0.0)
     s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
     assert s.tick(now=0.0) == "driving"
     assert motor.last != NEUTRAL  # actually driving
     # Heartbeats stop. Next tick once we're past the 500 ms window.
-    assert s.tick(now=0.501) == "deadman_trip"
-    assert s.armed is False
-    assert s.tripped_reason == "deadman"
+    assert s.tick(now=0.501) == "deadman_paused"
+    assert s.armed is True
+    assert s.link_hold is True
+    assert s.tripped_reason == "link_hold"
     assert motor.last == NEUTRAL
 
 
@@ -89,15 +92,18 @@ def test_deadman_boundary_499_no_trip_501_trip():
     s.tick(now=0.0)
     assert s.tick(now=0.499) == "driving"   # 499 ms gap: no trip
     assert s.armed is True
-    assert s.tick(now=0.501) == "deadman_trip"  # 501 ms gap: trip
-    assert s.armed is False
+    assert s.link_hold is False
+    assert s.tick(now=0.501) == "deadman_paused"  # 501 ms gap: neutral, still armed
+    assert s.armed is True
+    assert s.link_hold is True
 
 
 def test_deadman_310ms_outdoor_jitter_does_not_trip_520ms_does():
     """Red-gate Wi-Fi (2026-12-13): 256-309 ms late on a 100 ms heartbeat.
 
-    310 ms stays inside the 500 ms deadman. 520 ms still trips, and 500 ms
-    stays under the controller's 600 ms phone-override window.
+    310 ms stays inside the 500 ms deadman. 520 ms still neutrals, and 500 ms
+    stays under the controller's 600 ms phone-override window. The 520 ms
+    gap pauses (link hold); it does not demand press-and-hold ARM.
     """
     s, motor = make_session()
     arm(s, now=0.0)
@@ -105,10 +111,12 @@ def test_deadman_310ms_outdoor_jitter_does_not_trip_520ms_does():
     assert s.tick(now=0.0) == "driving"
     assert s.tick(now=0.310) == "driving"
     assert s.armed is True
+    assert s.link_hold is False
     assert motor.last != NEUTRAL
-    assert s.tick(now=0.520) == "deadman_trip"
-    assert s.armed is False
-    assert s.tripped_reason == "deadman"
+    assert s.tick(now=0.520) == "deadman_paused"
+    assert s.armed is True
+    assert s.link_hold is True
+    assert s.tripped_reason == "link_hold"
     assert motor.last == NEUTRAL
 
 
@@ -123,26 +131,192 @@ def test_pure_heartbeat_keeps_session_alive():
     assert s.armed is True
 
 
+def test_link_hold_520ms_rejects_stick_until_heartbeat_and_neutral():
+    """520 ms gap: instant neutral. Resume needs a fresh heartbeat and (0, 0).
+
+    No press-and-hold ARM. A non-neutral stick while held is refused, and a
+    neutral stick before any heartbeat since the stall is refused too.
+    """
+    s, motor = make_session()
+    arm(s, now=0.0)
+    s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
+    assert s.tick(now=0.0) == "driving"
+    assert motor.last != NEUTRAL
+
+    assert s.tick(now=0.520) == "deadman_paused"
+    assert s.armed is True
+    assert s.link_hold is True
+    assert motor.last == NEUTRAL
+    st = s.status(now=0.520)
+    assert st["link_hold"] is True
+    assert st["armed"] is True
+    n_at_hold = len(motor.calls)
+
+    # Stick still over: rejected, motors stay neutral, no new write.
+    assert s.drive(left_f=1.0, right_f=1.0, seq=2, now=0.60) == "ignored_link_hold"
+    assert s.link_hold is True
+    assert s.tick(now=0.60) == "deadman_paused"
+    assert motor.last == NEUTRAL
+    assert len(motor.calls) == n_at_hold
+
+    # Neutral before a heartbeat since the stall does not resume.
+    assert s.drive(left_f=0.0, right_f=0.0, seq=3, now=0.65) == "ignored_link_hold"
+    assert s.link_hold is True
+    assert s.armed is True
+
+    # Heartbeat alone does not resume, and does not drive the old stick.
+    s.heartbeat(now=0.70)
+    assert s.link_hold is True
+    assert s.tick(now=0.70) == "deadman_paused"
+    assert motor.last == NEUTRAL
+    assert len(motor.calls) == n_at_hold
+
+    # Heartbeat is in, but the stick is still not neutral.
+    assert s.drive(left_f=0.4, right_f=-0.2, seq=4, now=0.72) == "ignored_link_hold"
+    assert s.link_hold is True
+    assert s.tick(now=0.72) == "deadman_paused"
+    assert motor.last == NEUTRAL
+
+    # Fresh heartbeat + explicit (0, 0) resumes. No arm ceremony.
+    assert s.drive(left_f=0.0, right_f=0.0, seq=5, now=0.75) == "accepted"
+    assert s.link_hold is False
+    assert s.armed is True
+    assert s.tripped_reason is None
+    assert s.tick(now=0.75) == "driving"
+
+    assert s.drive(left_f=0.5, right_f=0.5, seq=6, now=0.80) == "accepted"
+    assert s.tick(now=0.80) == "driving"
+    assert motor.last != NEUTRAL
+    assert motor.last == floats_to_bytes(0.15, 0.15)  # slow cap 0.3 * 0.5
+
+
+def test_link_hold_over_5s_full_disarm_requires_arm():
+    s, motor = make_session()
+    arm(s, now=0.0)
+    s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
+    s.tick(now=0.0)
+    assert s.tick(now=0.6) == "deadman_paused"
+    assert s.armed is True
+    # Exactly the disarm window is still a hold ("longer than" 5.0 s).
+    assert s.tick(now=DEADMAN_DISARM_TIMEOUT_S) == "deadman_paused"
+    assert s.armed is True
+    assert s.link_hold is True
+    assert s.tick(now=DEADMAN_DISARM_TIMEOUT_S + 0.001) == "deadman_trip"
+    assert s.armed is False
+    assert s.link_hold is False
+    assert s.tripped_reason == "deadman"
+    assert motor.last == NEUTRAL
+    # Heartbeat + neutral stick do not sneak back in.
+    s.heartbeat(now=5.2)
+    assert s.drive(left_f=0.0, right_f=0.0, seq=2, now=5.2) == "ignored_disarmed"
+    ok, reason = s.arm(hold_ms=100, now=5.3)
+    assert not ok and reason == "hold_too_short"
+    arm(s, now=5.3)
+    assert s.drive(left_f=1.0, right_f=1.0, seq=3, now=5.3) == "accepted"
+    assert s.tick(now=5.3) == "driving"
+    assert motor.last != NEUTRAL
+
+
+def test_live_stick_during_link_hold_does_not_count_as_a_dead_link():
+    """Packets are arriving, the stick just is not neutral: stay paused."""
+    s, motor = make_session()
+    arm(s, now=0.0)
+    s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
+    s.tick(now=0.0)
+    assert s.tick(now=0.52) == "deadman_paused"
+    assert s.drive(left_f=1.0, right_f=0.0, seq=2, now=4.9) == "ignored_link_hold"
+    # 5.1 s after the original heartbeat, but only 0.2 s since the last packet.
+    assert s.tick(now=5.1) == "deadman_paused"
+    assert s.armed is True
+    assert s.link_hold is True
+    assert motor.last == NEUTRAL
+    # Then the link actually dies.
+    assert s.tick(now=4.9 + DEADMAN_DISARM_TIMEOUT_S + 0.01) == "deadman_trip"
+    assert s.armed is False
+    assert s.link_hold is False
+
+
+def test_estop_during_link_hold_full_disarm_and_latch():
+    s, motor = make_session()
+    arm(s, now=0.0)
+    s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
+    s.tick(now=0.0)
+    assert s.tick(now=0.6) == "deadman_paused"
+    assert s.link_hold is True
+    s.estop()
+    assert s.estop_latched is True
+    assert s.armed is False
+    assert s.link_hold is False
+    assert s.tripped_reason == "estop"
+    assert motor.last == NEUTRAL
+    s.heartbeat(now=0.7)
+    assert s.drive(left_f=0.0, right_f=0.0, seq=2, now=0.7) == "ignored_estop"
+    assert s.tick(now=0.7) == "estop"
+    ok, reason = s.arm(hold_ms=600, now=0.8)
+    assert not ok and reason == "estop_latched"
+
+
+def test_explicit_disarm_during_link_hold_requires_arm():
+    s, motor = make_session()
+    arm(s, now=0.0)
+    s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
+    s.tick(now=0.0)
+    s.tick(now=0.6)
+    s.disarm()
+    assert s.armed is False
+    assert s.link_hold is False
+    assert s.tripped_reason == "user"
+    assert motor.last == NEUTRAL
+    s.heartbeat(now=0.8)
+    assert s.drive(left_f=0.0, right_f=0.0, seq=2, now=0.8) == "ignored_disarmed"
+    arm(s, now=0.9)
+    assert s.drive(left_f=0.2, right_f=0.2, seq=3, now=0.9) == "accepted"
+
+
+def test_disconnect_during_link_hold_full_disarm():
+    s, motor = make_session()
+    ok, _ = s.arm(hold_ms=600, client_id="A", now=0.0)
+    assert ok
+    s.drive(left_f=1.0, right_f=1.0, seq=1, client_id="A", now=0.0)
+    s.tick(now=0.0)
+    assert s.tick(now=0.6) == "deadman_paused"
+    s.release_driver("A")  # WebSocket close
+    assert s.armed is False
+    assert s.link_hold is False
+    assert s.tripped_reason == "driver_left"
+    assert motor.last == NEUTRAL
+    s.heartbeat(client_id="A", now=0.8)
+    assert s.drive(left_f=0.0, right_f=0.0, seq=2, client_id="A", now=0.8) == "ignored_disarmed"
+    arm(s, now=0.9)
+    assert s.link_hold is False
+    assert s.drive(left_f=0.2, right_f=0.2, seq=3, now=0.9) == "accepted"
+
+
 # --------------------------------------------------------------------------
 # B. Reconnect after a trip does not re-arm
 # --------------------------------------------------------------------------
 
 def test_reconnect_heartbeats_do_not_rearm_after_trip():
+    """A link dead past the disarm window stays disarmed. Heartbeats do not re-arm."""
     s, motor = make_session()
     arm(s, now=0.0)
     s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
     s.tick(now=0.0)
-    s.tick(now=0.6)  # deadman trip
+    assert s.tick(now=DEADMAN_DISARM_TIMEOUT_S + 0.1) == "deadman_trip"
     assert s.armed is False
+    assert s.link_hold is False
+    assert s.tripped_reason == "deadman"
+    assert motor.last == NEUTRAL
     # "Reconnect": heartbeats and drives resume, but no explicit arm.
-    s.heartbeat(now=0.7)
-    assert s.drive(left_f=1.0, right_f=1.0, seq=2, now=0.7) == "ignored_disarmed"
-    assert s.tick(now=0.7) == "idle"
+    s.heartbeat(now=5.3)
+    assert s.drive(left_f=1.0, right_f=1.0, seq=2, now=5.3) == "ignored_disarmed"
+    assert s.drive(left_f=0.0, right_f=0.0, seq=3, now=5.3) == "ignored_disarmed"
+    assert s.tick(now=5.3) == "idle"
     assert s.armed is False
     # Explicit re-arm is what brings it back.
-    arm(s, now=0.8)
-    s.drive(left_f=1.0, right_f=1.0, seq=3, now=0.8)
-    assert s.tick(now=0.8) == "driving"
+    arm(s, now=5.4)
+    s.drive(left_f=1.0, right_f=1.0, seq=4, now=5.4)
+    assert s.tick(now=5.4) == "driving"
 
 
 def test_arm_requires_press_and_hold():
@@ -318,7 +492,9 @@ def test_driving_then_stop_emits_single_neutral_then_quiet():
     s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
     s.tick(now=0.0)             # driving -> writes
     n_before = len(motor.calls)
-    s.tick(now=0.55)            # deadman trip -> one neutral
+    assert s.tick(now=0.55) == "deadman_paused"  # one neutral, session stays armed
+    assert s.armed is True
+    assert s.link_hold is True
     assert motor.last == NEUTRAL
     n_after_trip = len(motor.calls)
     assert n_after_trip == n_before + 1
@@ -481,12 +657,17 @@ def test_driver_lock_released_after_deadman_trip():
     assert ok
     s.drive(left_f=1.0, right_f=1.0, seq=1, client_id="A", now=0.0)
     s.tick(now=0.0)
-    # Heartbeats stop -> deadman trip releases the lock.
-    assert s.tick(now=0.6) == "deadman_trip"
-    # A different client can now take over.
+    # A short gap pauses but keeps A's lock. B cannot take over.
+    assert s.tick(now=0.6) == "deadman_paused"
+    assert s.armed is True
     okB, reasonB = s.arm(hold_ms=600, client_id="B", now=0.7)
+    assert not okB and reasonB == "not_driver"
+    # The link stays dead past the disarm window: lock releases.
+    assert s.tick(now=DEADMAN_DISARM_TIMEOUT_S + 0.1) == "deadman_trip"
+    assert s.armed is False
+    okB, reasonB = s.arm(hold_ms=600, client_id="B", now=5.2)
     assert okB, reasonB
-    assert s.drive(left_f=0.5, right_f=0.5, seq=2, client_id="B", now=0.7) == "accepted"
+    assert s.drive(left_f=0.5, right_f=0.5, seq=2, client_id="B", now=5.2) == "accepted"
 
 
 def test_driver_lock_released_on_disconnect():
@@ -544,19 +725,29 @@ def test_gap_log_shows_full_length_of_a_gap_that_tripped(caplog):
     arm(s, now=0.0)
     s.drive(left_f=1.0, right_f=1.0, seq=1, client_ts=1000.0, now=0.05)
     s.tick(now=0.05)
-    assert s.tick(now=0.57) == "deadman_trip"
+    assert s.tick(now=0.57) == "deadman_paused"
     assert motor.last == NEUTRAL
-    # The message that ends the gap arrives after the trip: still logged, and
-    # it does not re-arm.
+    assert s.armed is True
+    assert s.link_hold is True
+    # The message that ends the gap arrives during the hold: still logged, and
+    # a heartbeat alone does not resume or fully disarm.
     s.heartbeat(client_ts=1100.0, now=0.95)
     lines = _gap_lines(caplog)
     assert len(lines) == 1
     assert "900 ms at the robot" in lines[0]
     assert "the link delivered late" in lines[0]
+    assert s.armed is True
+    assert s.link_hold is True
+    # Link stays dead past the disarm window.
+    assert s.tick(now=0.95 + DEADMAN_DISARM_TIMEOUT_S + 0.01) == "deadman_trip"
     assert s.armed is False
-    # After the trip the session is not armed: the next gaps are not logged.
-    s.heartbeat(client_ts=3000.0, now=3.0)
-    assert len(_gap_lines(caplog)) == 1
+    assert s.link_hold is False
+    # The arrival that ends that longer gap is logged (the previous one was
+    # live). Once disarmed, further gaps are not.
+    s.heartbeat(client_ts=7000.0, now=7.0)
+    assert len(_gap_lines(caplog)) == 2
+    s.heartbeat(client_ts=9000.0, now=8.0)
+    assert len(_gap_lines(caplog)) == 2
 
 
 def test_gap_log_quiet_under_threshold_and_when_not_armed(caplog):
@@ -690,7 +881,8 @@ def test_estop_clear_bench_mode_two_tap_clear_still_works():
 
 def test_real_watchdog_thread_trips_deadman_and_disarms():
     """Start the actual watchdog thread, arm + drive, stop sending, then assert
-    it writes neutral and disarms on its own. Uses real wall-clock time."""
+    it writes neutral and pauses on its own. A full disarm waits the longer
+    window (covered with an injected clock). Uses real wall-clock time."""
     motor = MockMotor()
     s = TeleopSession(command_sink=motor, require_rc_arm=False)
     s.start_watchdog()
@@ -702,10 +894,12 @@ def test_real_watchdog_thread_trips_deadman_and_disarms():
             s.drive(left_f=1.0, right_f=1.0, seq=int(time.monotonic() * 1e6))
             time.sleep(0.02)
         assert s.armed is True
-        # Stop sending heartbeats; the deadman (500 ms) must trip within ~0.8 s.
+        # Stop sending heartbeats; the 500 ms deadman must neutral within ~0.8 s
+        # without demanding a new press-and-hold ARM.
         time.sleep(0.8)
-        assert s.armed is False
-        assert s.tripped_reason == "deadman"
+        assert s.armed is True
+        assert s.link_hold is True
+        assert s.tripped_reason == "link_hold"
         assert motor.last == NEUTRAL
     finally:
         s.stop_watchdog()
@@ -1259,6 +1453,9 @@ def test_drive_page_html_has_visibilitychange_handler(tmp_path):
 def test_drive_page_html_has_deadman_trip_message(tmp_path):
     app, _ = _make_flask_app("T0K", tmp_path)
     html = app.test_client().get("/drive?token=T0K").get_data(as_text=True)
+    # Transient stall (still armed) vs full disarm (press-and-hold ARM).
+    assert "LINK STALLED — release stick to resume" in html
+    assert "s.link_hold" in html
     assert (
         "Deadman tripped: the page was hidden or the connection paused. "
         "Press and hold ARM to resume."
