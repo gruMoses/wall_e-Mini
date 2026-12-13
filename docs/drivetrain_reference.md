@@ -243,7 +243,7 @@ motor (7070, 10 mm shaft) -> belt 16T to 64T (4:1, HTD 5M) -> new short shaft in
 - Torque: today's pivot peak needs about 7.1 Nm and 95 A from the 7070 (100 A maximum, about 9 Nm maximum). Pivots will run near the limit.
 - Belt: esk8 drives use 12-15 mm HTD 5M; for about 9 Nm peak on a 16T pulley (about 700 N of belt pull) use 20-25 mm wide. A GT-profile belt is quieter than HTD if noise is still an issue.
 - 40T sprocket size on the jackshaft (pitch diameter): #25 81 mm, #35 121 mm, #40 162 mm. Check the space and the chain pitch first.
-- The 7070 lists no temperature sensor. A 10K NTC glued in the stator and wired to the VESC hall plug's temperature pin is the usual esk8 fix.
+- Temperature: the store text gives the hall lead as red 5V, white TEMP, black GND, yellow/green/blue HALL1-3, so the 7070 likely has a thermistor on the hall plug. Check its type on arrival and set the VESC motor temperature sensor (today type 8, disabled; logs read 0 C).
 
 Chain-free layouts were weighed and dropped (Kevin, 2026-12-13): hub motors turn only about 90-120 rpm at 1.6 m/s and would need a very high-torque motor; belts all the way need a pulley of about 250-280 mm at each wheel. The chain stays at the wheel, where the torque and the dirt are.
 
@@ -266,6 +266,8 @@ motor (7070 110 KV, 10 mm D shaft) -> HTD 5M belt, 20 mm wide, 16T to 90T (5.625
 - Short shaft: about 41 Nm peak. Chain pull at the 10T (#40, pitch diameter 41.1 mm) about 2,000 N, the same as today's first chain stage. The 10T runs a little rougher than the 14T (chordal action); the chain speed is unchanged.
 - 90T hub: 16 mm bore, 5 x 2.3 mm keyway, on a 15.875 mm shaft with a 3/16 in (4.76 mm) keyway. Mill a stepped key from 5 mm key stock (4.76 mm in the shaft, 5 mm in the hub); set screw over the key, threadlocker.
 - 16T on the 7070's 10 mm D shaft: set screw on the flat, threadlocker.
+- Mounting: the 7070 is an outrunner, so the whole can turns and only the shaft-end face is fixed. It bolts face-on to a plate (6 mm aluminium) with a clearance hole for the shaft; the 16T sits outboard of the plate. Flipsky publishes no bolt pattern: measure it on arrival. Keep 3 mm or more clear around the can, route the phase and hall leads away from it, and guard it from grass and grit.
+- Tension order: the plate bolts to the frame through slots parallel to the belt (about +/-5 mm, a jack screw helps). Set the chain first by sliding the short shaft in the pillow-block slots, then the belt by sliding the motor plate. Line up the 16T and 90T faces with a straightedge.
 - Chain: the 10T takes about 2 links less than today's 14T on the same loop, so the short shaft sits about 12 mm further from the jackshaft than today's gearbox output, or take 2 links out (one link plus a half link if needed).
 
 AliExpress cart (2026-12-13, not ordered; about 461 USD with shipping):
