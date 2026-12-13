@@ -356,6 +356,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <a href="/navigate" class="nav-link">Navigate</a>
     <a href="/calibrate" class="nav-link">Calibrate</a>
     <a href="/debug" class="nav-link">Debug</a>
+    <a href="/reports" class="nav-link">Reports</a>
     <span id="rec-badge" class="rec-badge rec-idle">IDLE</span>
   </div>
 </header>
@@ -3214,6 +3215,13 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
         if not fpath.exists() or not fpath.is_file():
             abort(404)
         return send_from_directory(str(rec_dir), filename)
+
+    # -- Post-drive reports (read-only, pi_app/web/drive_reports_ui.py) -------
+    try:
+        from pi_app.web.drive_reports_ui import register_drive_report_routes
+        register_drive_report_routes(app, logs_dir=Path(__file__).resolve().parents[2] / "logs")
+    except Exception:
+        logger.exception("Drive reports failed to load — skipping")
 
     return app
 
