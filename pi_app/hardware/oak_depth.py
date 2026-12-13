@@ -1482,6 +1482,7 @@ class OakDepthReader:
         self._gate_pass_active = False
         self._gate_pass_hint_m: Optional[float] = None
         self._gate_pass_committed_m: Optional[float] = None
+        self._gate_pass_rail_lane: Optional[tuple] = None
         self._gate_pass_result: Optional[dict] = None
         self._gate_pass_module_cfg = None
         self._gate_pass_gravity_enabled = True
@@ -1830,12 +1831,15 @@ class OakDepthReader:
             self._gate_pass_latency_log_s = float(latency_log_s)
 
     def set_gate_pass_request(self, active: bool, search_hint_m: Optional[float] = None,
-                              committed_distance_m: Optional[float] = None) -> None:
+                              committed_distance_m: Optional[float] = None,
+                              rail_lane: Optional[tuple] = None) -> None:
         """Control-loop request, written every tick (a level, not an event).
 
         ``active``: run build_bev + analyze_gate_bev on each new depth frame.
-        ``search_hint_m``: GatePassController.gate_search_hint_m (ALIGNING).
+        ``search_hint_m``: GatePassController.gate_search_hint_m (None live).
         ``committed_distance_m``: remaining commit travel (COMMITTING).
+        ``rail_lane``: GatePassController.commit_rail_lane (COMMITTING): the
+        RGB rail check runs on that frozen lane.
         False drops the last analysis, so a stale one is never served to the
         next pass. A new activation re-latches the camera pose.
         """
@@ -1848,6 +1852,7 @@ class OakDepthReader:
             self._gate_pass_active = active
             self._gate_pass_hint_m = search_hint_m if active else None
             self._gate_pass_committed_m = committed_distance_m if active else None
+            self._gate_pass_rail_lane = rail_lane if active else None
 
     def get_gate_pass_analysis(self) -> Optional[dict]:
         """Latest gate-pass result or None. Thread-safe.
@@ -1927,6 +1932,7 @@ class OakDepthReader:
             conf_ts = float(getattr(self._depth_state, "confidence_ts", 0.0) or 0.0)
             hint = self._gate_pass_hint_m
             committed = self._gate_pass_committed_m
+            rail_lane = getattr(self, "_gate_pass_rail_lane", None)
             session = self._gate_pass_session
             cfg = self._gate_pass_module_cfg
             gravity_enabled = self._gate_pass_gravity_enabled
@@ -1974,6 +1980,7 @@ class OakDepthReader:
                 t1 = time.perf_counter()
                 analysis = analyze_gate_bev(
                     bev, cfg, committed_distance_m=committed, track_gate_z_m=hint,
+                    rail_lane=rail_lane,
                 )
                 t2 = time.perf_counter()
                 if getattr(cfg, "reposition_enabled", False) and hint is None and committed is None:

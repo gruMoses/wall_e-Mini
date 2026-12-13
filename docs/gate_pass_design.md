@@ -6,6 +6,35 @@ The robot drives itself through an open farm gate: straight through, slowly, and
 
 Safety rules that apply here come from `CLAUDE.md`, "Safety principle (Kevin, 2026-09-27)": autonomous input must not cause human harm. GATE_PASS is an autonomous mode and keeps every protection FOLLOW_ME and WAYPOINT_NAV keep.
 
+## 00. SURVEY -> AIM -> COMMIT replaces ALIGNING (2026-12-13)
+
+This supersedes ALIGNING and its handoff everywhere below (sections 5, 8 and 9 still describe the old states as history). Why: ALIGNING judged the gate from single frames while moving. At 15:57 on 2026-12-13 a dual opening jittered between frames, and the pass launched and then aborted mid-drive. Deleted: `gate_track`, `lane_jump`, the moving `ground_mismatch` hold, `not_aligned`, the 3-poll handoff streak, the wide-gate handoff, and the single-frame `gap_lost` in COMMITTING. The six conditions come from the Grok Build safety review. Code: `GatePassController` and `evaluate_survey` in `pi_app/control/gate_pass.py`. Tests: `pi_app/tests/test_gate_pass_survey.py`.
+
+- **SURVEY.** The robot is parked (v 0, yaw 0) for 1.5 s, 2.0 s at most, with at least 12 frames spanning 1.0 s. At least 80 % of ALL frames must be OPEN with both edges within 0.15 m and the gate distance within 0.30 m of the OPEN medians. A survey that fails is refused parked, with the reason in `exit_detail`.
+  - Missing RGB fails closed (`survey_no_rgb`, live only: `require_rgb_in_survey`). Two rail-vetoed frames refuse.
+  - The opening must lie inside the gate seen closed (WATCH).
+  - Grok 1: each side keeps 0.20 m after `tan(3.0 + 2.5 deg) * (z + 1.13 m)` and 0.15 m edge tolerance.
+  - Grok 6: `commit_d = z + 1.13 + 4.9 m`, refused over `max_commit_distance_m` (11.0) and never shortened.
+  - Grok 2: a bearing over 20 deg is refused.
+- **AIM.** At more than 3 deg off, the robot pivots in place on the IMU (v 0). It aborts on these:
+  - the wrong sign (3 deg the wrong way);
+  - runaway (turn above the bearing + 5 deg);
+  - creep (mean wheel speed above 0.05 m/s);
+  - no 1 deg of progress in 2 s;
+  - timeout (8 s);
+  - no fresh BEV frame for 0.3 s.
+
+  After every pivot, the robot waits for the yaw rate to settle, then runs one parked re-survey. The re-survey must find the first opening rotated by the measured yaw: one lane inside the other within 0.30 m. It tracks that plane (`gate_search_hint_m`). If it is still over 3 deg off, the pass is refused.
+- **COMMIT.** The heading is captured once, at a yaw rate of 3 deg/s or less. The robot then drives straight on the IMU hold for `commit_d`.
+  - Grok 3: the frozen lane aborts on 2 of the last 3 frames with OCCUPIED or in-lane UNKNOWN cells. The RGB rail check runs on the frozen lane (`commit_rail_lane` -> `analyze_gate_bev(rail_lane=...)`), also 2 of 3. `low_valid`, `tilt` and `ground_mismatch` hold neutral and abort after 0.5 s.
+  - Grok 5: no fresh BEV frame for 0.3 s aborts.
+  - Grok 6: the stall timer starts when the slewed command crosses 0.117 m/s; the wheels must cross it within 0.8 s. Backstop: below it for 2.0 s while not holding.
+- **Grok 4.** SURVEY, AIM and COMMIT are all "driving" (mode GATE_PASS). The 0.8 m stop, PersonStopHold, the 2.5 m cone, unknown range, the 1.50 m mast ceiling, the 1.0 m corridor and stale vision, depth, heading and odometry apply in all three. Every abort zeroes v and yaw.
+- **Known limits.** Mind both of these when staging the robot.
+  - The margin rule needs about 2.1 m of lane at 1.5 m and 2.35 m at 3.0 m. The 1.35 m field gate is always refused (`margin_too_small`); the 2.65 m red gate passes.
+  - If the far post is outside the camera view in the first survey, the bearing undershoots. The one re-survey then refuses (`aim_not_converged`): the robot has turned but never driven. A fence about 15 deg off square loses its plane even in the tracked window.
+- **Auto-record.** `GatePassAutoRecorder` (`pi_app/hardware/gate_pass_recorder.py`, wired in `oak_viewer.py`, `config.gate_pass.auto_record`) records every pass. It runs from the start request to 5 s after the end, labelled `auto_gate_pass`. It skips a pass while a manual recording runs or below 1 GB free. It only reads `get_gate_pass_status()`.
+
 ## 0. Review fixes folded into this spec (2026-12-12)
 
 MUST-FIX, now the contract:

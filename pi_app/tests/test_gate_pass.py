@@ -150,35 +150,28 @@ def _analyze(depth, pose=None, cfg=None, extra=None, committed=None):
 # ---------------------------------------------------------------------------
 
 
-def test_config_heading_budget_measured_geometry():
+def test_config_measured_geometry_and_bounds():
     # Measured 2026-12-12: robot 0.85 m wide, camera 1.13 m from the rear.
-    # Travel 1.30 + 1.13 = 2.43 m against 0.20 m half-clearance at 1.25 m:
-    # 2.5 deg drifts 0.186 m (passes), 3.0 deg drifts 0.207 m (rejected).
+    # The heading budget is now checked per pass on the surveyed lane
+    # (test_gate_pass_survey: Grok condition 1), not statically.
     cfg = GatePassConfig()
     assert cfg.heading_abort_deg == 2.5
     assert cfg.robot_width_m == 0.85
     assert cfg.camera_to_rear_m == 1.13
-    GatePassConfig(heading_abort_deg=2.5)
-    with pytest.raises(ValueError, match="heading-abort"):
-        GatePassConfig(heading_abort_deg=3.0)
-    # The old 0.82 m / 1.0 m placeholder geometry still passes 3.0 deg.
-    GatePassConfig(heading_abort_deg=3.0, robot_width_m=0.82, camera_to_rear_m=1.0)
-    with pytest.raises(ValueError, match="heading-abort"):
-        GatePassConfig(heading_abort_deg=6.0)
     with pytest.raises(ValueError):
         GatePassConfig(creep_v_cmd=0.0)
     with pytest.raises(ValueError):
         GatePassConfig(watch_timeout_s=-1.0)
     with pytest.raises(ValueError):
         GatePassConfig(min_clear_width_m=0.9, robot_width_m=0.82)
-
-
-def test_config_default_drift_fits_half_clearance():
-    cfg = GatePassConfig()
-    half = (cfg.min_clear_width_m - cfg.robot_width_m) / 2.0
-    travel = cfg.handoff_z_m + cfg.camera_to_rear_m
-    drift = cfg.handoff_max_offset_m + math.tan(math.radians(cfg.heading_abort_deg)) * travel
-    assert drift <= half
+    with pytest.raises(ValueError):
+        GatePassConfig(aim_stop_deg=4.0)  # above the 3 deg deadband
+    with pytest.raises(ValueError):
+        GatePassConfig(survey_max_s=1.0)  # below survey_duration_s
+    with pytest.raises(ValueError):
+        GatePassConfig(commit_block_n=4, commit_block_m=3)
+    with pytest.raises(ValueError):
+        GatePassConfig(survey_consistent_frac=0.4)
 
 
 def test_config_measured_dimensions_2026_12_12():
@@ -630,79 +623,6 @@ def _step_watch_to_open(ctl: GatePassController, t0=0.0) -> float:
     return t
 
 
-def test_watch_happy_path_to_complete():
-    cfg = _cfg()
-    ctl = GatePassController(cfg)
-    t = _step_watch_to_open(ctl)
-    # OPEN, person clear, same gate.
-    entered = 0
-    exited = 0
-    out = None
-    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
-    for _ in range(n):
-        out = ctl.update(_inp(now=t, analysis=_open_a(center=0.0, gate_z=3.0), frame_ts=t - 0.02))
-        entered += int(out.enter_gate_pass_mode)
-        t += 0.07
-    assert out.state is GatePassState.ALIGNING
-    assert entered == 1
-    # Creep in with falling z_gate, 3 handoff polls.
-    z = 1.30
-    for i in range(6):
-        a = _open_a(center=0.0, gate_z=z)
-        out = ctl.update(
-            _inp(
-                now=t,
-                analysis=a,
-                frame_ts=t - 0.02,
-                yaw_rate_dps=0.0,
-                left_mps=0.39,
-                right_mps=0.39,
-                heading_deg=0.0,
-            )
-        )
-        t += 0.07
-        z = max(1.05, z - 0.02)
-        if out.state is GatePassState.COMMITTING:
-            break
-    assert out.state is GatePassState.COMMITTING
-    assert out.drive
-    # Drive D at 0.39 m/s.
-    d = out.status.get("gate_z_m") or 1.3
-    # travel from wheel speeds
-    while out.state is GatePassState.COMMITTING:
-        a = _open_a(center=0.0, gate_z=1.2)
-        nx = cfg.nx
-        col_free = np.ones(nx, dtype=bool)
-        col_vis = np.ones(nx, dtype=bool)
-        a = _open_a(
-            center=0.0,
-            gate_z=1.2,
-            column_free=col_free,
-            column_visible=col_vis,
-            column_occupied=np.zeros(nx, dtype=bool),
-        )
-        out = ctl.update(
-            _inp(
-                now=t,
-                analysis=a,
-                frame_ts=t - 0.02,
-                left_mps=0.39,
-                right_mps=0.39,
-                heading_deg=0.0,
-                yaw_rate_dps=0.0,
-            )
-        )
-        exited += int(out.exit_to_manual)
-        t += 0.07
-        if t > 40:
-            break
-    assert out.state is GatePassState.COMPLETE
-    assert exited == 1
-    assert not out.drive
-    out = ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
-    assert out.state is GatePassState.IDLE
-
-
 def test_already_open_two_step_go_and_refusals():
     cfg = _cfg()
     ctl = GatePassController(cfg)
@@ -723,8 +643,9 @@ def test_already_open_two_step_go_and_refusals():
         out = ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
         t += 0.07
     out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02))
-    assert out.state is GatePassState.ALIGNING
+    assert out.state is GatePassState.SURVEY
     assert out.enter_gate_pass_mode
+    assert out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
     # New controller: GO after 15 s in CONFIRM_OPEN aborts.
     ctl = GatePassController(cfg)
     t = 0.0
@@ -749,7 +670,7 @@ def test_watch_only_open_never_auto_starts():
             GatePassState.WATCHING_OPEN,
             GatePassState.ABORTED,
         )
-        assert out.state is not GatePassState.ALIGNING
+        assert out.state is not GatePassState.SURVEY
 
 
 def test_same_gate_rejects_nearer_or_outside_barrier():
@@ -820,8 +741,8 @@ def test_person_clear_and_person_abort_zeroes_yaw():
             )
         )
         t += 0.07
-    assert out.state is GatePassState.ALIGNING
-    # Person in ALIGNING aborts and zeroes yaw.
+    assert out.state is GatePassState.SURVEY
+    # Person in SURVEY aborts and zeroes yaw.
     out = ctl.update(
         _inp(
             now=t,
@@ -854,39 +775,42 @@ def test_vision_fresh_false_never_clears_person_gate():
         )
         t += 0.07
     assert out.state is GatePassState.WATCHING_OPEN
-    assert out.state is not GatePassState.ALIGNING
 
 
-def _drive_to(state: GatePassState, aligning=True) -> tuple[GatePassController, float]:
+def _wide_a(center=0.0, gate_z=2.8, width=2.6, **kw):
+    """A lane wide enough for the survey margin (Grok condition 1), with
+    rail_count 0 (RGB checked, no bars)."""
+    kw.setdefault("rail_count", 0)
+    return _open_a(center=center, gate_z=gate_z, width=width, **kw)
+
+
+def _drive_to(state: GatePassState) -> tuple[GatePassController, float]:
+    """WATCH -> SURVEY, and on to AIM (opening 10 deg right) or COMMITTING
+    (centred). Returns (controller, next tick time)."""
     cfg = _cfg()
     ctl = GatePassController(cfg)
     t = _step_watch_to_open(ctl)
+    center = 0.5 if state is GatePassState.AIM else 0.0
     n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
     for _ in range(n):
-        ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
+        ctl.update(_inp(now=t, analysis=_wide_a(center=center), frame_ts=t - 0.02))
         t += 0.07
-    assert ctl.state is GatePassState.ALIGNING
-    if state is GatePassState.ALIGNING:
+        if ctl.state is GatePassState.SURVEY:
+            break
+    assert ctl.state is GatePassState.SURVEY, ctl.state
+    if state is GatePassState.SURVEY:
         return ctl, t
-    for _ in range(8):
-        out = ctl.update(
-            _inp(
-                now=t,
-                analysis=_open_a(center=0.0, gate_z=1.20),
-                frame_ts=t - 0.02,
-                yaw_rate_dps=0.0,
-                heading_deg=0.0,
-                left_mps=0.39,
-                right_mps=0.39,
-            )
-        )
-        t += 0.07
-        if out.state is GatePassState.COMMITTING:
-            return ctl, t
-    raise AssertionError(f"did not reach COMMITTING, last {ctl.state}")
+    dt = 1.0 / 15.0
+    for _ in range(40):
+        out = ctl.update(_inp(now=t, analysis=_wide_a(center=center), frame_ts=t - 0.02))
+        t += dt
+        if out.state is not GatePassState.SURVEY:
+            break
+    assert ctl.state is state, (ctl.state, ctl._exit_reason, ctl._exit_detail)
+    return ctl, t
 
 
-@pytest.mark.parametrize("phase", [GatePassState.ALIGNING, GatePassState.COMMITTING])
+@pytest.mark.parametrize("phase", [GatePassState.SURVEY, GatePassState.AIM, GatePassState.COMMITTING])
 @pytest.mark.parametrize(
     "reason,kwargs",
     [
@@ -927,10 +851,11 @@ def test_abort_reasons_in_driving_states(phase, reason, kwargs):
 
 
 def test_analysis_none_aborts_depth_stale():
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    out = ctl.update(_inp(now=t, analysis=None, frame_ts=t - 0.02))
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "depth_stale"
+    for phase in (GatePassState.SURVEY, GatePassState.AIM):
+        ctl, t = _drive_to(phase)
+        out = ctl.update(_inp(now=t, analysis=None, frame_ts=t - 0.02))
+        assert out.state is GatePassState.ABORTED
+        assert out.exit_reason == "depth_stale"
     ctl, t = _drive_to(GatePassState.COMMITTING)
     out = ctl.update(_inp(now=t, analysis=None, frame_ts=t - 0.02))
     assert out.exit_reason == "depth_stale"
@@ -950,175 +875,6 @@ def test_corridor_inf_is_unmeasured():
         )
     )
     assert out.exit_reason == "corridor_unmeasured"
-
-
-def test_handoff_needs_three_polls_and_not_aligned():
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    a = _open_a(center=0.0, gate_z=1.20)
-    out = ctl.update(
-        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.39, right_mps=0.39)
-    )
-    t += 0.07
-    assert out.state is GatePassState.ALIGNING
-    out = ctl.update(
-        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.39, right_mps=0.39)
-    )
-    t += 0.07
-    assert out.state is GatePassState.ALIGNING
-    out = ctl.update(
-        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.39, right_mps=0.39)
-    )
-    assert out.state is GatePassState.COMMITTING
-    # Too close without being centred.
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    a = _open_a(center=0.20, gate_z=0.99)
-    out = ctl.update(
-        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0)
-    )
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "not_aligned"
-
-
-def test_commit_too_long_aborts_before_committing():
-    cfg = _cfg(camera_to_rear_m=4.5, max_commit_distance_m=5.5, heading_abort_deg=1.0, handoff_max_offset_m=0.02)
-    # 1 deg * travel may fail geometric budget. Build a config that passes budget
-    # but D = 1.20 + 4.5 + clear_past (4.9) = 10.6 > the explicit 5.5 cap.
-    # travel = 1.30+4.5=5.8, tan(0.5deg)*5.8+0.02 must be <= 0.215.
-    cfg = GatePassConfig(
-        camera_to_rear_m=4.5,
-        heading_abort_deg=0.5,
-        handoff_max_offset_m=0.02,
-        max_commit_distance_m=5.5,
-    )
-    ctl = GatePassController(cfg)
-    t = 0.0
-    ctl.update(_inp(now=t, request=GatePassRequest.WATCH, analysis=_closed_a(), frame_ts=t - 0.02))
-    t += 0.07
-    for _ in range(cfg.closed_polls):
-        ctl.update(_inp(now=t, analysis=_closed_a(), frame_ts=t - 0.02))
-        t += 0.07
-    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
-    for _ in range(n):
-        ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
-        t += 0.07
-    assert ctl.state is GatePassState.ALIGNING
-    a = _open_a(center=0.0, gate_z=1.20)
-    out = None
-    for _ in range(cfg.handoff_polls):
-        out = ctl.update(
-            _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.2, right_mps=0.2)
-        )
-        t += 0.07
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "commit_too_long"
-
-
-def test_committing_stall_collision_heading_timeout_lane_blocked():
-    ctl, t = _drive_to(GatePassState.COMMITTING)
-    # Reverse on first committing tick of a fresh controller path: already in COMMITTING,
-    # previous mean may be 0.39 from the handoff ticks. Reverse -> collision.
-    out = ctl.update(
-        _inp(
-            now=t,
-            analysis=_open_a(center=0.0, gate_z=1.2),
-            frame_ts=t - 0.02,
-            left_mps=-0.2,
-            right_mps=-0.2,
-            heading_deg=0.0,
-        )
-    )
-    assert out.exit_reason == "collision"
-    assert not out.drive
-
-    ctl, t = _drive_to(GatePassState.COMMITTING)
-    # Stall against commit_speed_mps: sit at 0 for 0.5 s.
-    out = None
-    t_end = t + 0.80
-    while t < t_end:
-        out = ctl.update(
-            _inp(
-                now=t,
-                analysis=_open_a(center=0.0, gate_z=1.2),
-                frame_ts=t - 0.02,
-                left_mps=0.0,
-                right_mps=0.0,
-                heading_deg=0.0,
-            )
-        )
-        t += 0.07
-        if out.state is GatePassState.ABORTED:
-            break
-    assert out.exit_reason == "stall"
-
-    ctl, t = _drive_to(GatePassState.COMMITTING)
-    out = ctl.update(
-        _inp(
-            now=t,
-            analysis=_open_a(center=0.0, gate_z=1.2),
-            frame_ts=t - 0.02,
-            left_mps=0.39,
-            right_mps=0.39,
-            heading_deg=3.2,
-        )
-    )
-    assert out.exit_reason == "heading_deviation"
-
-    ctl, t = _drive_to(GatePassState.COMMITTING)
-    # Sudden drop from moving to ~0: first establish motion, then drop.
-    out = ctl.update(
-        _inp(
-            now=t,
-            analysis=_open_a(center=0.0, gate_z=1.2),
-            frame_ts=t - 0.02,
-            left_mps=0.39,
-            right_mps=0.39,
-            heading_deg=0.0,
-        )
-    )
-    t += 0.07
-    out = ctl.update(
-        _inp(
-            now=t,
-            analysis=_open_a(center=0.0, gate_z=1.2),
-            frame_ts=t - 0.02,
-            left_mps=0.0,
-            right_mps=0.0,
-            heading_deg=0.0,
-        )
-    )
-    assert out.exit_reason == "collision"
-
-    ctl, t = _drive_to(GatePassState.COMMITTING)
-    nx = GatePassConfig().nx
-    col_free = np.zeros(nx, dtype=bool)
-    col_vis = np.ones(nx, dtype=bool)
-    a = _open_a(center=0.0, gate_z=1.2, width=1.5, column_free=col_free, column_visible=col_vis)
-    out = ctl.update(
-        _inp(
-            now=t,
-            analysis=a,
-            frame_ts=t - 0.02,
-            left_mps=0.39,
-            right_mps=0.39,
-            heading_deg=0.0,
-        )
-    )
-    assert out.exit_reason == "lane_blocked"
-
-    # UNKNOWN visible column.
-    ctl, t = _drive_to(GatePassState.COMMITTING)
-    col_free = np.ones(nx, dtype=bool)
-    # Punch the committed lane columns to not-free but still visible.
-    a0 = _open_a(center=0.0, gate_z=1.2, width=1.5)
-    # After handoff the lane was from the 1.20 m OPEN analysis (center 0, width 1.5).
-    ix0 = int((a0.x_left_m - 0.05 - (-3.0)) / 0.05)
-    ix1 = int((a0.x_right_m - (-3.0)) / 0.05)
-    col_free[ix0:ix1] = False
-    a = _open_a(center=0.0, gate_z=1.2, width=1.5, column_free=col_free, column_visible=np.ones(nx, dtype=bool))
-    out = ctl.update(
-        _inp(now=t, analysis=a, frame_ts=t - 0.02, left_mps=0.39, right_mps=0.39, heading_deg=0.0)
-    )
-    assert out.exit_reason == "lane_blocked"
 
 
 def test_commit_timeout_jumps_ahead():
@@ -1142,33 +898,6 @@ def test_commit_timeout_jumps_ahead():
     )
     assert out.state is GatePassState.ABORTED
     assert out.exit_reason == "commit_timeout"
-
-
-def test_collision_on_first_committing_tick_with_reverse():
-    """Reverse wheel speed on the first COMMITTING tick is collision, not stall."""
-    cfg = _cfg()
-    ctl = GatePassController(cfg)
-    t = _step_watch_to_open(ctl)
-    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
-    for _ in range(n):
-        ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
-        t += 0.07
-    a = _open_a(center=0.0, gate_z=1.20)
-    for _ in range(cfg.handoff_polls - 1):
-        ctl.update(
-            _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.0, right_mps=0.0)
-        )
-        t += 0.07
-    # Last handoff poll enters COMMITTING with 0 speed (no reverse yet).
-    out = ctl.update(
-        _inp(now=t, analysis=a, frame_ts=t - 0.02, yaw_rate_dps=0.0, heading_deg=0.0, left_mps=0.0, right_mps=0.0)
-    )
-    t += 0.07
-    assert out.state is GatePassState.COMMITTING
-    out = ctl.update(
-        _inp(now=t, analysis=a, frame_ts=t - 0.02, left_mps=-0.1, right_mps=-0.1, heading_deg=0.0)
-    )
-    assert out.exit_reason == "collision"
 
 
 def test_abort_beats_simultaneous_go():
@@ -1275,7 +1004,7 @@ def test_invariants_on_random_sequence():
         if not out.drive:
             assert out.v_cmd == 0.0 and out.yaw_cmd == 0.0
         if out.drive:
-            assert out.state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+            assert out.state in (GatePassState.SURVEY, GatePassState.AIM, GatePassState.COMMITTING)
 
 
 def test_import_hygiene():
@@ -1452,7 +1181,7 @@ def test_complete_wins_over_empty_analysis_at_distance():
     ],
 )
 def test_start_tick_runs_the_driving_checks(reason, kwargs):
-    """The tick that enters ALIGNING drives, so it must pass every driving abort first."""
+    """The tick that enters SURVEY takes the motors, so it must pass every driving abort first."""
     cfg = _cfg()
     n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
     # Watch path: waits (no start, no abort) while the check fails, starts once it
@@ -1466,7 +1195,7 @@ def test_start_tick_runs_the_driving_checks(reason, kwargs):
             assert not out.drive
         assert out.state is GatePassState.WATCHING_OPEN
         out = ctl.update(_inp(now=t, analysis=_open_a(), frame_ts=t - 0.02))
-        assert out.state is GatePassState.ALIGNING
+        assert out.state is GatePassState.SURVEY
     # Two-step GO: abort beats GO.
     ctl = GatePassController(cfg)
     t = 0.0
@@ -1495,37 +1224,6 @@ def test_watch_rolling_back_counts_as_moved():
     assert out.exit_reason == "robot_moved"
 
 
-def test_gate_track_aborts_on_a_gate_jump():
-    """z_gate must move with wheel travel; before the fix the 0.5 s reference never aged.
-
-    With a 0.5 s window at 0.39 m/s the check catches a jump of the tracked
-    plane (> 0.3 m against the wheels), not a plane that slowly stops moving.
-    """
-    # Robot stopped (wheels 0); after 0.5 s the gate plane reads 0.6 m nearer.
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    out = None
-    for i in range(20):
-        z = 3.0 if i < 8 else 2.4
-        out = ctl.update(
-            _inp(now=t, analysis=_open_a(gate_z=z), frame_ts=t - 0.02, left_mps=0.0, right_mps=0.0)
-        )
-        t += 0.07
-        if out.state is GatePassState.ABORTED:
-            break
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "gate_track"
-    # Consistent approach: no abort.
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    z = 3.0
-    for _ in range(20):
-        out = ctl.update(
-            _inp(now=t, analysis=_open_a(gate_z=z), frame_ts=t - 0.02, left_mps=0.39, right_mps=0.39)
-        )
-        t += 0.07
-        z -= 0.39 * 0.07
-    assert out.state is GatePassState.ALIGNING
-
-
 def test_go_outside_confirm_open_is_refused():
     ctl = GatePassController(_cfg())
     t = _step_watch_to_open(ctl)
@@ -1549,19 +1247,19 @@ def test_geometry_caches_are_bounded():
 
 
 # ---------------------------------------------------------------------------
-# Tracked search window: ALIGNING -> COMMITTING handoff on rendered frames
+# Tracked search window (analysis / replay tools) on rendered frames
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("gap", [1.35, 1.6])
 def test_rendered_gate_at_handoff_distance_is_open(gap):
-    """At the handoff only the tracked window finds the gate; acquisition keeps 1.5 m."""
+    """At 1.3 m only the tracked window finds the gate; acquisition keeps 1.5 m."""
     cfg = _cfg()
     bev = _bev(render_scene(open_gate(gap, z=1.30), cfg=cfg), cfg=cfg)
     a = analyze_gate_bev(bev, cfg, track_gate_z_m=1.30)
     assert a.status is GateVerdict.OPEN, (a.blocked_reason, a.barrier_score)
-    assert a.gate_z_m is not None and cfg.handoff_min_z_m <= a.gate_z_m <= cfg.handoff_z_m
-    assert abs(a.center_x_m) <= cfg.handoff_max_offset_m
+    assert a.gate_z_m is not None and 1.0 <= a.gate_z_m <= 1.30
+    assert abs(a.center_x_m) <= 0.08
     assert a.clear_width_m <= gap + 1e-9
     acq = analyze_gate_bev(bev, cfg)
     assert acq.status is GateVerdict.UNKNOWN and acq.blocked_reason == "no_gate_plane"
@@ -1594,126 +1292,6 @@ def test_config_rejects_bad_track_window():
         GatePassConfig(gate_track_below_m=-0.1)
 
 
-def _sim_pass(frame_at, g0=2.4, max_ticks=400, yaw_rate_at=None, cfg=None):
-    """Closed loop on rendered frames, as Phase 2 will call the module.
-
-    frame_at(g, state) gives the depth frame with the gate posts at true
-    distance g. The caller passes `gate_search_hint_m` in ALIGNING and the
-    remaining travel in COMMITTING. The wheels follow the commanded creep
-    (0.39 m/s), and g shrinks by the wheel travel. Bearings stay near 0, so
-    rotation is not modelled. Returns (controller, trace, last output).
-    """
-    cfg = _cfg() if cfg is None else cfg
-    ctl = GatePassController(cfg)
-    t, g, wheel = 0.0, g0, 0.0
-    trace = []
-
-    def analyse():
-        bev = _bev(frame_at(g, ctl.state), cfg=cfg)
-        committed = None
-        if ctl.state is GatePassState.COMMITTING:
-            committed = max(1e-3, ctl._commit_d - ctl._travel_m)
-        return analyze_gate_bev(
-            bev, cfg, committed_distance_m=committed, track_gate_z_m=ctl.gate_search_hint_m
-        )
-
-    out = ctl.update(_inp(now=t, request=GatePassRequest.ALREADY_OPEN, analysis=analyse(), frame_ts=t - 0.02))
-    assert out.state is GatePassState.CONFIRM_OPEN
-    n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
-    for i in range(n + 1):
-        t += 0.07
-        req = GatePassRequest.GO if i == n else None
-        out = ctl.update(_inp(now=t, request=req, analysis=analyse(), frame_ts=t - 0.02))
-    assert out.state is GatePassState.ALIGNING, (out.state, out.exit_reason)
-    trace.append((out.state, out.status.get("gate_z_m"), g, out))
-    for k in range(max_ticks):
-        t += 0.07
-        g -= wheel * 0.07
-        state_before = ctl.state
-        a = analyse()
-        yaw_rate = 0.0 if yaw_rate_at is None else yaw_rate_at(state_before, a)
-        out = ctl.update(
-            _inp(
-                now=t, analysis=a, frame_ts=t - 0.02, heading_deg=0.0, yaw_rate_dps=yaw_rate,
-                left_mps=wheel, right_mps=wheel,
-            )
-        )
-        trace.append((out.state, a.gate_z_m, g, out, state_before, a))
-        wheel = 0.39 if (out.drive and out.v_cmd > 0.0) else 0.0
-        if out.state in (GatePassState.COMPLETE, GatePassState.ABORTED):
-            break
-    return ctl, trace, out
-
-
-def _gate_frame(gap):
-    cache = {}
-
-    def frame(g, _state):
-        key = round(g, 4)
-        if key not in cache:
-            cfg = _cfg()
-            cache[key] = render_scene(open_gate(gap, z=g) if g > 0.3 else [], cfg=cfg)
-        return cache[key]
-
-    return frame
-
-
-def _handoff_tick(trace):
-    for i, row in enumerate(trace[1:], start=1):
-        if row[0] is GatePassState.COMMITTING and row[4] is GatePassState.ALIGNING:
-            return i, row
-    return None, None
-
-
-@pytest.mark.parametrize("gap", [1.35, 1.5])
-def test_end_to_end_aligning_committing_complete_on_rendered_frames(gap):
-    """The pass reaches COMPLETE: tracked window to 1.30 m, 3-poll handoff, commit D."""
-    cfg = _cfg()
-    ctl, trace, out = _sim_pass(_gate_frame(gap))
-    assert out.state is GatePassState.COMPLETE, (out.state, out.exit_reason)
-    assert out.exit_to_manual and not out.drive
-    i, row = _handoff_tick(trace)
-    assert i is not None
-    a = row[5]
-    assert a.status is GateVerdict.OPEN
-    assert cfg.handoff_min_z_m <= a.gate_z_m <= cfg.handoff_z_m
-    # The 3 polls before and at the handoff were all OPEN at <= handoff_z_m.
-    last3 = [r[5] for r in trace[i - 2 : i + 1]]
-    assert all(x.status is GateVerdict.OPEN and x.gate_z_m <= cfg.handoff_z_m for x in last3)
-    # Every ALIGNING poll was OPEN (no single-frame dropouts on a clean scene).
-    aligning = [r for r in trace[1:] if r[4] is GatePassState.ALIGNING]
-    assert all(r[5].status is GateVerdict.OPEN for r in aligning)
-    # The commit ends behind the gate: posts (true z) + camera_to_rear + clear_past.
-    assert ctl._commit_d <= cfg.max_commit_distance_m
-    assert ctl._commit_d >= row[2] - 0.10 + cfg.camera_to_rear_m
-
-
-def test_wide_gate_posts_leave_fov_early_aborts_gap_lost():
-    """With wide_handoff disabled, a 2.4 m gap loses both posts near 2 m and fails closed."""
-    cfg = _cfg(wide_handoff_enabled=False)
-    _ctl, trace, out = _sim_pass(_gate_frame(2.4), g0=2.6, cfg=cfg)
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "gap_lost"
-    assert not out.drive and out.v_cmd == 0.0 and out.exit_to_manual
-    assert all(r[0] is not GatePassState.COMMITTING for r in trace)
-    assert trace[-1][2] > cfg.handoff_z_m
-
-
-@pytest.mark.parametrize("gap", [2.4, 2.7])
-def test_wide_gate_fov_aware_handoff_completes_cleanly(gap):
-    """Centered wide farm gates (>= 1.80 m) commit before posts leave OAK-D FOV and COMPLETE."""
-    cfg = _cfg()
-    ctl, trace, out = _sim_pass(_gate_frame(gap), g0=3.1, cfg=cfg)
-    assert out.state is GatePassState.COMPLETE, (gap, out.state, out.exit_reason)
-    assert out.exit_to_manual and not out.drive
-    i, row = _handoff_tick(trace)
-    assert i is not None
-    a = row[5]
-    assert a.status is GateVerdict.OPEN
-    assert a.gate_z_m <= cfg.wide_handoff_z_m
-    assert ctl._commit_d <= cfg.max_commit_distance_m
-
-
 def _ground_mismatch_a(gate_z=2.5) -> GateAnalysis:
     return GateAnalysis(
         status=GateVerdict.UNKNOWN,
@@ -1733,267 +1311,33 @@ def _ground_mismatch_a(gate_z=2.5) -> GateAnalysis:
     )
 
 
-def test_wide_gate_16ft_rollout_commits_8_73_and_stops_for_corridor_obstacle():
-    """A 2.7 m red-gate handoff rolls to 2.7 + 1.13 + 4.9 = 8.73 m.
-
-    The live corridor check still aborts mid-rollout. Mast height stays 1.50 m.
-    """
-    cfg = GatePassConfig()
-    assert cfg.clear_past_m == pytest.approx(4.9)
-    assert cfg.max_commit_distance_m == pytest.approx(10.0)
-    assert cfg.obstacle_max_height_m == pytest.approx(1.50)
-    GatePassConfig(max_commit_distance_m=12.0)
-    with pytest.raises(ValueError, match="max_commit_distance_m"):
-        GatePassConfig(max_commit_distance_m=12.01)
-
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    a = _open_a(center=0.0, gate_z=2.7, width=2.7)
-    out = None
-    for _ in range(cfg.handoff_polls):
-        out = ctl.update(
-            _inp(
-                now=t,
-                analysis=a,
-                frame_ts=t - 0.02,
-                yaw_rate_dps=0.0,
-                heading_deg=0.0,
-                left_mps=0.39,
-                right_mps=0.39,
-            )
-        )
-        t += 0.07
-    assert out.state is GatePassState.COMMITTING, (out.state, out.exit_reason)
-    assert ctl._commit_d == pytest.approx(2.7 + 1.13 + 4.9)
-    for _ in range(20):
-        out = ctl.update(
-            _inp(
-                now=t,
-                analysis=a,
-                frame_ts=t - 0.02,
-                yaw_rate_dps=0.0,
-                heading_deg=0.0,
-                left_mps=0.39,
-                right_mps=0.39,
-                corridor_distance_m=4.0,
-            )
-        )
-        t += 0.07
-        assert out.state is GatePassState.COMMITTING
-    assert 0.0 < ctl._travel_m < ctl._commit_d
-    out = ctl.update(
-        _inp(
-            now=t,
-            analysis=a,
-            frame_ts=t - 0.02,
-            yaw_rate_dps=0.0,
-            heading_deg=0.0,
-            left_mps=0.39,
-            right_mps=0.39,
-            corridor_distance_m=0.5,
-        )
-    )
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "corridor_obstacle"
-    assert not out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
-
-
-def test_aligning_ground_mismatch_holds_neutral_then_gap_lost():
-    """Two pasture-pitch frames do not abort. Half a second of them does.
-
-    COMMITTING still aborts on the first ground_mismatch frame.
-    """
-    cfg = GatePassConfig()
-    assert cfg.align_ground_mismatch_abort_s == pytest.approx(0.5)
-
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    for _ in range(2):
-        out = ctl.update(
-            _inp(
-                now=t,
-                analysis=_ground_mismatch_a(),
-                frame_ts=t - 0.02,
-                left_mps=0.39,
-                right_mps=0.39,
-                heading_deg=0.0,
-            )
-        )
-        assert out.state is GatePassState.ALIGNING
-        assert out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
-        t += 0.1
-    out = ctl.update(
-        _inp(
-            now=t,
-            analysis=_open_a(center=0.0, gate_z=2.5, width=1.5),
-            frame_ts=t - 0.02,
-            yaw_rate_dps=0.0,
-            heading_deg=0.0,
-            left_mps=0.39,
-            right_mps=0.39,
-        )
-    )
-    assert out.state is GatePassState.ALIGNING
-    assert out.exit_reason is None
-    assert out.v_cmd == pytest.approx(cfg.creep_v_cmd)
-    assert out.yaw_cmd == 0.0
-
-    ctl, t0 = _drive_to(GatePassState.ALIGNING)
-    t = t0
-    while (t - t0) < cfg.align_ground_mismatch_abort_s - 1e-9:
-        out = ctl.update(
-            _inp(
-                now=t,
-                analysis=_ground_mismatch_a(),
-                frame_ts=t - 0.02,
-                left_mps=0.39,
-                right_mps=0.39,
-                heading_deg=0.0,
-            )
-        )
-        assert out.state is GatePassState.ALIGNING, (t - t0, out.exit_reason)
-        assert out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
-        t += 0.1
-    out = ctl.update(
-        _inp(
-            now=t0 + cfg.align_ground_mismatch_abort_s,
-            analysis=_ground_mismatch_a(),
-            frame_ts=t0 + cfg.align_ground_mismatch_abort_s - 0.02,
-            left_mps=0.39,
-            right_mps=0.39,
-            heading_deg=0.0,
-        )
-    )
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "gap_lost"
-    assert not out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
-
-    ctl, t = _drive_to(GatePassState.COMMITTING)
-    out = ctl.update(
-        _inp(
-            now=t,
-            analysis=_ground_mismatch_a(),
-            frame_ts=t - 0.02,
-            left_mps=0.39,
-            right_mps=0.39,
-            heading_deg=0.0,
-        )
-    )
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "gap_lost"
-
-
 def test_one_post_leaving_fov_never_widens_lane_past_view():
-    """The right post drops out of view mid-approach: the lane stops at the FOV edge."""
+    """The right post is out of view: the lane stops at the FOV edge."""
     cfg = _cfg()
     gap = 1.35
-
-    def frame(g, _state):
-        boxes = open_gate(gap, z=g)
-        if g < 1.8:
-            boxes = [b for b in boxes if b[0] < 0.0]  # right post and wing gone
-        return render_scene(boxes, cfg=cfg)
-
-    _ctl, trace, out = _sim_pass(frame)
-    for row in trace[1:]:
-        a = row[5]
+    for g in (1.6, 1.7, 1.75):
+        boxes = [b for b in open_gate(gap, z=g) if b[0] < 0.0]  # right post and wing gone
+        _b, a = _analyze(render_scene(boxes, cfg=cfg), cfg=cfg)
         if a.status is GateVerdict.OPEN and a.x_right_m is not None:
             ix = np.nonzero(a.column_free)[0]
             assert a.column_visible[ix].all()
             # Never past the right FOV edge at the posts (with the margin).
             right_lim = a.gate_z_m * math.tan(math.radians(33.0 - cfg.fov_margin_deg))
             assert a.x_right_m <= right_lim + 1e-6
-    assert all(r[0] is not GatePassState.COMMITTING for r in trace), out.exit_reason
-    assert out.state is GatePassState.ABORTED
-    assert not out.drive and out.exit_to_manual
 
 
-@pytest.mark.parametrize("dark", [False, True])
-def test_obstacle_in_last_0_3_m_before_handoff_aborts(dark):
-    """An object steps into the lane 0.3 m before the handoff: no COMMITTING, gap_lost."""
-    cfg = _cfg()
-    gap = 1.35
-    appear_at = cfg.handoff_z_m + 0.075 + 0.30  # true post z when gate_z reads handoff + 0.3
-
-    def frame(g, _state):
-        base = open_gate(gap, z=g)
-        if g > appear_at:
-            return render_scene(base, cfg=cfg)
-        obj = (-0.15, 0.15, g - 0.55, g - 0.40, 0.0, 0.6)
-        if dark:
-            return _dark(base, obj, cfg)
-        return render_scene(base + [obj], cfg=cfg)
-
-    _ctl, trace, out = _sim_pass(frame)
-    assert all(r[0] is not GatePassState.COMMITTING for r in trace)
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "gap_lost"
-    assert not out.drive and out.v_cmd == 0.0 and out.exit_to_manual
-    # A dark hole is a lane loss: abort within open_lost_polls. A solid box
-    # that sits on the ground reads ground_mismatch; ALIGNING holds neutral
-    # and aborts once that has lasted align_ground_mismatch_abort_s.
-    first = next(i for i, r in enumerate(trace[1:], start=1) if r[2] <= appear_at)
-    held = trace[first:]
-    if all(r[5].blocked_reason == "ground_mismatch" for r in held):
-        assert (len(trace) - 1 - first) * 0.07 <= cfg.align_ground_mismatch_abort_s + 0.07
-        assert all(
-            r[3].v_cmd == 0.0 and r[3].yaw_cmd == 0.0
-            for r in held
-            if r[0] is GatePassState.ALIGNING
-        )
-    else:
-        assert len(trace) - 1 - first <= cfg.open_lost_polls
-
-
-def test_handoff_needs_three_consecutive_polls_on_rendered_frames():
-    """A yaw-rate spike on the 2nd handoff-ready poll resets the streak; 3 fresh ones commit."""
-    cfg = _cfg()
-    seen = {"ready": 0, "spiked": False}
-
-    def yaw_rate_at(state, a):
-        if (
-            state is GatePassState.ALIGNING
-            and a.status is GateVerdict.OPEN
-            and a.gate_z_m <= cfg.handoff_z_m
-        ):
-            seen["ready"] += 1
-            if seen["ready"] == 2:
-                seen["spiked"] = True
-                return cfg.handoff_max_yaw_rate_dps + 1.0
-        return 0.0
-
-    _ctl, trace, out = _sim_pass(_gate_frame(1.35), yaw_rate_at=yaw_rate_at)
-    assert seen["spiked"]
-    assert out.state is GatePassState.COMPLETE, out.exit_reason
-    i, row = _handoff_tick(trace)
-    ready = [
-        k for k, r in enumerate(trace[1:], start=1)
-        if r[4] is GatePassState.ALIGNING
-        and r[5].status is GateVerdict.OPEN
-        and r[5].gate_z_m <= cfg.handoff_z_m
-    ]
-    first_ready = ready[0]
-    # Without the spike the handoff is the 3rd ready poll; with it, at least 2 later.
-    assert i >= first_ready + 4
-    assert trace[i - 1][0] is GatePassState.ALIGNING and trace[i - 2][0] is GatePassState.ALIGNING
-
-
-def test_gate_search_hint_only_in_aligning():
-    cfg = _cfg()
-    ctl = GatePassController(cfg)
+def test_gate_search_hint_only_for_the_pivot_and_resurvey():
+    """Acquisition window in the watch, the first survey and COMMITTING; the
+    pivot and the re-survey track the first survey's plane (rotated)."""
+    ctl = GatePassController(_cfg())
     assert ctl.gate_search_hint_m is None
-    t = _step_watch_to_open(ctl)
-    assert ctl.gate_search_hint_m is None  # WATCHING_OPEN: acquisition window
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    assert ctl.gate_search_hint_m == pytest.approx(3.0)
-    out = ctl.update(
-        _inp(now=t, analysis=_open_a(gate_z=2.98), frame_ts=t - 0.02, left_mps=0.39, right_mps=0.39)
-    )
-    assert out.state is GatePassState.ALIGNING
-    assert ctl.gate_search_hint_m == pytest.approx(2.98)
-    # A non-OPEN poll does not move the window.
-    ctl.update(_inp(now=t + 0.07, analysis=_closed_a(), frame_ts=t + 0.05, left_mps=0.39, right_mps=0.39))
-    assert ctl.gate_search_hint_m == pytest.approx(2.98)
-    ctl, t = _drive_to(GatePassState.COMMITTING)
+    _step_watch_to_open(ctl)
     assert ctl.gate_search_hint_m is None
+    for phase in (GatePassState.SURVEY, GatePassState.COMMITTING):
+        ctl, _t = _drive_to(phase)
+        assert ctl.gate_search_hint_m is None
+    ctl, _t = _drive_to(GatePassState.AIM)
+    assert ctl.gate_search_hint_m == pytest.approx(2.8)
 
 
 # ---------------------------------------------------------------------------
@@ -2191,29 +1535,6 @@ def test_gap_debouncer_wide_open_gate_common_corridor_tolerates_edge_flicker():
     assert d.open_and_clear
 
 
-def test_aligning_lane_jump_allows_same_wide_opening_rejects_disjoint_jump():
-    # Mirrors 2026-12-13 09:49:44 live pass: wide open gate [-1.55, +1.10]
-    # (w=2.65, cx=-0.225) narrows on left when side T-post enters view ->
-    # [-0.80, +1.05] (w=1.85, cx=+0.125). Overlap is 1.85 m >= 1.25 m -> stay ALIGNING.
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    out = ctl.update(
-        _inp(now=t, analysis=_open_a(width=2.65, center=-0.225, gate_z=2.92), frame_ts=t - 0.02, left_mps=0.2, right_mps=0.2)
-    )
-    assert out.state is GatePassState.ALIGNING
-    t += 0.07
-    out = ctl.update(
-        _inp(now=t, analysis=_open_a(width=1.85, center=+0.125, gate_z=2.90), frame_ts=t - 0.02, left_mps=0.2, right_mps=0.2)
-    )
-    assert out.state is GatePassState.ALIGNING
-    # A genuinely disjoint jump (overlap < 1.25 m) still aborts as lane_jump.
-    t += 0.07
-    out = ctl.update(
-        _inp(now=t, analysis=_open_a(width=1.30, center=+0.65, gate_z=2.88), frame_ts=t - 0.02, left_mps=0.2, right_mps=0.2)
-    )
-    assert out.state is GatePassState.ABORTED
-    assert out.exit_reason == "lane_jump"
-
-
 def test_valid_frac_counts_far_pasture_preserves_zero_and_65535_fail_closed():
     cfg = _cfg()
     pose = _level_pose(cfg)
@@ -2312,67 +1633,3 @@ def test_local_ground_fit_handles_rut_tilt_and_preserves_all_safety_guards():
     assert an_tilt.status is GateVerdict.UNKNOWN and an_tilt.blocked_reason == "tilt"
 
 
-def test_wide_handoff_refuses_off_center_and_monitors_swept_commit_corridor():
-    cfg = _cfg()
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    # Wide 2.4 m opening at z=2.4 m, but robot is off-center right (x_right = +0.55 < req_half ~0.92).
-    off_center = _open_a(width=2.4, center=-0.65, gate_z=2.4)  # x_left=-1.85, x_right=+0.55
-    inp = _inp(now=t, analysis=off_center, frame_ts=t - 0.02, yaw_rate_dps=0.0)
-    assert not ctl._handoff_ready(inp, off_center)
-
-    # Centered wide 2.4 m opening at z=2.4 m (x_left=-1.20, x_right=+1.20 >= req_half ~0.92) IS ready.
-    centered = _open_a(width=2.4, center=0.0, gate_z=2.4)
-    inp_ok = _inp(now=t, analysis=centered, frame_ts=t - 0.02, yaw_rate_dps=0.0)
-    assert ctl._handoff_ready(inp_ok, centered)
-
-    # High yaw rate still blocks wide handoff.
-    inp_spin = _inp(now=t, analysis=centered, frame_ts=t - 0.02, yaw_rate_dps=6.0)
-    assert not ctl._handoff_ready(inp_spin, centered)
-
-    # Enter COMMITTING on a 2.6 m wide opening and verify swept-corridor monitoring:
-    # obstacle at x=0.0 blocks, whereas distant edge flicker at x=-1.25 does not.
-    for _ in range(cfg.handoff_polls):
-        out = ctl.update(
-            _inp(now=t, analysis=_open_a(width=2.6, center=0.0, gate_z=2.4), frame_ts=t - 0.02, yaw_rate_dps=0.0)
-        )
-        t += 0.07
-    assert out.state is GatePassState.COMMITTING
-    assert ctl._lane_left > -1.10 and ctl._lane_right < 1.10
-    assert ctl._lane_left <= -0.75 and ctl._lane_right >= 0.75
-
-    # Even when remaining <= 1.0 m shrinks column_visible inside _lane_right,
-    # an explicitly OCCUPIED obstacle inside the swept corridor MUST block.
-    pose_nom = _level_pose(cfg)
-    for x0, x1, rem in ((0.46, 0.66, 1.0), (0.30, 0.42, 0.80)):
-        d_obs = render_scene([(x0, x1, 0.95, 1.15, 0.0, 0.8)], pose=pose_nom, cfg=cfg)
-        an_obs = analyze_gate_bev(build_bev(d_obs, K, pose_nom, cfg), cfg, committed_distance_m=rem)
-        assert ctl._commit_lane_blocked(an_obs), (x0, x1, rem)
-
-
-def test_aligning_creep_uses_imu_target_heading_and_pivot_stays_raw():
-    cfg = _cfg()
-    ctl, t = _drive_to(GatePassState.ALIGNING)
-    # Creep (|bearing| <= align_pivot_deg): yaw_cmd == 0.0, smooth target_heading_deg.
-    out1 = ctl.update(
-        _inp(now=t, analysis=_open_a(center=0.20, gate_z=2.8), frame_ts=t - 0.02, heading_deg=100.0)
-    )
-    assert out1.state is GatePassState.ALIGNING
-    assert out1.v_cmd == pytest.approx(cfg.creep_v_cmd)
-    assert out1.yaw_cmd == 0.0
-    assert out1.target_heading_deg is not None
-    # Smoothly pulls toward new raw target (~100 + 8.1 = 108.1) with alpha=0.25.
-    t += 0.07
-    out2 = ctl.update(
-        _inp(now=t, analysis=_open_a(center=0.40, gate_z=2.78), frame_ts=t - 0.02, heading_deg=100.0)
-    )
-    assert out2.yaw_cmd == 0.0
-    assert out2.target_heading_deg > out1.target_heading_deg
-    assert out2.target_heading_deg < 108.2
-    # Pivot (|bearing| > align_pivot_deg): v_cmd == 0.0, raw yaw_cmd != 0, target_heading_deg is None.
-    t += 0.07
-    out_piv = ctl.update(
-        _inp(now=t, analysis=_open_a(center=0.60, gate_z=2.76), frame_ts=t - 0.02, heading_deg=100.0)
-    )
-    assert out_piv.v_cmd == 0.0
-    assert out_piv.yaw_cmd > 0.0
-    assert out_piv.target_heading_deg is None

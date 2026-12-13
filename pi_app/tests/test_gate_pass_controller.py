@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import math
 import time
+import dataclasses
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -175,23 +176,31 @@ class _GateBase(unittest.TestCase):
             self.tick(_closed_a())
         self.assertEqual(self.state, GatePassState.WATCHING_OPEN)
 
-    def watch_to_aligning(self):
+    def watch_to_survey(self):
+        """WATCH until the pass takes the motors: SURVEY, parked."""
         self.watch_until_closed()
         for _ in range(40):
-            _, _, tel = self.tick(_open_a(gate_z=3.0, width=1.35))
-            if self.state is GatePassState.ALIGNING:
+            _, _, tel = self.tick(_wa())
+            if self.state is GatePassState.SURVEY:
                 return tel
-        self.fail(f"never entered ALIGNING: {self.c.get_gate_pass_status()}")
+        self.fail(f"never entered SURVEY: {self.c.get_gate_pass_status()}")
 
-    def align_to_committing(self, z0=3.0):
-        self.motor.left_mps = self.motor.right_mps = 0.39
-        z = z0
-        for _ in range(80):
-            z = max(1.20, z - 0.039)
-            _, _, tel = self.tick(_open_a(gate_z=z, width=1.35))
+    def survey_to_commit(self, z=2.8):
+        """The parked survey (wheels still) on a steady centred lane, until
+        COMMITTING. Returns the telemetry of the first COMMITTING tick."""
+        self.motor.left_mps = self.motor.right_mps = 0.0
+        for _ in range(30):
+            cmd, _, tel = self.tick(_wa(z))
             if self.state is GatePassState.COMMITTING:
                 return tel
+            self.assertEqual(self.state, GatePassState.SURVEY, self.c.get_gate_pass_status())
+            self.assertEqual((cmd.left_byte, cmd.right_byte), (N, N))
         self.fail(f"never entered COMMITTING: {self.c.get_gate_pass_status()}")
+
+
+def _wa(z=2.8, width=2.6, center=0.0):
+    """An OPEN lane wide enough for the survey margin, RGB checked (no rails)."""
+    return _open_a(gate_z=z, width=width, center=center, rail_count=0)
 
 
 class TestIdleIsFree(_GateBase):
@@ -329,9 +338,9 @@ class TestWatchStates(_GateBase):
 class TestAlreadyOpenTwoStep(_GateBase):
     def _confirm_open(self, open_ticks=25):
         self.assertTrue(self.c.request_gate_pass_already_open()[0])
-        self.tick(_open_a(gate_z=3.0, width=1.35))
+        self.tick(_wa())
         for _ in range(open_ticks):
-            self.tick(_open_a(gate_z=3.0, width=1.35))
+            self.tick(_wa())
         self.assertEqual(self.state, GatePassState.CONFIRM_OPEN)
 
     def test_go_needs_confirm_open_and_open_and_clear(self):
@@ -344,23 +353,27 @@ class TestAlreadyOpenTwoStep(_GateBase):
         cmd, _, _ = self.tick(_open_a(gate_z=3.0))
         self.assertEqual((cmd.left_byte, cmd.right_byte), (N, N))
 
-    def test_valid_go_enters_aligning_and_ramps(self):
+    def test_valid_go_surveys_parked_then_commit_ramps(self):
         self._confirm_open()
         st = self.c.get_gate_pass_status()
         self.assertTrue(st["go_allowed"], st)
         self.assertTrue(self.c.request_gate_pass_confirm_open()[0])
-        cmd, _, tel = self.tick(_open_a(gate_z=3.0, width=1.35))
-        self.assertEqual(self.state, GatePassState.ALIGNING)
+        cmd, _, tel = self.tick(_wa())
+        self.assertEqual(self.state, GatePassState.SURVEY)
         self.assertEqual(tel["mode"], "GATE_PASS")
         self.assertEqual(tel["slew_mode"], "GATE_PASS")
-        # Creep 0.30 -> 38 bytes. The start ramps from neutral at the
+        self.assertEqual((cmd.left_byte, cmd.right_byte), (N, N))
+        tel = self.survey_to_commit()
+        # Creep 0.30 -> 38 bytes. The commit ramps from neutral at the
         # GATE_PASS (waypoint) rate, 140 B/s: never a snap_first_command step.
-        outs = [cmd.left_byte]
+        first = self.last_out()[0]
+        self.assertTrue(N < first <= N + 15, first)
+        outs = [first]
+        self.motor.left_mps = self.motor.right_mps = 0.39
         for _ in range(4):
-            c2, _, _ = self.tick(_open_a(gate_z=2.95, width=1.35))
+            c2, _, _ = self.tick(_wa(2.75))
             self.assertEqual(c2.left_byte, c2.right_byte)
             outs.append(c2.left_byte)
-        self.assertEqual(outs[0], N)
         steps = [b - a for a, b in zip(outs, outs[1:])]
         self.assertTrue(all(0 <= s <= 15 for s in steps), outs)
         self.assertEqual(outs[-1], N + 38)
@@ -379,7 +392,7 @@ class TestAlreadyOpenTwoStep(_GateBase):
         self._confirm_open()
         self.assertTrue(self.c.request_gate_pass_confirm_open()[0])
         self.estop = True
-        cmd, _, tel = self.tick(_open_a(gate_z=3.0, width=1.35))
+        cmd, _, tel = self.tick(_wa())
         self.assertEqual(self.state, GatePassState.ABORTED)
         self.assertEqual(tel["mode"], "MANUAL")
         self.assertEqual((cmd.left_byte, cmd.right_byte), (N, N))
@@ -388,20 +401,22 @@ class TestAlreadyOpenTwoStep(_GateBase):
         self._confirm_open(open_ticks=16)
         self.c.set_stop_tier_detections([SimpleNamespace(label_name="person", z_m=6.0)])
         for _ in range(30):
-            self.tick(_open_a(gate_z=3.0, width=1.35))
+            self.tick(_wa())
             self.c.request_gate_pass_confirm_open()
-        self.assertNotIn(self.state, (GatePassState.ALIGNING, GatePassState.COMMITTING))
+        self.assertNotIn(self.state, (GatePassState.SURVEY, GatePassState.AIM, GatePassState.COMMITTING))
 
 
 class TestDrivingAborts(_GateBase):
     """Every abort reaches MANUAL on its tick, the output never jumps."""
 
     def _aligning(self):
-        self.watch_to_aligning()
+        """Driving: COMMITTING at creep."""
+        self.watch_to_survey()
+        self.survey_to_commit()
         self.motor.left_mps = self.motor.right_mps = 0.39
         for _ in range(4):  # ramp up to creep
-            self.tick(_open_a(gate_z=2.9, width=1.35))
-        self.assertEqual(self.state, GatePassState.ALIGNING)
+            self.tick(_wa(2.75))
+        self.assertEqual(self.state, GatePassState.COMMITTING)
         self.assertGreater(self.last_out()[0], N + 20)
 
     def _assert_aborted(self, tel, reason):
@@ -552,7 +567,8 @@ class TestDrivingAborts(_GateBase):
 
 class TestSafetyLayersStayLive(_GateBase):
     def test_obstacle_layer_runs_autonomous_in_gate_pass(self):
-        self.watch_to_aligning()
+        self.watch_to_survey()
+        self.survey_to_commit()
         self.motor.left_mps = self.motor.right_mps = 0.39
         calls = []
         real = self.oa.compute_throttle_scale
@@ -574,7 +590,7 @@ class TestSafetyLayersStayLive(_GateBase):
         self.assertEqual(tel["mode"], "MANUAL")
 
     def test_netting_mute_is_not_active_in_gate_pass(self):
-        tel = self.watch_to_aligning()
+        tel = self.watch_to_survey()
         self.assertFalse(tel["netting_mute"]["active"])
 
     def test_slew_rates_are_waypoint_rates(self):
@@ -584,57 +600,105 @@ class TestSafetyLayersStayLive(_GateBase):
 
 
 class TestHeadingHold(_GateBase):
-    def test_aligning_uses_imu_hold_and_committing_sets_the_target_once(self):
-        self.watch_to_aligning()
+    def test_survey_has_no_hold_and_committing_sets_the_target_once(self):
+        self.watch_to_survey()
         self.imu.updates.clear()
         self.imu.targets.clear()
         self.imu.heading = 1.0
-        self.align_to_committing()
-        # ALIGNING creep actively drives ImuSteeringCompensator (damped PID
-        # instead of undamped deadband bang-bang), and COMMITTING hands over
-        # the latched heading ONCE with integral cleared.
-        self.assertGreater(len(self.imu.updates), 1)
-        self.assertGreaterEqual(len(self.imu.targets), 1)
-        self.assertEqual(self.imu.targets[-1], (1.0, 0.0))  # handoff heading, integral cleared
-        n_targets_at_handoff = len(self.imu.targets)
+        # Parked survey: no IMU correction at all (target_heading_deg None).
+        for _ in range(5):
+            self.tick(_wa())
+        self.assertEqual(self.state, GatePassState.SURVEY)
+        self.assertEqual(self.imu.targets, [])
+        self.assertEqual(self.imu.updates, [])
+        self.survey_to_commit()
+        # COMMITTING hands over the heading captured at rest ONCE, integral cleared.
+        self.assertEqual(self.imu.targets, [(1.0, 0.0)])
+        self.motor.left_mps = self.motor.right_mps = 0.39
         for _ in range(10):
             self.imu.heading = 1.0 + 0.1  # drifts a little; never re-captured
-            self.tick(_open_a(gate_z=1.2, width=1.35))
+            self.tick(_wa(2.6))
         self.assertEqual(self.state, GatePassState.COMMITTING)
-        self.assertEqual(len(self.imu.targets), n_targets_at_handoff)
+        self.assertEqual(self.imu.targets, [(1.0, 0.0)])
         self.assertTrue(self.imu.updates)
         self.assertTrue(all(s == 0.0 and d is False for s, d in self.imu.updates))
 
     def test_heading_deviation_aborts(self):
-        self.watch_to_aligning()
-        self.align_to_committing()
+        self.watch_to_survey()
+        self.survey_to_commit()
+        self.motor.left_mps = self.motor.right_mps = 0.39
+        self.tick(_wa(2.7))
         self.imu.heading += 2.6  # > heading_abort_deg 2.5
-        _, _, tel = self.tick(_open_a(gate_z=1.2, width=1.35))
+        _, _, tel = self.tick(_wa(2.65))
         self.assertEqual(tel.get("gate_pass_exit_reason"), "heading_deviation")
         self.assertEqual(tel["mode"], "MANUAL")
 
+    def test_survey_refusal_never_moves_the_wheels(self):
+        """A jittering opening is refused parked: every output neutral."""
+        self.watch_to_survey()
+        outs = []
+        tel = {}
+        for i in range(30):
+            a = _wa() if i % 2 else _wa(center=0.6)  # edges jump 0.6 m
+            cmd, _, tel = self.tick(a)
+            outs.append((cmd.left_byte, cmd.right_byte))
+            if self.state is not GatePassState.SURVEY:
+                break
+        self.assertEqual(self.state, GatePassState.ABORTED)
+        self.assertEqual(tel.get("gate_pass_exit_reason"), "survey_inconsistent")
+        self.assertEqual(tel["mode"], "MANUAL")
+        self.assertTrue(all(o == (N, N) for o in outs), outs)
+        self.assertIn("steady in", self.c.get_gate_pass_status()["exit_detail"])
+
+    def test_survey_without_rgb_is_refused_live(self):
+        """The live controller requires RGB for the rail check in the survey."""
+        self.assertTrue(self.c._gate_pass_cfg.require_rgb_in_survey)
+        self.watch_until_closed()
+        for _ in range(40):
+            self.tick(_open_a(gate_z=2.8, width=2.6))  # rail_count None: no RGB
+            if self.state is not GatePassState.WATCHING_OPEN:
+                break
+        for _ in range(30):
+            _, _, tel = self.tick(_open_a(gate_z=2.8, width=2.6))
+            if self.state is not GatePassState.SURVEY:
+                break
+        self.assertEqual(tel.get("gate_pass_exit_reason"), "survey_no_rgb")
+
+    def test_commanded_speed_follows_the_slew(self):
+        self.watch_to_survey()
+        self.assertEqual(self.c._gate_pass_commanded_mps(), 0.0)
+        self.survey_to_commit()
+        self.motor.left_mps = self.motor.right_mps = 0.39
+        for _ in range(5):
+            self.tick(_wa(2.7))
+        self.assertAlmostEqual(self.c._gate_pass_commanded_mps(), 0.39, places=2)
+
 
 class TestCommitToComplete(_GateBase):
-    def test_reader_request_hint_then_remaining_travel(self):
-        self.watch_to_aligning()
-        active, hint, committed = self.c.gate_pass_reader_request()
-        self.assertTrue(active)
-        self.assertAlmostEqual(hint, 3.0)
-        self.assertIsNone(committed)
-        self.align_to_committing()
+    def test_reader_request_then_remaining_travel_and_rail_lane(self):
+        self.watch_to_survey()
+        self.assertEqual(self.c.gate_pass_reader_request(), (True, None, None))
+        self.assertIsNone(self.c.gate_pass_rail_lane())
+        self.survey_to_commit()
         active, hint, committed = self.c.gate_pass_reader_request()
         self.assertTrue(active)
         self.assertIsNone(hint)
         self.assertGreater(committed, 2.0)
+        lane = self.c.gate_pass_rail_lane()
+        self.assertIsNotNone(lane)
+        self.assertAlmostEqual(lane[0], -1.3, places=2)
+        self.assertAlmostEqual(lane[1], 1.3, places=2)
+        self.assertAlmostEqual(lane[2], 2.8, places=2)
 
     def test_complete_returns_to_manual_through_the_slew(self):
-        self.watch_to_aligning()
-        self.align_to_committing()
+        self.watch_to_survey()
+        self.survey_to_commit()
         d = self.c._gate_pass.snapshot()["commit_d"]
-        self.assertAlmostEqual(d, 1.25 + 1.13 + 4.9, delta=0.1)
+        self.assertAlmostEqual(d, 2.8 + 1.13 + 4.9, delta=0.01)
+        self.motor.left_mps = self.motor.right_mps = 0.39
         last_drive = None
-        for _ in range(200):
-            _, _, tel = self.tick(_open_a(gate_z=1.2, width=1.35))
+        for _ in range(300):
+            _, _, tel = self.tick(_wa(2.0))
             if tel["mode"] == "GATE_PASS":
                 last_drive = self.last_out()
             if self.state is GatePassState.COMPLETE:
@@ -648,7 +712,7 @@ class TestCommitToComplete(_GateBase):
         self.assertLessEqual(out[0], last_drive[0])
         self.motor.left_mps = self.motor.right_mps = 0.0
         for _ in range(5):
-            cmd, _, tel = self.tick(_open_a(gate_z=1.2, width=1.35))
+            cmd, _, tel = self.tick(_wa(2.0))
         self.assertEqual((cmd.left_byte, cmd.right_byte), (N, N))
         self.assertEqual(self.state, GatePassState.IDLE)
         st = self.c.get_gate_pass_status()
@@ -656,11 +720,11 @@ class TestCommitToComplete(_GateBase):
         self.assertEqual(self.c.gate_pass_reader_request(), (False, None, None))
 
     def test_no_restart_without_a_new_request(self):
-        self.watch_to_aligning()
+        self.watch_to_survey()
         self.c.request_gate_pass_cancel()
-        self.tick(_open_a(gate_z=2.9))
+        self.tick(_wa())
         for _ in range(40):
-            _, _, tel = self.tick(_open_a(gate_z=2.9))
+            _, _, tel = self.tick(_wa())
         self.assertEqual(self.state, GatePassState.IDLE)
         self.assertEqual(tel["mode"], "MANUAL")
 
@@ -670,7 +734,12 @@ class TestConfig(unittest.TestCase):
         mod = GatePassConfig()
         for name in MEASURED_FIELDS:
             self.assertEqual(getattr(app_config.gate_pass, name), getattr(mod, name), name)
-        self.assertEqual(gate_pass_config_from(app_config.gate_pass), mod)
+        # The app config differs from the module default only in
+        # require_rgb_in_survey: True live, False for depth-only tests.
+        self.assertTrue(app_config.gate_pass.require_rgb_in_survey)
+        self.assertFalse(mod.require_rgb_in_survey)
+        self.assertEqual(gate_pass_config_from(app_config.gate_pass),
+                         dataclasses.replace(mod, require_rgb_in_survey=True))
 
     def test_measured_values(self):
         g = app_config.gate_pass
@@ -686,8 +755,8 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(ObstacleAvoidanceConfig().camera_height_m, 0.497)
 
     def test_bad_override_raises(self):
-        with pytest.raises(ValueError, match="heading-abort"):
-            gate_pass_config_from(SimpleNamespace(heading_abort_deg=3.0))
+        with pytest.raises(ValueError, match="robot_width_m"):
+            gate_pass_config_from(SimpleNamespace(robot_width_m=-1.0))
 
 
 class TestForceAbort(unittest.TestCase):

@@ -10,7 +10,7 @@ from __future__ import annotations
 import enum
 import math
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
@@ -54,7 +54,10 @@ class GatePassState(str, enum.Enum):
     WATCHING_CLOSED = "WATCHING_CLOSED"
     WATCHING_OPEN = "WATCHING_OPEN"
     CONFIRM_OPEN = "CONFIRM_OPEN"
-    ALIGNING = "ALIGNING"
+    # Parked survey (also the re-survey after a pivot), in-place pivot, then
+    # the straight committed drive. The pass owns the motors in these three.
+    SURVEY = "SURVEY"
+    AIM = "AIM"
     COMMITTING = "COMMITTING"
     COMPLETE = "COMPLETE"
     ABORTED = "ABORTED"
@@ -173,10 +176,10 @@ class GatePassConfig:
     gate_z_max_m: float = 4.0
     gate_smooth_rows: int = 7
     min_gate_score: int = 20
-    # ALIGNING tracks the acquired gate plane in [last - below, last + above]
-    # (floored at z_min_m, so it reaches below handoff_min_z_m and the
-    # not_aligned abort can fire). Near the gate only the posts are in view,
-    # so the tracked window has its own, lower, score floor.
+    # analyze_gate_bev(track_gate_z_m=...) tracks a gate plane in
+    # [last - below, last + above] (floored at z_min_m; analysis and replay
+    # tools only, the parked survey does not track). Near the gate only the
+    # posts are in view, so the tracked window has its own, lower, score floor.
     gate_track_below_m: float = 0.5
     gate_track_above_m: float = 0.3
     track_min_gate_score: int = 10
@@ -188,7 +191,6 @@ class GatePassConfig:
     max_lane_bearing_deg: float = 20.0
     closed_polls: int = 8
     open_polls: int = 15
-    open_lost_polls: int = 3
     fresh_frame_max_age_s: float = 0.2
     open_center_tolerance_m: float = 0.15
     same_gate_z_tolerance_m: float = 0.5
@@ -201,34 +203,83 @@ class GatePassConfig:
     person_clear_s: float = 1.0
     person_clear_range_m: float = 2.5
     creep_v_cmd: float = 0.30
-    align_pivot_deg: float = 10.0
+    # AIM pivot yaw (in place, v=0): pivot_yaw_min at a small error up to
+    # pivot_yaw_max at pivot_full_error_deg.
     pivot_yaw_max: float = 0.35
     pivot_yaw_min: float = 0.18
     pivot_full_error_deg: float = 90.0
-    k_bearing: float = 0.015
-    creep_yaw_max: float = 0.15
-    lane_jump_m: float = 0.25
-    # Maximum center shift allowed when the new opening still overlaps the
-    # previous opening by at least min_clear_width_m (e.g. a side T-post
-    # entering/leaving view along one edge of a wide open gate).
-    lane_jump_overlap_max_m: float = 0.60
-    gate_track_tolerance_m: float = 0.45
-    align_timeout_s: float = 20.0
-    handoff_z_m: float = 1.30
-    handoff_min_z_m: float = 1.00
-    handoff_max_offset_m: float = 0.08
-    handoff_max_bearing_deg: float = 3.0
-    handoff_max_yaw_rate_dps: float = 3.0
-    handoff_polls: int = 3
-    # FOV-aware wide-gate handoff (2026-12-13): on wide farm gates (>= 1.80 m,
-    # e.g. 2.65 m red gate), both posts exit OAK-D Lite's ~67 deg horizontal FOV
-    # around z ~ 2.0-2.2 m, before handoff_z_m (1.30 m). Commit early ONLY when
-    # both posts clear the robot half-width + worst-case heading drift + margin.
-    wide_handoff_enabled: bool = True
-    wide_handoff_min_width_m: float = 1.80
-    wide_handoff_z_m: float = 2.80
-    wide_handoff_margin_m: float = 0.35
-    wide_handoff_max_bearing_deg: float = 8.0
+    # --- SURVEY -> AIM -> COMMIT (2026-12-13, replaces ALIGNING) -------------
+    # ALIGNING judged the gate from single frames while moving; on 2026-12-13
+    # 15:57 a dual opening jittered between frames and the pass launched and
+    # then aborted mid-drive. Now the robot judges the opening parked, turns
+    # in place, and drives one straight committed line. Grok Build safety
+    # review: six conditions, each named below.
+    #
+    # SURVEY: parked (v=0, yaw=0) for survey_duration_s, at most survey_max_s.
+    survey_duration_s: float = 1.5
+    survey_max_s: float = 2.0
+    survey_min_frames: int = 12
+    # First to last survey frame: the frames must span the window.
+    survey_min_span_s: float = 1.0
+    # Fraction of ALL frames in the window (never an OPEN subset) that must be
+    # OPEN with both edges within survey_edge_tol_m and gate_z within
+    # survey_z_tol_m of the OPEN frames' medians.
+    survey_consistent_frac: float = 0.80
+    survey_edge_tol_m: float = 0.15
+    survey_z_tol_m: float = 0.30
+    # Parked: wheel mean speed above this, or a heading change above
+    # moved_heading_deg, refuses "robot_moved".
+    survey_max_wheel_mps: float = 0.05
+    # This many rail-vetoed frames (RGB bars across the lane) refuse.
+    survey_rail_veto_frames: int = 2
+    # No RGB on an OPEN survey frame refuses ("survey_no_rgb"). False in the
+    # module default so depth-only unit tests run; the live controller sets
+    # it True (config.gate_pass.require_rgb_in_survey).
+    require_rgb_in_survey: bool = False
+    # Grok condition 1: each side must keep this much after the robot half
+    # width, the aim + heading-abort drift and the edge tolerance.
+    survey_side_margin_m: float = 0.20
+    # AIM: pivot to the surveyed bearing when it is above aim_deadband_deg.
+    aim_deadband_deg: float = 3.0
+    # The pivot stops when the error is inside this (or crosses zero).
+    aim_stop_deg: float = 1.0
+    # Total yaw above |bearing| + this: runaway. Yaw the wrong way above
+    # aim_wrong_way_deg: wrong sign.
+    aim_overshoot_margin_deg: float = 5.0
+    aim_wrong_way_deg: float = 3.0
+    # A pivot must not become a drive.
+    aim_max_wheel_mps: float = 0.05
+    aim_timeout_s: float = 8.0
+    # The error must shrink by 1 deg within this, or "aim_no_progress".
+    aim_progress_s: float = 2.0
+    # After the pivot, wait at most this for |yaw rate| <= aim_settle_dps.
+    aim_settle_s: float = 1.5
+    aim_settle_dps: float = 3.0
+    # Re-surveys after a pivot (every pivot is re-surveyed); the re-survey
+    # must find the first opening rotated by the measured yaw (one lane
+    # inside the other within resurvey_edge_tol_m, gate within
+    # same_gate_z_tolerance_m).
+    max_resurveys: int = 1
+    resurvey_edge_tol_m: float = 0.30
+    # COMMIT: the heading is captured once, when |yaw rate| <= this.
+    commit_capture_max_yaw_rate_dps: float = 3.0
+    commit_settle_timeout_s: float = 1.5
+    # Grok condition 5: no fresh BEV frame for this long in AIM or COMMIT.
+    fresh_bev_abort_s: float = 0.3
+    # Grok condition 3: low_valid / tilt / ground_mismatch hold neutral and
+    # abort after this long (not on one frame, never "never").
+    quality_hold_abort_s: float = 0.5
+    # Grok condition 3: N of the last M fresh frames blocked (lane OCCUPIED /
+    # in-lane UNKNOWN, or RGB rails across the gap) aborts.
+    commit_block_n: int = 2
+    commit_block_m: int = 3
+    # Grok condition 6: the stall timer starts when the commanded speed
+    # crosses stall_speed_mps (0.30 x 0.39); the wheels must cross it within
+    # stall_window_s. Backstop without a commanded speed: below it for
+    # commit_slow_max_s while not holding.
+    stall_speed_mps: float = 0.117
+    stall_window_s: float = 0.8
+    commit_slow_max_s: float = 2.0
     # Measured 2026-12-12: camera to the rear of the chassis / mast, 44.5 in
     # = 1.130 m.
     camera_to_rear_m: float = 1.13
@@ -237,29 +288,25 @@ class GatePassConfig:
     # commit corridor, the 0.8 m person/animal stop and obstacle_max_height_m
     # stay in force for the whole rollout.
     clear_past_m: float = 4.9
-    max_commit_distance_m: float = 10.0
-    # 2.5 deg, not 3.0: with the measured width (0.85 m) and rear (1.13 m),
-    # 3.0 drifts 0.207 m over the 2.43 m travel, past the 0.200 m
-    # half-clearance of a 1.25 m lane; 2.5 drifts 0.186 m (__post_init__).
+    # Grok condition 6: never truncated. 4.0 + 1.13 + 4.9 = 10.03 m fits;
+    # a longer commit is refused parked.
+    max_commit_distance_m: float = 11.0
+    # Heading abort in COMMIT; with aim_deadband_deg it sets the drift budget
+    # of the survey margin (condition 1).
     heading_abort_deg: float = 2.5
-    stall_ratio: float = 0.30
-    stall_s: float = 0.5
     commit_speed_mps: float = 0.39
     collision_moving_ratio: float = 0.50
     collision_drop_ratio: float = 0.20
-    # Caps the (distance / speed) * 1.5 + 2 s formula. 10 m at 0.39 m/s is
-    # 40.5 s, so the cap stays above every legal commit, including the 16 ft
-    # rollout. A 16 s cap aborted that rollout before the gate could swing.
-    commit_timeout_max_s: float = 42.0
+    # Reverse wheel speed beyond this in COMMITTING is a collision. COMMIT
+    # starts parked, where eRPM noise reads a few mm/s either way.
+    collision_reverse_mps: float = 0.03
+    # Caps the (distance / speed) * 1.5 + 2 s formula. 11 m at 0.39 m/s is
+    # 44.3 s, so the cap stays above every legal commit, including the 16 ft
+    # rollout.
+    commit_timeout_max_s: float = 45.0
     corridor_abort_m: float = 1.0
     odometry_max_age_s: float = 0.2
     depth_stale_s: float = 0.5
-    align_fresh_frame_s: float = 0.3
-    # ALIGNING only. A chassis pitch over pasture grass reports UNKNOWN /
-    # ground_mismatch for a frame or two (~0.2 s). Hold neutral and abort
-    # gap_lost only after this long of continuous ground_mismatch. COMMITTING
-    # still aborts on the first such frame.
-    align_ground_mismatch_abort_s: float = 0.5
     heading_stale_s: float = 0.5
     moved_distance_m: float = 0.05
     moved_heading_deg: float = 2.0
@@ -333,8 +380,6 @@ class GatePassConfig:
             raise ValueError("obstacle_min_height_m must be < obstacle_max_height_m")
         if self.min_clear_width_m < self.robot_width_m + 0.2:
             raise ValueError("min_clear_width_m is tighter than robot_width_m + 0.2")
-        if self.handoff_z_m <= self.handoff_min_z_m:
-            raise ValueError("handoff_z_m must be > handoff_min_z_m")
         if not (0.0 < self.creep_v_cmd <= 0.4):
             raise ValueError("creep_v_cmd must be in (0, 0.4]")
         if self.max_commit_distance_m > 12.0:
@@ -355,23 +400,13 @@ class GatePassConfig:
             raise ValueError("min_near_valid_frac must be in [0, min_valid_frac]")
         if self.local_ground_max_dh_m < 0.0 or not (0.0 <= self.local_ground_max_tilt_deg <= self.max_tilt_deg):
             raise ValueError("local_ground_max_dh_m must be >= 0 and local_ground_max_tilt_deg in [0, max_tilt_deg]")
-        if (
-            self.wide_handoff_margin_m < 0.15
-            or self.wide_handoff_z_m < self.handoff_z_m
-            or self.wide_handoff_min_width_m < self.min_clear_width_m
-        ):
-            raise ValueError("wide_handoff bounds invalid")
         for name in (
             "watch_timeout_s",
             "confirm_window_s",
             "person_clear_s",
-            "align_timeout_s",
-            "stall_s",
             "commit_timeout_max_s",
             "odometry_max_age_s",
             "depth_stale_s",
-            "align_fresh_frame_s",
-            "align_ground_mismatch_abort_s",
             "heading_stale_s",
             "fresh_frame_max_age_s",
             "sticks_neutral_required_s",
@@ -430,17 +465,60 @@ class GatePassConfig:
         half_clear = (self.min_clear_width_m - self.robot_width_m) / 2.0
         if half_clear <= 0.0:
             raise ValueError("min_clear_width_m must exceed robot_width_m")
-        travel = self.handoff_z_m + self.camera_to_rear_m
-        drift = self.handoff_max_offset_m + math.tan(
-            math.radians(self.heading_abort_deg)
-        ) * travel
-        if drift > half_clear + 1e-12:
-            raise ValueError(
-                "heading-abort lateral drift "
-                f"{drift:.4f} m exceeds half-clearance {half_clear:.4f} m "
-                f"(heading_abort_deg={self.heading_abort_deg}, "
-                f"min_clear_width_m={self.min_clear_width_m})"
-            )
+        for name in (
+            "survey_duration_s",
+            "survey_max_s",
+            "survey_edge_tol_m",
+            "survey_z_tol_m",
+            "aim_deadband_deg",
+            "aim_stop_deg",
+            "aim_timeout_s",
+            "aim_progress_s",
+            "aim_settle_s",
+            "fresh_bev_abort_s",
+            "quality_hold_abort_s",
+            "stall_speed_mps",
+            "stall_window_s",
+            "commit_slow_max_s",
+            "commit_speed_mps",
+            "commit_settle_timeout_s",
+        ):
+            if not getattr(self, name) > 0.0:
+                raise ValueError(f"{name} must be > 0")
+        for name in (
+            "survey_max_wheel_mps",
+            "survey_side_margin_m",
+            "aim_overshoot_margin_deg",
+            "aim_wrong_way_deg",
+            "aim_max_wheel_mps",
+            "resurvey_edge_tol_m",
+        ):
+            if getattr(self, name) < 0.0:
+                raise ValueError(f"{name} must be >= 0")
+        if self.survey_max_s < self.survey_duration_s:
+            raise ValueError("survey_max_s must be >= survey_duration_s")
+        if self.survey_min_span_s > self.survey_duration_s:
+            raise ValueError("survey_min_span_s must be <= survey_duration_s")
+        if self.survey_min_frames < 3:
+            raise ValueError("survey_min_frames must be >= 3")
+        if not (0.5 <= self.survey_consistent_frac <= 1.0):
+            raise ValueError("survey_consistent_frac must be in [0.5, 1]")
+        if self.survey_rail_veto_frames < 1:
+            raise ValueError("survey_rail_veto_frames must be >= 1")
+        if self.aim_stop_deg > self.aim_deadband_deg:
+            raise ValueError("aim_stop_deg must be <= aim_deadband_deg")
+        if self.aim_deadband_deg >= self.max_lane_bearing_deg:
+            raise ValueError("aim_deadband_deg must be < max_lane_bearing_deg")
+        if self.max_resurveys < 0:
+            raise ValueError("max_resurveys must be >= 0")
+        if not (1 <= self.commit_block_n <= self.commit_block_m):
+            raise ValueError("commit_block_n must be in [1, commit_block_m]")
+        if self.stall_speed_mps >= self.commit_speed_mps:
+            raise ValueError("stall_speed_mps must be < commit_speed_mps")
+        # The shortest legal commit (gate at gate_z_min_m) must fit; a longer
+        # one is refused parked, never truncated (Grok condition 6).
+        if self.gate_z_min_m + self.camera_to_rear_m + self.clear_past_m > self.max_commit_distance_m:
+            raise ValueError("max_commit_distance_m cannot fit a gate at gate_z_min_m")
 
     @property
     def nx(self) -> int:
@@ -460,6 +538,13 @@ MEASURED_FIELDS = (
     "camera_height_m",
     "robot_width_m",
     "heading_abort_deg",
+)
+
+
+# Survey settings config.GatePassConfig also carries. The module default of
+# require_rgb_in_survey is False (depth-only tests); the app config is True.
+SURVEY_FIELDS = (
+    "require_rgb_in_survey",
 )
 
 
@@ -497,6 +582,10 @@ def gate_pass_config_from(app_cfg: Any) -> GatePassConfig:
         value = getattr(app_cfg, name, None)
         if value is not None:
             kw[name] = bool(value) if name == "reposition_enabled" else float(value)
+    for name in SURVEY_FIELDS:
+        value = getattr(app_cfg, name, None)
+        if value is not None:
+            kw[name] = bool(value)
     return GatePassConfig(**kw)
 
 
@@ -868,8 +957,12 @@ def detect_cross_gap_rails(
     gate_z_m: float,
     x_left_m: float,
     x_right_m: float,
+    far_plane: bool = True,
 ) -> Optional[int]:
     """Count horizontal bars crossing the lane in the RGB frame.
+
+    far_plane False checks the given plane only (COMMITTING, where the plane
+    is the frozen surveyed gate and a fence beyond it must not abort).
 
     None when there is no RGB, the check is off, or the lane is out of view.
     The ROI is the lane's image columns at the gate plane (inset by
@@ -937,7 +1030,7 @@ def detect_cross_gap_rails(
     # window over its own rows. A wrong (near) plane must not hide rails
     # ~6 px thick at 3 m behind a 14 px probe (red-gate recording
     # 2026-12-13, frames 44-49).
-    planes = sorted({gz, max(gz, cfg.gate_z_max_m)})
+    planes = sorted({gz, max(gz, cfg.gate_z_max_m)}) if far_plane else [gz]
     bands = [row_band(z) for z in planes]
     if any(b is None for b in bands):
         return None
@@ -1489,11 +1582,42 @@ def analyze_gate_bev(
     extra_blockers: Optional[np.ndarray] = None,
     committed_distance_m: Optional[float] = None,
     track_gate_z_m: Optional[float] = None,
+    rail_lane: Optional[tuple] = None,
+) -> GateAnalysis:
+    """Classify the BEV (see _analyze_gate_bev_core).
+
+    rail_lane: (x_left_m, x_right_m, gate_z_m) of the frozen surveyed lane in
+    COMMITTING (`GatePassController.commit_rail_lane`). The RGB rail check
+    then runs on that lane at that plane only, on every frame, whatever the
+    verdict (Grok condition 3: the rail veto stays on in COMMIT).
+    rail_count None = no RGB or the plane is out of view.
+    """
+    analysis = _analyze_gate_bev_core(
+        bev, cfg, extra_blockers, committed_distance_m, track_gate_z_m
+    )
+    if rail_lane is None:
+        return analysis
+    try:
+        x_l, x_r, z = (float(v) for v in rail_lane)
+    except (TypeError, ValueError):
+        return analysis
+    if not (_finite(x_l) and _finite(x_r) and _finite(z)) or z < cfg.z_min_m:
+        return replace(analysis, rail_count=None)
+    rails = detect_cross_gap_rails(bev, cfg, z, x_l, x_r, far_plane=False)
+    return replace(analysis, rail_count=rails)
+
+
+def _analyze_gate_bev_core(
+    bev: BevGrid,
+    cfg: GatePassConfig,
+    extra_blockers: Optional[np.ndarray] = None,
+    committed_distance_m: Optional[float] = None,
+    track_gate_z_m: Optional[float] = None,
 ) -> GateAnalysis:
     """Classify the BEV. UNKNOWN columns are never part of an OPEN lane.
 
-    track_gate_z_m: the gate plane ALIGNING is tracking
-    (`GatePassController.gate_search_hint_m`). None = acquisition window
+    track_gate_z_m: a gate plane to track (replay and analysis tools; the
+    parked survey uses the acquisition window). None = acquisition window
     [gate_z_min_m, gate_z_max_m]. Only the plane search and the visibility
     depth change; every column test is the same.
     """
@@ -1695,8 +1819,9 @@ def analyze_gate_bev(
         width, x_l, x_r, center, bearing, lane_frac = chosen_metrics
         if abs(bearing) <= cfg.max_lane_bearing_deg:
             # A closed bar gate whose stiles alone reached depth: rails seen
-            # across the lane in RGB make it CLOSED. Not in COMMITTING (the
-            # gate plane is behind the nose; the lane check runs there).
+            # across the lane in RGB make it CLOSED. In COMMITTING the check
+            # runs on the frozen surveyed lane instead (analyze_gate_bev
+            # rail_lane).
             rails = None if committing else detect_cross_gap_rails(bev, cfg, gate_z_m, x_l, x_r)
             railed = rails is not None and rails >= int(cfg.rail_min_count)
             return GateAnalysis(
@@ -1997,45 +2122,248 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
+# Exit reasons of SURVEY / AIM / COMMITTING in words (status "exit_detail"
+# carries the numbers). Every SURVEY and AIM reason ends the pass with the
+# wheels parked or pivoting in place: nothing has driven forward.
+EXIT_REASON_TEXT = {
+    "survey_too_few_frames": "too few depth frames in the parked survey",
+    "survey_not_open": "gate not OPEN in 80% of the survey frames",
+    "survey_inconsistent": "opening not steady over the survey (edges or distance jump)",
+    "survey_no_rgb": "no RGB frame for the rail check in the survey",
+    "survey_not_same_gate": "the surveyed opening is not the gate seen closed",
+    "rails_across_gap": "rails across the gap (RGB)",
+    "bearing_too_large": "opening too far to the side to aim",
+    "margin_too_small": "opening too narrow for the aim and heading budget",
+    "commit_too_long": "commit distance over the cap",
+    "robot_moved": "robot moved during the parked survey",
+    "aim_wrong_way": "pivot turned the wrong way",
+    "aim_runaway": "pivot turned past the target",
+    "aim_creep": "pivot crept forward or back",
+    "aim_no_progress": "pivot made no progress",
+    "aim_timeout": "pivot took too long",
+    "aim_not_settled": "robot still turning after the pivot",
+    "aim_not_converged": "still off the opening after the re-survey",
+    "resurvey_mismatch": "re-survey found a different opening",
+    "yaw_not_settled": "robot still turning at the commit",
+    "bev_stale": "no fresh gate frame for 0.3 s",
+    "gap_lost": "depth quality lost for 0.5 s",
+    "lane_blocked": "something in the lane (2 of 3 frames)",
+    "heading_deviation": "heading drifted past the abort limit",
+    "stall": "wheels did not reach speed",
+    "collision": "sudden stop or reverse (collision)",
+    "commit_timeout": "commit took too long",
+}
+
+_QUALITY_REASONS = ("low_valid", "tilt", "ground_mismatch")
+
+
+@dataclass(frozen=True)
+class SurveyFrame:
+    """One fresh analysed frame taken while parked."""
+
+    frame_ts: float
+    status: GateVerdict
+    reason: str
+    x_left_m: Optional[float]
+    x_right_m: Optional[float]
+    gate_z_m: Optional[float]
+    rail_count: Optional[int]
+
+    @classmethod
+    def from_analysis(cls, frame_ts: float, a: GateAnalysis) -> "SurveyFrame":
+        return cls(
+            frame_ts=float(frame_ts),
+            status=a.status,
+            reason=str(a.blocked_reason),
+            x_left_m=None if a.x_left_m is None else float(a.x_left_m),
+            x_right_m=None if a.x_right_m is None else float(a.x_right_m),
+            gate_z_m=None if a.gate_z_m is None else float(a.gate_z_m),
+            rail_count=getattr(a, "rail_count", None),
+        )
+
+
+@dataclass(frozen=True)
+class SurveyResult:
+    """The opening as surveyed (camera frame, medians of the OPEN frames)."""
+
+    x_left_m: float
+    x_right_m: float
+    gate_z_m: float
+    center_x_m: float
+    bearing_deg: float
+    width_m: float
+    side_margin_m: float
+    drift_m: float
+    commit_d_m: float
+    frames: int
+    consistent: int
+
+
+def survey_side_margin_m(width_m: float, gate_z_m: float, cfg: GatePassConfig) -> tuple[float, float]:
+    """(margin per side, drift) for a lane width_m wide at gate_z_m (Grok 1).
+
+    The robot aims at the lane centre within aim_deadband_deg and holds the
+    commit heading within heading_abort_deg. The rear passes the gate plane
+    after gate_z + camera_to_rear; drift = tan(sum) * that. Each side keeps
+    width/2 - robot/2 - drift - survey_edge_tol_m.
+    """
+    drift = math.tan(math.radians(cfg.aim_deadband_deg + cfg.heading_abort_deg)) * (
+        float(gate_z_m) + cfg.camera_to_rear_m
+    )
+    margin = 0.5 * float(width_m) - 0.5 * cfg.robot_width_m - drift - cfg.survey_edge_tol_m
+    return margin, drift
+
+
+def rotate_opening(
+    x_left_m: float, x_right_m: float, gate_z_m: float, yaw_deg: float
+) -> tuple[float, float, float]:
+    """The posts (x_left, z) and (x_right, z) seen after a clockwise turn of
+    yaw_deg in place: (x_left', x_right', mean z'). A turn right moves the
+    opening left in the image. The camera's offset from the pivot centre
+    (<= ~0.1 m at 20 deg) is inside resurvey_edge_tol_m."""
+    psi = math.radians(float(yaw_deg))
+    c, s = math.cos(psi), math.sin(psi)
+    z = float(gate_z_m)
+    xl = float(x_left_m) * c - z * s
+    zl = float(x_left_m) * s + z * c
+    xr = float(x_right_m) * c - z * s
+    zr = float(x_right_m) * s + z * c
+    return xl, xr, 0.5 * (zl + zr)
+
+
+def evaluate_survey(
+    frames: Sequence[SurveyFrame],
+    cfg: GatePassConfig,
+    closed_ref: Optional[GateAnalysis] = None,
+    expect: Optional[tuple[float, float, float]] = None,
+) -> tuple[Optional[SurveyResult], Optional[str], str]:
+    """Judge a parked survey. (result, None, "") or (None, code, detail).
+
+    The 80 % rule counts ALL frames of the window in the denominator: an
+    OPEN subset is never picked. Missing RGB on an OPEN frame (with
+    require_rgb_in_survey) makes that frame not count. closed_ref: the gate
+    seen closed (WATCH); the opening must lie inside it. expect: the first
+    survey rotated by the measured pivot (re-survey).
+    """
+    n = len(frames)
+    if n < int(cfg.survey_min_frames):
+        return None, "survey_too_few_frames", f"{n} frames, need {int(cfg.survey_min_frames)}"
+    span = frames[-1].frame_ts - frames[0].frame_ts
+    if span + 1e-9 < cfg.survey_min_span_s:
+        return None, "survey_too_few_frames", f"frames span {span:.2f} s, need {cfg.survey_min_span_s:.2f} s"
+    rail_min = int(cfg.rail_min_count)
+    railed = sum(
+        1 for f in frames
+        if f.reason == "rails_across_gap" or (f.rail_count is not None and f.rail_count >= rail_min)
+    )
+    if railed >= int(cfg.survey_rail_veto_frames):
+        return None, "rails_across_gap", f"rails across the gap in {railed} of {n} frames"
+    opens = [
+        f for f in frames
+        if f.status is GateVerdict.OPEN
+        and f.x_left_m is not None and f.x_right_m is not None and f.gate_z_m is not None
+    ]
+    need = cfg.survey_consistent_frac * n - 1e-9
+    pct = int(round(cfg.survey_consistent_frac * 100))
+    if len(opens) < need:
+        return None, "survey_not_open", f"OPEN in {len(opens)} of {n} frames, need {pct}%"
+    med_l = float(np.median([f.x_left_m for f in opens]))
+    med_r = float(np.median([f.x_right_m for f in opens]))
+    med_z = float(np.median([f.gate_z_m for f in opens]))
+    steady = [
+        f for f in opens
+        if abs(f.x_left_m - med_l) <= cfg.survey_edge_tol_m + 1e-9
+        and abs(f.x_right_m - med_r) <= cfg.survey_edge_tol_m + 1e-9
+        and abs(f.gate_z_m - med_z) <= cfg.survey_z_tol_m + 1e-9
+    ]
+    good = [f for f in steady if f.rail_count is not None] if cfg.require_rgb_in_survey else steady
+    if len(good) < need:
+        if len(steady) >= need:
+            return None, "survey_no_rgb", f"RGB rail check on {len(good)} of {n} frames, need {pct}%"
+        lefts = [f.x_left_m for f in opens]
+        rights = [f.x_right_m for f in opens]
+        zs = [f.gate_z_m for f in opens]
+        return None, "survey_inconsistent", (
+            f"steady in {len(steady)} of {n} frames, need {pct}% "
+            f"(left {min(lefts):+.2f}..{max(lefts):+.2f} m, right {min(rights):+.2f}..{max(rights):+.2f} m, "
+            f"gate {min(zs):.2f}..{max(zs):.2f} m)"
+        )
+    width = med_r - med_l
+    center = 0.5 * (med_l + med_r)
+    bearing = math.degrees(math.atan2(center, med_z))
+    if closed_ref is not None:
+        ok = (
+            closed_ref.gate_z_m is not None
+            and closed_ref.barrier_x_min_m is not None
+            and closed_ref.barrier_x_max_m is not None
+            and abs(med_z - float(closed_ref.gate_z_m)) <= cfg.same_gate_z_tolerance_m
+            and med_l >= float(closed_ref.barrier_x_min_m) - cfg.cell_m
+            and med_r <= float(closed_ref.barrier_x_max_m) + cfg.cell_m
+        )
+        if not ok:
+            return None, "survey_not_same_gate", (
+                f"opening {med_l:+.2f}..{med_r:+.2f} m at {med_z:.2f} m is not the closed gate"
+            )
+    if expect is not None:
+        # Same opening: one lane inside the other within the tolerance. An
+        # edge the FOV cut off in the first survey can come into view after
+        # the pivot (the lane grows); a jump to another gap fails both ways.
+        el, er, ez = expect
+        tol = cfg.resurvey_edge_tol_m
+        inside_new = med_l <= el + tol and med_r >= er - tol
+        inside_old = el <= med_l + tol and er >= med_r - tol
+        if not (inside_new or inside_old) or abs(med_z - ez) > cfg.same_gate_z_tolerance_m:
+            return None, "resurvey_mismatch", (
+                f"re-survey {med_l:+.2f}..{med_r:+.2f} m at {med_z:.2f} m, "
+                f"expected {el:+.2f}..{er:+.2f} m at {ez:.2f} m"
+            )
+    if abs(bearing) > cfg.max_lane_bearing_deg:
+        return None, "bearing_too_large", (
+            f"bearing {bearing:+.1f} deg, limit {cfg.max_lane_bearing_deg:g} deg"
+        )
+    margin, drift = survey_side_margin_m(width, med_z, cfg)
+    if margin + 1e-9 < cfg.survey_side_margin_m:
+        return None, "margin_too_small", (
+            f"lane {width:.2f} m at {med_z:.2f} m leaves {margin:.2f} m per side after "
+            f"{drift:.2f} m drift and {cfg.survey_edge_tol_m:.2f} m edge tolerance; "
+            f"need {cfg.survey_side_margin_m:.2f} m"
+        )
+    commit_d = med_z + cfg.camera_to_rear_m + cfg.clear_past_m
+    if commit_d > cfg.max_commit_distance_m + 1e-9:
+        return None, "commit_too_long", (
+            f"commit {commit_d:.2f} m over the {cfg.max_commit_distance_m:.2f} m cap (gate at {med_z:.2f} m)"
+        )
+    return SurveyResult(
+        x_left_m=med_l,
+        x_right_m=med_r,
+        gate_z_m=med_z,
+        center_x_m=center,
+        bearing_deg=bearing,
+        width_m=width,
+        side_margin_m=margin,
+        drift_m=drift,
+        commit_d_m=commit_d,
+        frames=n,
+        consistent=len(good),
+    ), None, ""
+
+
 class GatePassController:
     def __init__(self, cfg: GatePassConfig) -> None:
         self._cfg = cfg
         self._state = GatePassState.IDLE
         self._debouncer = GapDebouncer(cfg)
         self._exit_reason: Optional[str] = None
+        # The exit reason with its numbers (survey refusals, AIM aborts).
+        self._exit_detail: Optional[str] = None
         self._refused: Optional[str] = None
         # The refusal in words, and why GO would be refused right now (None
         # = GO would be taken). Both are for the phone card and the journal.
         self._refused_detail: Optional[str] = None
         self._go_block: Optional[str] = None
         self._last_now: Optional[float] = None
-        self._watch_since: Optional[float] = None
-        self._confirm_since: Optional[float] = None
-        self._align_since: Optional[float] = None
-        self._commit_since: Optional[float] = None
-        self._person_clear_since: Optional[float] = None
-        self._seen_heading: Optional[float] = None
-        self._watch_dist_m: float = 0.0
-        self._last_open_center: Optional[float] = None
-        self._last_open_run: Optional[tuple[float, float]] = None
-        self._last_gate_z: Optional[float] = None
-        self._last_gate_ts: Optional[float] = None
-        self._gate_ref_travel_m: float = 0.0
-        self._align_travel_m: float = 0.0
-        self._track_gate_z: Optional[float] = None
-        self._last_fresh_ts: Optional[float] = None
-        self._handoff_streak: int = 0
-        self._ground_mismatch_since: Optional[float] = None
-        self._align_target_heading: Optional[float] = None
-        self._target_heading: Optional[float] = None
-        self._commit_d: float = 0.0
-        self._travel_m: float = 0.0
-        self._lane_left: Optional[float] = None
-        self._lane_right: Optional[float] = None
-        self._stall_since: Optional[float] = None
-        self._prev_mean_mps: Optional[float] = None
-        self._last_frame_ts: Optional[float] = None
         self._reposition: Optional[Any] = None
+        self._reset_session()
 
     @property
     def state(self) -> GatePassState:
@@ -2043,14 +2371,18 @@ class GatePassController:
 
     @property
     def gate_search_hint_m(self) -> Optional[float]:
-        """The caller passes this as analyze_gate_bev(track_gate_z_m=...).
+        """analyze_gate_bev(track_gate_z_m=...).
 
-        The last gate plane seen in ALIGNING; None in every other state, so
-        acquisition from IDLE / WATCHING_* / CONFIRM_OPEN keeps the 1.5 m floor.
+        The re-survey after a pivot (and the pivot itself): the first
+        survey's gate plane rotated by the measured yaw. A fence seen
+        10-20 deg off square spreads over more BEV rows than the 20-cell
+        acquisition floor allows; the tracked window (track_min_gate_score)
+        is built for that. None everywhere else: the watch and the first
+        survey use the acquisition window [gate_z_min_m, gate_z_max_m].
         """
-        if self._state is not GatePassState.ALIGNING:
+        if self._state not in (GatePassState.SURVEY, GatePassState.AIM):
             return None
-        return self._track_gate_z
+        return self._resurvey_hint_z
 
     @property
     def committed_remaining_m(self) -> Optional[float]:
@@ -2064,8 +2396,22 @@ class GatePassController:
         return max(self._cfg.cell_m, self._commit_d - self._travel_m)
 
     @property
+    def commit_rail_lane(self) -> Optional[tuple[float, float, float]]:
+        """analyze_gate_bev(rail_lane=...) in COMMITTING: the surveyed lane
+        at the surveyed gate plane, nearer by the travel. None elsewhere or
+        once the plane is behind the nearest BEV row."""
+        if self._state is not GatePassState.COMMITTING or self._commit_survey is None:
+            return None
+        sv = self._commit_survey
+        z = sv.gate_z_m - self._travel_m
+        if z < self._cfg.z_min_m:
+            return None
+        return (sv.x_left_m, sv.x_right_m, z)
+
+    @property
     def is_driving(self) -> bool:
-        return self._state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+        """The pass owns the motors (mode GATE_PASS): SURVEY, AIM, COMMITTING."""
+        return self._state in (GatePassState.SURVEY, GatePassState.AIM, GatePassState.COMMITTING)
 
     def force_abort(self, reason: str) -> bool:
         """End a running pass or watch now (the caller's own abort, e.g. a
@@ -2077,6 +2423,7 @@ class GatePassController:
             return False
         self._state = GatePassState.ABORTED
         self._exit_reason = str(reason)
+        self._exit_detail = None
         self._target_heading = None
         return True
 
@@ -2089,36 +2436,51 @@ class GatePassController:
             "travel_m": self._travel_m,
             "commit_d": self._commit_d,
             "exit_reason": self._exit_reason,
+            "exit_detail": self._exit_detail,
+            "resurveys": self._resurveys,
         }
 
     def _reset_session(self) -> None:
         self._debouncer.reset()
-        self._watch_since = None
-        self._confirm_since = None
-        self._align_since = None
-        self._commit_since = None
-        self._person_clear_since = None
-        self._seen_heading = None
-        self._watch_dist_m = 0.0
-        self._last_open_center = None
-        self._last_open_run = None
-        self._last_gate_z = None
-        self._last_gate_ts = None
-        self._gate_ref_travel_m = 0.0
-        self._align_travel_m = 0.0
-        self._track_gate_z = None
-        self._last_fresh_ts = None
-        self._handoff_streak = 0
-        self._ground_mismatch_since = None
-        self._align_target_heading = None
-        self._target_heading = None
-        self._commit_d = 0.0
-        self._travel_m = 0.0
-        self._lane_left = None
-        self._lane_right = None
-        self._stall_since = None
-        self._prev_mean_mps = None
-        self._last_frame_ts = None
+        self._watch_since: Optional[float] = None
+        self._confirm_since: Optional[float] = None
+        self._person_clear_since: Optional[float] = None
+        self._seen_heading: Optional[float] = None
+        self._watch_dist_m: float = 0.0
+        self._last_fresh_ts: Optional[float] = None
+        self._last_frame_ts: Optional[float] = None
+        # SURVEY
+        self._survey_since: Optional[float] = None
+        self._survey_heading: Optional[float] = None
+        self._survey_frames: list[SurveyFrame] = []
+        self._first_survey: Optional[SurveyResult] = None
+        self._first_survey_heading: Optional[float] = None
+        self._resurveys: int = 0
+        self._last_survey: Optional[SurveyResult] = None
+        self._resurvey_hint_z: Optional[float] = None
+        # AIM
+        self._aim_since: Optional[float] = None
+        self._aim_h0: Optional[float] = None
+        self._aim_bearing: float = 0.0
+        self._aim_target: Optional[float] = None
+        self._aim_best_err: Optional[float] = None
+        self._aim_best_since: Optional[float] = None
+        self._aim_settle_since: Optional[float] = None
+        # COMMITTING
+        self._commit_survey: Optional[SurveyResult] = None
+        self._commit_pending_since: Optional[float] = None
+        self._commit_since: Optional[float] = None
+        self._target_heading: Optional[float] = None
+        self._commit_d: float = 0.0
+        self._travel_m: float = 0.0
+        self._lane_left: Optional[float] = None
+        self._lane_right: Optional[float] = None
+        self._hold_since: Optional[float] = None
+        self._lane_window: list[bool] = []
+        self._rail_window: list[bool] = []
+        self._stall_since: Optional[float] = None
+        self._slow_since: Optional[float] = None
+        self._prev_mean_mps: Optional[float] = None
 
     def _output(
         self,
@@ -2139,16 +2501,18 @@ class GatePassController:
             v_cmd = 0.0
         if not math.isfinite(yaw_cmd):
             yaw_cmd = 0.0
-        if self._state is GatePassState.COMMITTING:
+        # The IMU heading hold runs only while COMMITTING drives forward: not
+        # in SURVEY (parked), AIM (raw pivot), the capture wait or a quality
+        # hold (v=0 must stay neutral, not pivot on the hold's correction).
+        if self._state is GatePassState.COMMITTING and drive and v_cmd > 0.0:
             target = self._target_heading
-        elif self._state is GatePassState.ALIGNING and yaw_cmd == 0.0:
-            target = self._align_target_heading
         else:
             target = None
         gap_status = None
         if analysis is not None:
             st = analysis.status
             gap_status = st.value if isinstance(st, enum.Enum) else str(st)
+        sv = self._last_survey
         status = {
             "state": self._state.value,
             "gap_status": gap_status,
@@ -2158,11 +2522,18 @@ class GatePassController:
             "blocked_reason": None if analysis is None else analysis.blocked_reason,
             "lane_valid_frac": None if analysis is None else _json_safe(analysis.lane_valid_frac),
             "exit_reason": self._exit_reason,
+            "exit_detail": self._exit_detail,
             "seen_closed": self._debouncer.seen_closed,
             "open_and_clear": self._debouncer.open_and_clear,
             "refused_detail": self._refused_detail if self._refused is not None else None,
             "go_block": self._go_block,
             "rail_count": None if analysis is None else _json_safe(getattr(analysis, "rail_count", None)),
+            "survey_frames": len(self._survey_frames) if self._state is GatePassState.SURVEY else None,
+            "resurveys": self._resurveys,
+            "survey_width_m": None if sv is None else round(sv.width_m, 3),
+            "survey_gate_z_m": None if sv is None else round(sv.gate_z_m, 3),
+            "survey_bearing_deg": None if sv is None else round(sv.bearing_deg, 2),
+            "survey_side_margin_m": None if sv is None else round(sv.side_margin_m, 3),
         }
         status.update(self._reposition_status())
         return GatePassOutput(
@@ -2189,11 +2560,14 @@ class GatePassController:
             "reposition_lateral_m": None if rep is None else _json_safe(getattr(rep, "lateral_m", None)),
         }
 
-    def _abort(self, reason: str, inp: GatePassInput, was_driving: bool) -> GatePassOutput:
+    def _abort(
+        self, reason: str, inp: GatePassInput, was_driving: bool, detail: Optional[str] = None
+    ) -> GatePassOutput:
         self._state = GatePassState.ABORTED
         self._exit_reason = reason
-        self._align_target_heading = None
+        self._exit_detail = detail or EXIT_REASON_TEXT.get(reason)
         self._target_heading = None
+        self._last_now = inp.now
         return self._output(
             drive=False, v_cmd=0.0, yaw_cmd=0.0, exit_to_manual=was_driving, analysis=inp.analysis
         )
@@ -2329,6 +2703,10 @@ class GatePassController:
         return None
 
     def _driving_abort(self, inp: GatePassInput) -> Optional[str]:
+        """Every gate of SURVEY, AIM and COMMITTING (Grok condition 4): the
+        2.5 m person cone, unknown range, the person stop hold, stale
+        vision / depth / heading / odometry, the 1.0 m corridor, sticks,
+        cancel, disarm, phone E-STOP. Every abort zeroes v and yaw."""
         reason = self._watch_abort(inp)
         if reason:
             return reason
@@ -2394,120 +2772,200 @@ class GatePassController:
             return "robot_moved"
         return None
 
-    def _enter_aligning(self, inp: GatePassInput, analysis: GateAnalysis) -> GatePassOutput:
-        self._state = GatePassState.ALIGNING
-        self._align_since = inp.now
-        self._handoff_streak = 0
-        self._last_open_center = analysis.center_x_m
-        self._last_open_run = (
-            (float(analysis.x_left_m), float(analysis.x_right_m))
-            if (analysis.x_left_m is not None and analysis.x_right_m is not None)
-            else None
-        )
-        self._last_gate_z = None
-        self._last_gate_ts = None
-        self._align_travel_m = 0.0
-        self._gate_ref_travel_m = 0.0
-        self._track_gate_z = analysis.gate_z_m
-        self._align_target_heading = None
-        self._update_align_target_heading(inp, analysis)
+    # -- SURVEY ---------------------------------------------------------------
+
+    def _enter_survey(self, inp: GatePassInput, analysis: Optional[GateAnalysis], *, first: bool) -> GatePassOutput:
+        self._state = GatePassState.SURVEY
+        self._survey_since = inp.now
+        self._survey_heading = float(inp.heading_deg)
+        self._survey_frames = []
         self._last_now = inp.now
-        v_cmd, yaw_cmd = self._align_commands(analysis)
-        return self._output(drive=True, v_cmd=v_cmd, yaw_cmd=yaw_cmd, enter=True, analysis=analysis)
+        return self._output(drive=True, v_cmd=0.0, yaw_cmd=0.0, enter=first, analysis=analysis)
 
-    def _update_align_target_heading(self, inp: GatePassInput, analysis: GateAnalysis) -> None:
-        if (
-            analysis.status is not GateVerdict.OPEN
-            or analysis.bearing_deg is None
-            or inp.heading_deg is None
-            or not _finite(analysis.bearing_deg)
-            or not _finite(inp.heading_deg)
-        ):
-            return
-        bearing = float(analysis.bearing_deg)
-        if abs(bearing) > self._cfg.align_pivot_deg:
-            self._align_target_heading = None
-            return
-        raw_target = (float(inp.heading_deg) + bearing) % 360.0
-        if self._align_target_heading is None:
-            self._align_target_heading = raw_target
-            return
-        delta = _heading_delta_deg(raw_target, self._align_target_heading)
-        if abs(delta) >= 1.0:
-            self._align_target_heading = (self._align_target_heading + 0.25 * delta) % 360.0
-
-    def _align_commands(self, analysis: GateAnalysis) -> tuple[float, float]:
-        bearing = float(analysis.bearing_deg or 0.0)
-        if abs(bearing) > self._cfg.align_pivot_deg:
-            span = max(1e-6, self._cfg.pivot_full_error_deg)
-            mag = self._cfg.pivot_yaw_min + (
-                self._cfg.pivot_yaw_max - self._cfg.pivot_yaw_min
-            ) * min(1.0, abs(bearing) / span)
-            yaw = math.copysign(mag, bearing)
-            return 0.0, float(yaw)
-        # Creep straight with yaw_cmd=0.0; ImuSteeringCompensator tracks
-        # target_heading_deg smoothly without motor_deadband_byte bang-bang.
-        return self._cfg.creep_v_cmd, 0.0
-
-    def _handoff_ready(self, inp: GatePassInput, analysis: GateAnalysis) -> bool:
-        if analysis.status is not GateVerdict.OPEN:
-            return False
-        if analysis.gate_z_m is None or analysis.center_x_m is None or analysis.bearing_deg is None:
-            return False
-        if inp.yaw_rate_dps is None or not _finite(inp.yaw_rate_dps):
-            return False
-        if abs(float(inp.yaw_rate_dps)) > self._cfg.handoff_max_yaw_rate_dps:
-            return False
-        z = float(analysis.gate_z_m)
-        # Tight-gate handoff (v1 contract): exact center & bearing at <= handoff_z_m.
-        if (
-            z <= self._cfg.handoff_z_m
-            and abs(float(analysis.center_x_m)) <= self._cfg.handoff_max_offset_m
-            and abs(float(analysis.bearing_deg)) <= self._cfg.handoff_max_bearing_deg
-        ):
-            return True
-        # Wide-gate FOV-aware handoff: on wide farm gates (>= wide_handoff_min_width_m),
-        # both posts leave OAK-D Lite's horizontal FOV before handoff_z_m (1.30 m).
-        # Commit early ONLY when both left and right posts clear the robot's full
-        # worst-case heading-drift envelope plus wide_handoff_margin_m.
-        if (
-            self._cfg.wide_handoff_enabled
-            and analysis.clear_width_m + 1e-9 >= self._cfg.wide_handoff_min_width_m
-            and analysis.x_left_m is not None
-            and analysis.x_right_m is not None
-            and z <= self._cfg.wide_handoff_z_m
-            and abs(float(analysis.bearing_deg)) <= self._cfg.wide_handoff_max_bearing_deg
-            and (z + self._cfg.camera_to_rear_m + self._cfg.clear_past_m) <= self._cfg.max_commit_distance_m
-        ):
-            drift = math.tan(math.radians(self._cfg.heading_abort_deg)) * (
-                z + self._cfg.camera_to_rear_m
+    def _tick_survey(self, inp: GatePassInput, fresh: bool) -> GatePassOutput:
+        cfg = self._cfg
+        mean = 0.5 * (float(inp.left_mps) + float(inp.right_mps))
+        turned = _heading_delta_deg(float(inp.heading_deg), float(self._survey_heading))
+        if abs(mean) > cfg.survey_max_wheel_mps or abs(turned) > cfg.moved_heading_deg:
+            return self._abort(
+                "robot_moved", inp, True,
+                f"robot moved during the parked survey ({mean:+.2f} m/s, {turned:+.1f} deg)",
             )
-            req_half = 0.5 * self._cfg.robot_width_m + drift + self._cfg.wide_handoff_margin_m
-            if (-float(analysis.x_left_m)) >= req_half and float(analysis.x_right_m) >= req_half:
-                return True
-        return False
+        if fresh and inp.frame_ts is not None and float(inp.frame_ts) >= float(self._survey_since):
+            self._survey_frames.append(SurveyFrame.from_analysis(float(inp.frame_ts), inp.analysis))
+        elapsed = inp.now - float(self._survey_since)
+        frames = self._survey_frames
+        ready = (
+            elapsed + 1e-9 >= cfg.survey_duration_s
+            and len(frames) >= int(cfg.survey_min_frames)
+            and (frames[-1].frame_ts - frames[0].frame_ts) + 1e-9 >= cfg.survey_min_span_s
+        )
+        if not ready and elapsed + 1e-9 < cfg.survey_max_s:
+            self._last_now = inp.now
+            return self._output(drive=True, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
+        resurvey = self._first_survey is not None
+        expect = None
+        closed_ref = None
+        if resurvey:
+            fs = self._first_survey
+            yaw = _heading_delta_deg(float(inp.heading_deg), float(self._first_survey_heading))
+            expect = rotate_opening(fs.x_left_m, fs.x_right_m, fs.gate_z_m, yaw)
+        else:
+            closed_ref = self._debouncer.closed_ref
+        result, code, detail = evaluate_survey(frames, cfg, closed_ref=closed_ref, expect=expect)
+        if result is None:
+            return self._abort(code, inp, True, f"{EXIT_REASON_TEXT.get(code, code)}: {detail}")
+        self._last_survey = result
+        if not resurvey:
+            self._first_survey = result
+            self._first_survey_heading = float(self._survey_heading)
+        if abs(result.bearing_deg) <= cfg.aim_deadband_deg:
+            return self._enter_commit(inp, result)
+        if resurvey or self._resurveys >= int(cfg.max_resurveys):
+            return self._abort(
+                "aim_not_converged", inp, True,
+                f"{EXIT_REASON_TEXT['aim_not_converged']}: bearing {result.bearing_deg:+.1f} deg, "
+                f"deadband {cfg.aim_deadband_deg:g} deg",
+            )
+        return self._enter_aim(inp, result)
+
+    # -- AIM ------------------------------------------------------------------
+
+    def _pivot_yaw(self, err_deg: float) -> float:
+        cfg = self._cfg
+        span = max(1e-6, cfg.pivot_full_error_deg)
+        mag = cfg.pivot_yaw_min + (cfg.pivot_yaw_max - cfg.pivot_yaw_min) * min(1.0, abs(err_deg) / span)
+        return math.copysign(mag, err_deg)
+
+    def _enter_aim(self, inp: GatePassInput, result: SurveyResult) -> GatePassOutput:
+        self._state = GatePassState.AIM
+        self._aim_since = inp.now
+        self._aim_h0 = float(inp.heading_deg)
+        self._aim_bearing = float(result.bearing_deg)
+        self._aim_target = (self._aim_h0 + self._aim_bearing) % 360.0
+        self._aim_best_err = abs(self._aim_bearing)
+        self._aim_best_since = inp.now
+        self._aim_settle_since = None
+        self._resurvey_hint_z = result.gate_z_m
+        self._last_now = inp.now
+        return self._output(
+            drive=True, v_cmd=0.0, yaw_cmd=self._pivot_yaw(self._aim_bearing), analysis=inp.analysis
+        )
+
+    def _tick_aim(self, inp: GatePassInput, fresh: bool) -> GatePassOutput:
+        cfg = self._cfg
+        now = inp.now
+        if self._last_fresh_ts is None or (now - self._last_fresh_ts) > cfg.fresh_bev_abort_s:
+            return self._abort("bev_stale", inp, True)
+        if (now - float(self._aim_since)) > cfg.aim_timeout_s:
+            return self._abort("aim_timeout", inp, True)
+        mean = 0.5 * (float(inp.left_mps) + float(inp.right_mps))
+        if abs(mean) > cfg.aim_max_wheel_mps:
+            return self._abort(
+                "aim_creep", inp, True, f"{EXIT_REASON_TEXT['aim_creep']} ({mean:+.2f} m/s)"
+            )
+        heading = float(inp.heading_deg)
+        turned = _heading_delta_deg(heading, float(self._aim_h0))
+        fs = self._first_survey
+        self._resurvey_hint_z = rotate_opening(fs.x_left_m, fs.x_right_m, fs.gate_z_m, turned)[2]
+        sgn = 1.0 if self._aim_bearing >= 0.0 else -1.0
+        if sgn * turned < -cfg.aim_wrong_way_deg:
+            return self._abort(
+                "aim_wrong_way", inp, True,
+                f"{EXIT_REASON_TEXT['aim_wrong_way']} ({turned:+.1f} deg for {self._aim_bearing:+.1f} deg)",
+            )
+        if abs(turned) > abs(self._aim_bearing) + cfg.aim_overshoot_margin_deg:
+            return self._abort(
+                "aim_runaway", inp, True,
+                f"{EXIT_REASON_TEXT['aim_runaway']} ({turned:+.1f} deg for {self._aim_bearing:+.1f} deg)",
+            )
+        err = _heading_delta_deg(float(self._aim_target), heading)
+        if self._aim_settle_since is None:
+            if abs(err) <= cfg.aim_stop_deg or sgn * err < 0.0:
+                self._aim_settle_since = now
+            else:
+                if abs(err) < float(self._aim_best_err) - 1.0:
+                    self._aim_best_err = abs(err)
+                    self._aim_best_since = now
+                elif (now - float(self._aim_best_since)) > cfg.aim_progress_s:
+                    return self._abort(
+                        "aim_no_progress", inp, True,
+                        f"{EXIT_REASON_TEXT['aim_no_progress']} ({err:+.1f} deg left)",
+                    )
+                self._last_now = now
+                return self._output(drive=True, v_cmd=0.0, yaw_cmd=self._pivot_yaw(err), analysis=inp.analysis)
+        # Pivot done: neutral until the yaw rate settles, then re-survey.
+        yr = inp.yaw_rate_dps
+        if yr is not None and _finite(yr) and abs(float(yr)) <= cfg.aim_settle_dps:
+            self._resurveys += 1
+            return self._enter_survey(inp, inp.analysis, first=False)
+        if (now - float(self._aim_settle_since)) > cfg.aim_settle_s:
+            return self._abort("aim_not_settled", inp, True)
+        self._last_now = now
+        return self._output(drive=True, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
+
+    # -- COMMITTING -------------------------------------------------------------
+
+    def _enter_commit(self, inp: GatePassInput, result: SurveyResult) -> GatePassOutput:
+        cfg = self._cfg
+        self._state = GatePassState.COMMITTING
+        self._commit_survey = result
+        self._commit_d = float(result.commit_d_m)
+        self._travel_m = 0.0
+        self._commit_pending_since = inp.now
+        self._commit_since = None
+        self._target_heading = None
+        half_corridor = 0.5 * cfg.robot_width_m + result.drift_m + 0.25
+        self._lane_left = max(result.x_left_m, -half_corridor)
+        self._lane_right = min(result.x_right_m, half_corridor)
+        self._hold_since = None
+        self._lane_window = []
+        self._rail_window = []
+        self._stall_since = None
+        self._slow_since = None
+        self._prev_mean_mps = None
+        self._last_now = inp.now
+        return self._tick_commit(inp, fresh=False)
 
     def _commit_motion_abort(self, inp: GatePassInput) -> Optional[str]:
+        cfg = self._cfg
         left = float(inp.left_mps)
         right = float(inp.right_mps)
         mean = 0.5 * (left + right)
-        if left < 0.0 or right < 0.0 or mean < 0.0:
+        rev = -abs(cfg.collision_reverse_mps)
+        if left < rev or right < rev or mean < rev:
             return "collision"
-        moving = self._cfg.collision_moving_ratio * self._cfg.commit_speed_mps
-        dropped = self._cfg.collision_drop_ratio * self._cfg.commit_speed_mps
+        moving = cfg.collision_moving_ratio * cfg.commit_speed_mps
+        dropped = cfg.collision_drop_ratio * cfg.commit_speed_mps
         if self._prev_mean_mps is not None and self._prev_mean_mps >= moving and mean <= dropped:
             return "collision"
-        if mean < self._cfg.stall_ratio * self._cfg.commit_speed_mps:
+        self._prev_mean_mps = mean
+        thr = cfg.stall_speed_mps
+        if mean >= thr:
+            self._stall_since = None
+            self._slow_since = None
+            return None
+        # Grok condition 6: the timer starts when the commanded speed crosses
+        # the threshold (the slew ramp is not a stall); the wheels then have
+        # stall_window_s to cross it too.
+        cmd = float(inp.commanded_mps) if _finite(inp.commanded_mps) else 0.0
+        if cmd >= thr:
             if self._stall_since is None:
                 self._stall_since = inp.now
-            elif (inp.now - self._stall_since) >= self._cfg.stall_s:
+            elif (inp.now - self._stall_since) >= cfg.stall_window_s:
                 return "stall"
         else:
             self._stall_since = None
-        self._prev_mean_mps = mean
+        # Backstop when no commanded speed comes in: slow for too long.
+        if self._slow_since is None:
+            self._slow_since = inp.now
+        elif (inp.now - self._slow_since) >= cfg.commit_slow_max_s:
+            return "stall"
         return None
 
     def _commit_lane_blocked(self, analysis: GateAnalysis) -> bool:
+        """The frozen lane has an OCCUPIED column, or a visible column that is
+        not FREE (an in-lane UNKNOWN hole) on this frame."""
         if self._lane_left is None or self._lane_right is None:
             return False
         if analysis.column_free is None or analysis.column_visible is None:
@@ -2532,60 +2990,141 @@ class GatePassController:
                 return True
         return False
 
+    def _tick_commit(self, inp: GatePassInput, fresh: bool) -> GatePassOutput:
+        cfg = self._cfg
+        now = inp.now
+        analysis = inp.analysis
+        if self._last_fresh_ts is None or (now - self._last_fresh_ts) > cfg.fresh_bev_abort_s:
+            return self._abort("bev_stale", inp, True)
+        if self._target_heading is None:
+            # Capture the commit heading once, with the robot not turning.
+            yr = inp.yaw_rate_dps
+            if yr is not None and _finite(yr) and abs(float(yr)) <= cfg.commit_capture_max_yaw_rate_dps:
+                self._target_heading = float(inp.heading_deg)
+                self._commit_since = now
+            else:
+                if (now - float(self._commit_pending_since)) > cfg.commit_settle_timeout_s:
+                    return self._abort("yaw_not_settled", inp, True)
+                self._last_now = now
+                return self._output(drive=True, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
+        dev = _heading_delta_deg(float(inp.heading_deg), float(self._target_heading))
+        if abs(dev) > cfg.heading_abort_deg:
+            return self._abort(
+                "heading_deviation", inp, True,
+                f"{EXIT_REASON_TEXT['heading_deviation']} ({dev:+.1f} deg, limit {cfg.heading_abort_deg:g})",
+            )
+        dt = 0.0 if self._last_now is None else max(0.0, now - self._last_now)
+        mean = 0.5 * (float(inp.left_mps) + float(inp.right_mps))
+        if mean > 0.0:
+            self._travel_m += mean * dt
+        timeout = min(
+            cfg.commit_timeout_max_s,
+            (self._commit_d / max(1e-6, cfg.commit_speed_mps)) * 1.5 + 2.0,
+        )
+        if self._commit_since is not None and (now - self._commit_since) > timeout:
+            return self._abort("commit_timeout", inp, True)
+        # Distance reached: stop now. Checked before the lane, because at
+        # zero remaining travel the caller's analysis has no lane left.
+        if self._travel_m >= self._commit_d:
+            self._state = GatePassState.COMPLETE
+            self._exit_reason = "complete"
+            self._exit_detail = None
+            self._last_now = now
+            return self._output(
+                drive=False, v_cmd=0.0, yaw_cmd=0.0, exit_to_manual=True, analysis=analysis
+            )
+        if fresh and analysis is not None:
+            if analysis.status is GateVerdict.UNKNOWN and analysis.blocked_reason in _QUALITY_REASONS:
+                if self._hold_since is None:
+                    self._hold_since = now
+            else:
+                self._hold_since = None
+                m = int(cfg.commit_block_m)
+                self._lane_window = (self._lane_window + [self._commit_lane_blocked(analysis)])[-m:]
+                rails = getattr(analysis, "rail_count", None)
+                self._rail_window = (
+                    self._rail_window + [rails is not None and rails >= int(cfg.rail_min_count)]
+                )[-m:]
+                n_lane = sum(self._lane_window)
+                n_rail = sum(self._rail_window)
+                if n_lane >= int(cfg.commit_block_n):
+                    return self._abort(
+                        "lane_blocked", inp, True,
+                        f"{EXIT_REASON_TEXT['lane_blocked']}: {n_lane} of the last {len(self._lane_window)}",
+                    )
+                if n_rail >= int(cfg.commit_block_n):
+                    return self._abort(
+                        "rails_across_gap", inp, True,
+                        f"rails across the gap in {n_rail} of the last {len(self._rail_window)} frames",
+                    )
+        if self._hold_since is not None:
+            held = now - self._hold_since
+            if held >= cfg.quality_hold_abort_s:
+                return self._abort(
+                    "gap_lost", inp, True,
+                    f"{EXIT_REASON_TEXT['gap_lost']} ({analysis.blocked_reason if analysis else 'none'}, {held:.2f} s)",
+                )
+            # Neutral while the depth quality is back: no stall, no collision
+            # (the stop is commanded) and the next motion check starts fresh.
+            self._stall_since = None
+            self._slow_since = None
+            self._prev_mean_mps = None
+            self._last_now = now
+            return self._output(drive=True, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
+        motion = self._commit_motion_abort(inp)
+        if motion:
+            return self._abort(motion, inp, True)
+        self._last_now = now
+        return self._output(drive=True, v_cmd=cfg.creep_v_cmd, yaw_cmd=0.0, analysis=analysis)
+
+    # -- tick -----------------------------------------------------------------
+
     def update(self, inp: GatePassInput) -> GatePassOutput:
         self._refused = None
         self._refused_detail = None
         self._go_block = None
-        self._exit_reason = None if self._state is not GatePassState.ABORTED else self._exit_reason
+        if self._state is not GatePassState.ABORTED:
+            self._exit_reason = None
+            self._exit_detail = None
         self._reposition = getattr(inp, "reposition", None) if self._cfg.reposition_enabled else None
         req = _coerce_request(inp.request)
 
         if self._state in (GatePassState.COMPLETE, GatePassState.ABORTED):
             prev_reason = self._exit_reason if self._state is GatePassState.ABORTED else "complete"
+            prev_detail = self._exit_detail if self._state is GatePassState.ABORTED else None
             self._state = GatePassState.IDLE
             self._reset_session()
-            self._exit_reason = prev_reason if prev_reason == "complete" else prev_reason
+            self._exit_reason = prev_reason
+            self._exit_detail = prev_detail
             # Fall through as IDLE; a new request on this tick is allowed.
 
         if self._state is GatePassState.IDLE:
-            if req is GatePassRequest.CANCEL:
-                self._refused = None
-                self._last_now = inp.now
-                return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
             if req is GatePassRequest.GO:
                 self._refused = "go"
                 self._refused_detail = "no gate pass running: tap ALREADY OPEN first"
-                self._last_now = inp.now
-                return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
-            if req in (GatePassRequest.WATCH, GatePassRequest.ALREADY_OPEN):
+            elif req in (GatePassRequest.WATCH, GatePassRequest.ALREADY_OPEN):
                 refusal = self._start_refusal(inp)
                 if refusal is not None:
                     self._refused = refusal
                     self._refused_detail = describe_refusal(refusal)
-                    self._last_now = inp.now
-                    return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
-                self._reset_session()
-                self._watch_since = inp.now
-                self._seen_heading = float(inp.heading_deg) if inp.heading_deg is not None else None
-                self._maybe_fresh(inp)
-                if req is GatePassRequest.WATCH:
-                    self._state = GatePassState.WATCHING_CLOSED
                 else:
-                    self._state = GatePassState.CONFIRM_OPEN
-                    self._confirm_since = inp.now
-                self._last_now = inp.now
-                return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
+                    self._reset_session()
+                    self._last_survey = None
+                    self._watch_since = inp.now
+                    self._seen_heading = float(inp.heading_deg) if inp.heading_deg is not None else None
+                    self._maybe_fresh(inp)
+                    if req is GatePassRequest.WATCH:
+                        self._state = GatePassState.WATCHING_CLOSED
+                    else:
+                        self._state = GatePassState.CONFIRM_OPEN
+                        self._confirm_since = inp.now
             self._last_now = inp.now
             return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
 
         # Non-IDLE: abort beats GO. Check operator/global aborts first.
-        was_driving = self._state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
-        if was_driving:
-            abort = self._driving_abort(inp)
-        else:
-            abort = self._watch_abort(inp)
+        was_driving = self.is_driving
+        abort = self._driving_abort(inp) if was_driving else self._watch_abort(inp)
         if abort:
-            self._last_now = inp.now
             return self._abort(abort, inp, was_driving)
 
         fresh = self._maybe_fresh(inp)
@@ -2597,240 +3136,49 @@ class GatePassController:
         if self._state in (GatePassState.CONFIRM_OPEN, GatePassState.WATCHING_OPEN):
             self._go_block = self._go_block_reason(inp)
 
-        if self._state is GatePassState.WATCHING_CLOSED:
+        if self._state in (GatePassState.WATCHING_CLOSED, GatePassState.WATCHING_OPEN):
             if self._watch_since is not None and (inp.now - self._watch_since) > self._cfg.watch_timeout_s:
-                self._last_now = inp.now
                 return self._abort("watch_timeout", inp, False)
             moved = self._integrate_watch_motion(inp)
             if moved:
-                self._last_now = inp.now
                 return self._abort(moved, inp, False)
-            if self._debouncer.seen_closed:
-                self._state = GatePassState.WATCHING_OPEN
-            self._last_now = inp.now
-            return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
-
-        if self._state is GatePassState.WATCHING_OPEN:
-            if self._watch_since is not None and (inp.now - self._watch_since) > self._cfg.watch_timeout_s:
-                self._last_now = inp.now
-                return self._abort("watch_timeout", inp, False)
-            moved = self._integrate_watch_motion(inp)
-            if moved:
-                self._last_now = inp.now
-                return self._abort(moved, inp, False)
-            if (
+            if self._state is GatePassState.WATCHING_CLOSED:
+                if self._debouncer.seen_closed:
+                    self._state = GatePassState.WATCHING_OPEN
+            elif (
                 self._debouncer.open_and_clear
                 and analysis is not None
                 and self._same_gate(analysis)
                 and person_clear
-                # The start tick drives, so every driving gate (corridor,
-                # depth, heading, odometry) must already hold; else keep waiting.
+                # The pass takes the motors on the start tick, so every
+                # driving gate must already hold; else keep waiting.
                 and self._driving_abort(inp) is None
             ):
-                return self._enter_aligning(inp, analysis)
+                return self._enter_survey(inp, analysis, first=True)
             self._last_now = inp.now
             return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
 
         if self._state is GatePassState.CONFIRM_OPEN:
             if self._confirm_since is not None and (inp.now - self._confirm_since) > self._cfg.confirm_window_s:
-                self._last_now = inp.now
                 return self._abort("confirm_timeout", inp, False)
             if req is GatePassRequest.GO:
                 if self._debouncer.open_and_clear and person_clear and analysis is not None:
                     # Abort beats GO: a driving gate failing on the GO tick ends the pass.
                     blocked = self._driving_abort(inp)
                     if blocked:
-                        self._last_now = inp.now
                         return self._abort(blocked, inp, False)
-                    return self._enter_aligning(inp, analysis)
+                    return self._enter_survey(inp, analysis, first=True)
                 self._refused = "go"
                 self._refused_detail = self._go_block or "gate not open and clear"
             self._last_now = inp.now
             return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
 
-        if self._state is GatePassState.ALIGNING:
-            if analysis is None:
-                self._last_now = inp.now
-                return self._abort("depth_stale", inp, True)
-            if self._align_since is not None and (inp.now - self._align_since) > self._cfg.align_timeout_s:
-                self._last_now = inp.now
-                return self._abort("align_timeout", inp, True)
-            if self._last_fresh_ts is not None and (inp.now - self._last_fresh_ts) > self._cfg.align_fresh_frame_s:
-                self._last_now = inp.now
-                return self._abort("depth_stale", inp, True)
-            # Signed wheel travel since ALIGNING began (wheels are fresh: _driving_abort).
-            dt = 0.0 if self._last_now is None else max(0.0, inp.now - self._last_now)
-            self._align_travel_m += 0.5 * (float(inp.left_mps) + float(inp.right_mps)) * dt
-            # Brief chassis pitch over pasture grass. Neutral until the ground
-            # plane returns. A sustained mismatch aborts; one or two frames do
-            # not. COMMITTING does not use this hold (it aborts on the first
-            # ground_mismatch frame below).
-            if (
-                analysis.status is GateVerdict.UNKNOWN
-                and analysis.blocked_reason == "ground_mismatch"
-            ):
-                if self._ground_mismatch_since is None:
-                    self._ground_mismatch_since = inp.now
-                self._handoff_streak = 0
-                if (inp.now - self._ground_mismatch_since) >= self._cfg.align_ground_mismatch_abort_s:
-                    self._last_now = inp.now
-                    return self._abort("gap_lost", inp, True)
-                self._last_now = inp.now
-                return self._output(drive=True, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
-            self._ground_mismatch_since = None
-            if fresh:
-                if analysis.status is not GateVerdict.OPEN:
-                    if self._debouncer.non_open_streak >= self._cfg.open_lost_polls:
-                        self._last_now = inp.now
-                        return self._abort("gap_lost", inp, True)
-                    self._handoff_streak = 0
-                else:
-                    if (
-                        analysis.clear_width_m + 1e-9 < self._cfg.min_clear_width_m
-                    ):
-                        self._last_now = inp.now
-                        return self._abort("gap_lost", inp, True)
-                    if (
-                        self._last_open_center is not None
-                        and analysis.center_x_m is not None
-                        and abs(analysis.center_x_m - self._last_open_center) > self._cfg.lane_jump_m
-                    ):
-                        dc = abs(analysis.center_x_m - self._last_open_center)
-                        same_opening = False
-                        if (
-                            dc <= self._cfg.lane_jump_overlap_max_m
-                            and self._last_open_run is not None
-                            and analysis.x_left_m is not None
-                            and analysis.x_right_m is not None
-                        ):
-                            overlap = min(float(analysis.x_right_m), self._last_open_run[1]) - max(
-                                float(analysis.x_left_m), self._last_open_run[0]
-                            )
-                            same_opening = overlap + 1e-9 >= self._cfg.min_clear_width_m
-                        if not same_opening:
-                            self._last_now = inp.now
-                            return self._abort("lane_jump", inp, True)
-                    # gate_track: the gate must come nearer by the wheel travel
-                    # (+/- tolerance), compared over references >= 0.5 s apart.
-                    # The reference is kept until then; refreshing it on every
-                    # 15 fps poll would never let 0.5 s elapse.
-                    if analysis.gate_z_m is not None:
-                        if self._last_gate_z is None or self._last_gate_ts is None:
-                            self._last_gate_z = analysis.gate_z_m
-                            self._last_gate_ts = inp.now
-                            self._gate_ref_travel_m = self._align_travel_m
-                        elif (inp.now - self._last_gate_ts) >= 0.5:
-                            odo = self._align_travel_m - self._gate_ref_travel_m
-                            dz = self._last_gate_z - analysis.gate_z_m
-                            if abs(dz - odo) > self._cfg.gate_track_tolerance_m:
-                                self._last_now = inp.now
-                                return self._abort("gate_track", inp, True)
-                            self._last_gate_z = analysis.gate_z_m
-                            self._last_gate_ts = inp.now
-                            self._gate_ref_travel_m = self._align_travel_m
-                        # Only an OPEN poll that passed the checks above moves
-                        # the search window; at most 2 non-OPEN polls in a row
-                        # (open_lost_polls) leave it about 8 cm behind.
-                        self._track_gate_z = analysis.gate_z_m
-                    if analysis.center_x_m is not None:
-                        self._last_open_center = analysis.center_x_m
-                    if analysis.x_left_m is not None and analysis.x_right_m is not None:
-                        self._last_open_run = (float(analysis.x_left_m), float(analysis.x_right_m))
-                    self._update_align_target_heading(inp, analysis)
-                    if analysis.gate_z_m is not None and analysis.gate_z_m < self._cfg.handoff_min_z_m:
-                        if not self._handoff_ready(inp, analysis):
-                            self._last_now = inp.now
-                            return self._abort("not_aligned", inp, True)
-                    if self._handoff_ready(inp, analysis):
-                        self._handoff_streak += 1
-                    else:
-                        self._handoff_streak = 0
-                    if self._handoff_streak >= self._cfg.handoff_polls:
-                        d = float(analysis.gate_z_m) + self._cfg.camera_to_rear_m + self._cfg.clear_past_m
-                        if d > self._cfg.max_commit_distance_m:
-                            self._last_now = inp.now
-                            return self._abort("commit_too_long", inp, True)
-                        self._commit_d = d
-                        self._travel_m = 0.0
-                        self._commit_since = inp.now
-                        self._target_heading = float(inp.heading_deg)
-                        drift = math.tan(math.radians(self._cfg.heading_abort_deg)) * (
-                            float(analysis.gate_z_m) + self._cfg.camera_to_rear_m
-                        )
-                        half_corridor = 0.5 * self._cfg.robot_width_m + drift + 0.25
-                        self._lane_left = (
-                            max(float(analysis.x_left_m), -half_corridor)
-                            if analysis.x_left_m is not None
-                            else None
-                        )
-                        self._lane_right = (
-                            min(float(analysis.x_right_m), half_corridor)
-                            if analysis.x_right_m is not None
-                            else None
-                        )
-                        self._stall_since = None
-                        self._prev_mean_mps = None
-                        self._state = GatePassState.COMMITTING
-                        self._last_now = inp.now
-                        return self._output(
-                            drive=True,
-                            v_cmd=self._cfg.creep_v_cmd,
-                            yaw_cmd=0.0,
-                            analysis=analysis,
-                        )
-            v_cmd, yaw_cmd = self._align_commands(analysis)
-            self._last_now = inp.now
-            return self._output(drive=True, v_cmd=v_cmd, yaw_cmd=yaw_cmd, analysis=analysis)
-
+        if self._state is GatePassState.SURVEY:
+            return self._tick_survey(inp, fresh)
+        if self._state is GatePassState.AIM:
+            return self._tick_aim(inp, fresh)
         if self._state is GatePassState.COMMITTING:
-            if analysis is None:
-                self._last_now = inp.now
-                return self._abort("depth_stale", inp, True)
-            if self._heading_stale(inp):
-                self._last_now = inp.now
-                return self._abort("heading_stale", inp, True)
-            target = self._target_heading if self._target_heading is not None else inp.heading_deg
-            if abs(_heading_delta_deg(float(inp.heading_deg), float(target))) > self._cfg.heading_abort_deg:
-                self._last_now = inp.now
-                return self._abort("heading_deviation", inp, True)
-            motion = self._commit_motion_abort(inp)
-            if motion:
-                self._last_now = inp.now
-                return self._abort(motion, inp, True)
-            dt = 0.0 if self._last_now is None else max(0.0, inp.now - self._last_now)
-            mean = 0.5 * (float(inp.left_mps) + float(inp.right_mps))
-            if mean > 0.0:
-                self._travel_m += mean * dt
-            remaining = max(0.0, self._commit_d - self._travel_m)
-            timeout = min(
-                self._cfg.commit_timeout_max_s,
-                (self._commit_d / max(1e-6, self._cfg.commit_speed_mps)) * 1.5 + 2.0,
-            )
-            if self._commit_since is not None and (inp.now - self._commit_since) > timeout:
-                self._last_now = inp.now
-                return self._abort("commit_timeout", inp, True)
-            # Distance reached: stop now. Checked before the lane, because at
-            # zero remaining travel the caller's analysis has no lane left.
-            if self._travel_m >= self._commit_d:
-                self._state = GatePassState.COMPLETE
-                self._exit_reason = "complete"
-                self._last_now = inp.now
-                return self._output(
-                    drive=False, v_cmd=0.0, yaw_cmd=0.0, exit_to_manual=True, analysis=analysis
-                )
-            if fresh:
-                # Re-analyse is the caller's job; we inspect the provided analysis.
-                # committed_distance is remaining travel so look-ahead covers it.
-                if analysis.blocked_reason in ("low_valid", "tilt", "ground_mismatch"):
-                    self._last_now = inp.now
-                    return self._abort("gap_lost", inp, True)
-                if self._commit_lane_blocked(analysis):
-                    self._last_now = inp.now
-                    return self._abort("lane_blocked", inp, True)
-            self._last_now = inp.now
-            return self._output(
-                drive=True, v_cmd=self._cfg.creep_v_cmd, yaw_cmd=0.0, analysis=analysis
-            )
+            return self._tick_commit(inp, fresh)
 
         self._last_now = inp.now
         return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)

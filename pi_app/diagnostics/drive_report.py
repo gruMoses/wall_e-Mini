@@ -387,7 +387,9 @@ def analyze_drive_log(
         nonlocal gp_watches, gp_attempts, gp_completions, gp_aborts
         if from_state == "IDLE" and to_state != "IDLE":
             gp_watches += 1
-        if to_state == "ALIGNING" and from_state != "ALIGNING":
+        # An attempt = the pass took the motors: the first SURVEY (a
+        # re-survey after AIM comes from AIM, not from a watch state).
+        if to_state == "SURVEY" and from_state in ("WATCHING_OPEN", "CONFIRM_OPEN"):
             gp_attempts += 1
         if to_state == "COMPLETE":
             gp_completions += 1

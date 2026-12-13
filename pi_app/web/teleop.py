@@ -2645,7 +2645,7 @@ connect();
     if (!g) return ['NO STATUS', 'warn'];
     var s = g.state, w = g.clear_width_m;
     if (g.warming) return ['STARTING', 'warn'];
-    if (s === 'ALIGNING' || s === 'COMMITTING') return [s, 'bad'];
+    if (s === 'SURVEY' || s === 'AIM' || s === 'COMMITTING') return [s, 'bad'];
     if (s === 'COMPLETE' || (s === 'IDLE' && g.last_result === 'COMPLETE')) return ['COMPLETE', 'ok'];
     if (s === 'ABORTED' || (s === 'IDLE' && g.last_result === 'ABORTED')) return ['ABORTED:' + (g.exit_reason || '?'), 'warn'];
     if (s === 'WATCHING_CLOSED' || s === 'WATCHING_OPEN' || s === 'CONFIRM_OPEN') {

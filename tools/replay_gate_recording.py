@@ -12,13 +12,14 @@ VESC wheel speeds. The operator inputs the recording cannot hold are set to
 Kevin drove these passes by hand, so the robot moves during WATCH and the
 wheel speeds during COMMITTING are his, not the controller's: a
 ``robot_moved`` or ``stall`` exit says the drive differed, not that the
-perception failed. ``--still-watch`` zeroes the wheel motion until the
-controller enters ALIGNING, to test perception on a drive-up.
+perception failed. ``--still-watch`` zeroes the wheel motion and holds the
+heading until the controller enters COMMITTING (watch, SURVEY and AIM are
+parked or in place), to test perception on a drive-up.
 
 Examples:
     python3 tools/replay_gate_recording.py logs/gate_recordings/20261213_101500_red_gate
     python3 tools/replay_gate_recording.py <dir> --mode already_open --set ground_band_m=0.12
-    python3 tools/replay_gate_recording.py <dir> --set gate_track_tolerance_m=0.5 --frames
+    python3 tools/replay_gate_recording.py <dir> --set survey_edge_tol_m=0.20 --frames
 """
 
 from __future__ import annotations
@@ -204,7 +205,8 @@ def replay(pass_dir: Path, cfg: GatePassConfig, *, mode: str = "watch",
         hint = ctl.gate_search_hint_m
         committed = ctl.committed_remaining_m
         bev = build_bev(depth, intr, pose, cfg, rgb_frame=rgb_use, confidence_map=conf_use)
-        analysis = analyze_gate_bev(bev, cfg, committed_distance_m=committed, track_gate_z_m=hint)
+        analysis = analyze_gate_bev(bev, cfg, committed_distance_m=committed, track_gate_z_m=hint,
+                                    rail_lane=ctl.commit_rail_lane)
 
         state_now = ctl.state
         req = None
@@ -216,7 +218,7 @@ def replay(pass_dir: Path, cfg: GatePassConfig, *, mode: str = "watch",
         imu = f.get("imu") or {}
         heading = _f(imu.get("heading_deg"))
         left, right = _wheel_mps(f.get("vesc") or {})
-        if still_watch and state_now not in (GatePassState.ALIGNING, GatePassState.COMMITTING):
+        if still_watch and state_now is not GatePassState.COMMITTING:
             left = right = 0.0 if left is not None else None
             heading = ctl._seen_heading if (ctl._seen_heading is not None and heading is not None) else heading
         corr = corridor_m if corridor_m is not None else _f(f.get("corridor_m"))
@@ -321,7 +323,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--corridor-m", type=float, default=None,
                    help="constant corridor distance (default: the recorded one)")
     p.add_argument("--still-watch", action="store_true",
-                   help="zero wheel motion and heading change before ALIGNING")
+                   help="zero wheel motion and heading change before COMMITTING")
     p.add_argument("--restart", action="store_true", help="re-issue the start request after each exit")
     p.add_argument("--no-rgb", action="store_true", help="skip the RGB sky filter")
     p.add_argument("--gravity-pose", action=argparse.BooleanOptionalAction, default=None,

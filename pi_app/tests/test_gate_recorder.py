@@ -374,3 +374,199 @@ def test_replay_round_trip(tmp_path, capsys):
     with pytest.raises(SystemExit):
         rgr.main([str(d), "--set", "no_such_field=1"])
     assert rgr.main([str(tmp_path / "missing")]) == 2
+
+
+# ---------------------------------------------------------------- auto-record every gate pass
+
+
+class FakeRecorder:
+    """GatePassRecorder stand-in: start / stop / get_status only."""
+
+    def __init__(self, start_ok=True, start_msg=None):
+        self.recording = False
+        self.starts = []
+        self.stops = 0
+        self.start_ok = start_ok
+        self.start_msg = start_msg
+        self.n = 0
+
+    def start(self, label, max_duration_s):
+        self.starts.append((label, max_duration_s))
+        if not self.start_ok:
+            return False, self.start_msg or "low disk: 0.50 GB free (need 1 GB)"
+        self.recording = True
+        self.n += 1
+        return True, f"20261213_160000_{label}_{self.n}"
+
+    def stop(self):
+        self.stops += 1
+        self.recording = False
+        return True, {}
+
+    def get_status(self):
+        return {"recording": self.recording}
+
+
+class StatusSpy:
+    """A controller that only answers get_gate_pass_status; any other call fails."""
+
+    def __init__(self):
+        self.status = {"state": "IDLE", "warming": False}
+        self.calls = 0
+
+    def get_gate_pass_status(self):
+        self.calls += 1
+        return dict(self.status)
+
+    def __getattr__(self, name):
+        raise AssertionError(f"auto-recorder touched the controller: {name}")
+
+
+def _auto(rec, spy, clock):
+    return gpr.GatePassAutoRecorder(rec, spy.get_gate_pass_status, clock=lambda: clock["t"])
+
+
+def test_auto_record_lifecycle_watch_to_exit_plus_5_s():
+    rec, spy, clock = FakeRecorder(), StatusSpy(), {"t": 0.0}
+    auto = _auto(rec, spy, clock)
+    auto.tick()
+    assert rec.starts == []  # idle: nothing
+    # A start warming up, then WATCH: one recording, labelled auto_gate_pass.
+    spy.status = {"state": "IDLE", "warming": True}
+    auto.tick()
+    assert rec.starts == [("auto_gate_pass", gpr.MAX_DURATION_LIMIT_S)]
+    for state in ("WATCHING_CLOSED", "WATCHING_OPEN", "SURVEY", "AIM", "SURVEY", "COMMITTING", "COMPLETE"):
+        spy.status = {"state": state, "warming": False}
+        clock["t"] += 0.2
+        auto.tick()
+    assert len(rec.starts) == 1 and rec.stops == 0
+    # Back to IDLE: the recording runs on 5 s, then stops once.
+    spy.status = {"state": "IDLE", "warming": False}
+    clock["t"] += 0.2
+    auto.tick()
+    idle_at = clock["t"]
+    while clock["t"] < idle_at + 4.9:
+        clock["t"] += 0.2
+        auto.tick()
+        if clock["t"] < idle_at + 5.0 - 1e-9:
+            assert rec.stops == 0, clock["t"] - idle_at
+    clock["t"] += 0.2
+    auto.tick()
+    assert rec.stops == 1 and auto.owned_session is None
+    for _ in range(10):
+        clock["t"] += 0.2
+        auto.tick()
+    assert rec.stops == 1 and len(rec.starts) == 1
+
+
+def test_auto_record_a_new_pass_inside_the_tail_keeps_the_recording():
+    rec, spy, clock = FakeRecorder(), StatusSpy(), {"t": 0.0}
+    auto = _auto(rec, spy, clock)
+    spy.status = {"state": "CONFIRM_OPEN"}
+    auto.tick()
+    spy.status = {"state": "IDLE"}
+    clock["t"] += 3.0
+    auto.tick()
+    spy.status = {"state": "WATCHING_CLOSED"}  # ABORTED, re-WATCH 3 s later
+    clock["t"] += 0.2
+    auto.tick()
+    assert len(rec.starts) == 1 and rec.stops == 0
+    spy.status = {"state": "IDLE"}
+    clock["t"] += 0.2
+    auto.tick()
+    clock["t"] += 5.1
+    auto.tick()
+    assert rec.stops == 1
+
+
+def test_auto_record_leaves_a_manual_recording_alone():
+    rec, spy, clock = FakeRecorder(), StatusSpy(), {"t": 0.0}
+    rec.recording = True  # Kevin started one on /record
+    auto = _auto(rec, spy, clock)
+    spy.status = {"state": "WATCHING_CLOSED"}
+    auto.tick()
+    spy.status = {"state": "IDLE"}
+    for _ in range(40):
+        clock["t"] += 0.2
+        auto.tick()
+    assert rec.starts == [] and rec.stops == 0 and rec.recording
+
+
+def test_auto_record_low_disk_skips_the_pass_without_retrying():
+    rec, spy, clock = FakeRecorder(start_ok=False), StatusSpy(), {"t": 0.0}
+    auto = _auto(rec, spy, clock)
+    spy.status = {"state": "WATCHING_CLOSED"}
+    for _ in range(10):
+        auto.tick()
+        clock["t"] += 0.2
+    assert len(rec.starts) == 1 and auto.last_error.startswith("low disk")
+    spy.status = {"state": "IDLE"}
+    auto.tick()
+    spy.status = {"state": "WATCHING_CLOSED"}  # the next pass tries again
+    auto.tick()
+    assert len(rec.starts) == 2 and rec.stops == 0
+
+
+def test_auto_record_cap_reached_mid_pass_is_not_restarted():
+    rec, spy, clock = FakeRecorder(), StatusSpy(), {"t": 0.0}
+    auto = _auto(rec, spy, clock)
+    spy.status = {"state": "WATCHING_OPEN"}
+    auto.tick()
+    rec.recording = False  # max_duration ended it
+    for _ in range(5):
+        clock["t"] += 0.2
+        auto.tick()
+    assert len(rec.starts) == 1 and auto.owned_session is None
+
+
+def test_auto_record_status_errors_never_raise():
+    rec, clock = FakeRecorder(), {"t": 0.0}
+
+    def boom():
+        raise RuntimeError("lock")
+    auto = gpr.GatePassAutoRecorder(rec, boom, clock=lambda: clock["t"])
+    auto.tick()
+    assert rec.starts == []
+
+
+def test_auto_record_real_recorder_end_to_end(tmp_path):
+    """The real recorder on its own threads: the folder is labelled
+    auto_gate_pass and closes 5 s after the pass ends."""
+    spy = StatusSpy()
+    ctrl = FakeController()
+    rec = _rec(tmp_path, FakeOak(with_rgb=False), ctrl)
+    clock = {"t": 0.0}
+    auto = _auto(rec, spy, clock)
+    spy.status = {"state": "WATCHING_CLOSED"}
+    auto.tick()
+    _wait_frames(rec, 3)
+    sid = rec.get_status()["session_id"]
+    assert sid.endswith("_auto_gate_pass")
+    spy.status = {"state": "IDLE"}
+    auto.tick()
+    clock["t"] += 5.0
+    auto.tick()
+    _wait_idle(rec)
+    lines = _check_pass_dir(tmp_path / "gate_recordings" / sid, "auto_gate_pass")
+    assert lines
+    assert set(ctrl.calls) <= FakeController.GETTERS
+
+
+def test_auto_record_thread_starts_and_stops():
+    rec, spy = FakeRecorder(), StatusSpy()
+    auto = gpr.GatePassAutoRecorder(rec, spy.get_gate_pass_status, poll_hz=50.0)
+    auto.start()
+    spy.status = {"state": "WATCHING_CLOSED"}
+    t0 = time.monotonic()
+    while not rec.starts and time.monotonic() - t0 < 2.0:
+        time.sleep(0.01)
+    auto.stop()
+    assert rec.starts and spy.calls > 0
+
+
+def test_oak_viewer_wires_the_auto_recorder():
+    src = (Path(__file__).resolve().parents[1] / "web" / "oak_viewer.py").read_text()
+    assert "GatePassAutoRecorder(_gate_rec, _status_fn)" in src
+    assert 'getattr(_gp_app_cfg, "auto_record", True)' in src
+    from config import config as app_config
+    assert app_config.gate_pass.auto_record is True
