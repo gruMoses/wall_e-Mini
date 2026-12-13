@@ -119,4 +119,5 @@ Use pytest, not `unittest discover` (it collects zero cases from the pytest-styl
 - `docs/phone_app_tailscale.md`: the phone app (drive page over Tailscale HTTPS), its settings and how to undo it.
 - `docs/logging_troubleshooting.md`: log line formats.
 - `docs/wheel_speed_scale_2026-11-10.md`: `wheel_ground_scale` 0.815; do not change one speed constant alone.
+- `docs/drivetrain_reference.md`: before you change motors, gearing, wheels or the VESC motor config; motor constants, measured load and what a swap changes.
 - `docs/NEXT_SESSION.md`: backlog and branch restore SHAs.

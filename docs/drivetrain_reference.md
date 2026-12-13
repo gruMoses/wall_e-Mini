@@ -1,0 +1,193 @@
+# Drive line reference (2026-12-13)
+
+Everything the project knows about the motors, gearing, wheels and motor controllers, collected for the motor and gear purchase. Each fact says where it comes from. MEASURED = from logs or a tape. READ = from config, code or a VESC config backup. INFERRED = calculated from those.
+
+Older analyses: `docs/gearing_memo.md` (2026-04, old 15000 eRPM numbers) and `docs/wheel_speed_scale_2026-11-10.md` (the 0.815 ground scale).
+
+## 1. Short version
+
+- Each side: one brushless motor with hall sensors, a 6:1 gearbox, a 14T to 20T chain stage, then a 10T to 40T chain stage to a 14.5 in wheel. 34.29:1 overall. Two motors, two VESCs over CAN.
+- The motors are about 66 KV with 14 poles (7 pole pairs), 28 mΩ, 70 µH. Both are the same motor. The model name is not recorded anywhere.
+- Top speed is 1.31 m/s on the ground at byte 254 (20000 eRPM). The motors are near full duty there (0.88 at 50 V), so the motor's voltage sets the ceiling, not only the software. A faster robot needs a lower reduction or a higher-KV motor.
+- Torque is plentiful. Cruising uses about 4 A of motor current per side; the highest peaks are 56-76 A, for a fraction of a second. The VESC motor limit is about 98 A.
+- There is no motor temperature sensor. Gearing up or a smaller motor makes this matter more.
+- The sprocket tooth counts and the gearbox ratio are in one code comment only. They have never been counted. The wheel-speed math reads 23 % high against GPS, and a wrong tooth count is one of the explanations (section 8). Count the teeth when the drive is apart for the gear.
+
+## 2. Drive line as recorded
+
+| Part | Value | Source |
+|---|---|---|
+| Motor | brushless, 14 poles (7 pole pairs), hall sensors | READ: `VescConfig.motor_poles`; left VESC `si_motor_poles` 14; `foc_sensor_mode` 2 (hall) on both |
+| Gearbox | 6:1 | READ: comment above `VescConfig.drive_gear_ratio` only |
+| Chain stage 1 | 14T driving 20T (1.43:1) | READ: same comment only |
+| Chain stage 2 | 10T driving 40T (4:1) | READ: same comment only |
+| Overall | 34.2857:1 (motor turns per wheel turn) | READ: `VescConfig.drive_gear_ratio` |
+| Wheel | 14.5 in label diameter, radius 0.18415 m | READ: `VescConfig.wheel_radius_m`; rolling radius never measured |
+| Ground scale | 0.815 (±0.03) | MEASURED: 5 drives against GPS, `docs/wheel_speed_scale_2026-11-10.md` |
+| Wheel track (centre to centre) | 0.28 m in `pursuit_wheelbase_m` | READ; looks wrong next to the measured robot width of 0.848 m. Never measured |
+| Robot width | 0.848 m | MEASURED: tape, 2026-12-12 |
+| Robot mass | about 70 kg | READ: `docs/power_module_spec.md`; never weighed |
+| Chain pitch, sprocket bores, keyways, shaft sizes | unknown | nothing recorded |
+| Motor model, can size, shaft, mount | unknown | nothing recorded |
+| Gearbox model, mount, shafts | unknown | nothing recorded |
+
+Which shaft carries which sprocket (motor, gearbox, jackshaft, wheel) is not written down. The order above is the order in the comment.
+
+## 3. Motors
+
+Decoded from the full motor-config backups that `tools/vesc_battery_limits.py` saved before the 2026-11-11 write (`~/Documents/walle/vesc_backups/`, Mac; `/home/pi/vesc_backups/`, Pi). The 2026-11-11 write changed only battery fields, so the motor fields below are still live.
+
+| Field | Left (CAN id 2) | Right (CAN id 1) | Meaning |
+|---|---|---|---|
+| `foc_motor_r` | 28.0 mΩ | 27.0 mΩ | phase resistance (from VESC motor detection) |
+| `foc_motor_l` | 69.5 µH | 71.8 µH | phase inductance |
+| `foc_motor_flux_linkage` | 11.88 mWb | 12.05 mWb | sets KV and torque per amp |
+| KV (INFERRED from flux, 7 pole pairs) | 66 rpm/V | 65 rpm/V | |
+| Torque per motor amp (INFERRED, 1.5 x pole pairs x flux) | 0.125 Nm/A | 0.126 Nm/A | at the motor shaft |
+| `foc_sensor_mode` | 2 (hall) | 2 (hall) | halls below `foc_sl_erpm` 4000 eRPM (about 0.26 m/s), sensorless above |
+| `m_motor_temp_sens_type` | 8 (disabled) | 8 (disabled) | no motor temperature; the logs read 0.0 °C |
+| `l_current_max` / `l_current_min` | ±97.5 A | ±99.4 A | motor current limit (set by the VESC wizard) |
+| `l_abs_current_max` | 146 A | 149 A | hard fault limit |
+| `m_invert_direction` | 1 | 0 | mirror mounting |
+| `si_motor_poles` / `si_gear_ratio` / `si_wheel_diameter` | 14 / 3.0 / 83 mm | 4 / 1.0 / 83 mm | display-only VESC Tool fields; wrong on both, the robot does not use them |
+
+KV cross-check (MEASURED, `arm_20261213_114449.log`): full stick at 50.4 V gave 20,372 eRPM at duty 0.876. That is 2,910 motor rpm on 44.2 V applied, 66 rpm/V. The data only confirms KV x pole pairs; a 16-pole motor at 58 KV would read the same.
+
+No current, power or temperature rating of the motor is recorded.
+
+## 4. Motor controllers (VESC)
+
+| Item | Value | Source |
+|---|---|---|
+| Hardware | `75_100_V2` both (75 V class) | READ: COMM_FW_VERSION, 2026-11-04 |
+| Firmware | 6.05 both | same |
+| Control | FOC, speed (RPM) mode over CAN: `CAN_PACKET_SET_RPM`, id `0x300 + can_id` | READ: `pi_app/hardware/vesc.py`, `docs/can_vesc.md` |
+| Byte map | 0-254, 126 = stop, ±128 = ±`max_erpm` (20000) | READ: `VescCanDriver._byte_to_rpm` |
+| VESC speed loop | `s_pid` kp 0.004, ki 0.004, kd 0.0001, ramp 25000 eRPM/s (about 1.6 m/s² on the ground) | READ: backup |
+| Battery current | 15 A drive / -5 A regen per VESC (since 2026-11-11) | READ: `docs/battery_settings.md` part A |
+| Battery cutoff | 44.2/41.6 V left, 45.1/42.5 V right (the right ADC reads about 1 V high) | same |
+| Temperatures | FET start/end 85/100 °C; motor 85/100 °C (no sensor) | READ: backup |
+| UUIDs | left `1d0031001551343037393236`, right `43003f001751343036383837` | memory note `project-vesc-hw-fw` |
+
+## 5. Battery limits that cap the motors
+
+- Pack: 13S, 7 Ah NMC (about 330 Wh), charger 54.6 V. Pack-low motor cutoff 44.0 V in software. BMS JHB-R24TH-V1.3, 40 A over-current.
+- 15 A per VESC is about 700 W per side at 47 V. A larger motor gets no more power unless these limits rise, and the 7 Ah pack is small for more.
+- More cells is not an easy lever: the main switch (Flipsky Anti-spark Switch Pro V3.0) is rated 14S / 60 V (`docs/fuse_plan_2026-11-15.md`), and the BMS, charger and Pi power board are all set for 13S.
+
+## 6. Measured load (armed drives 2026-12-05 to 12-13)
+
+51 armed sessions (the robot holds armed logs from 2026-12-05 on), 37 min moving, about 1.4 km. Per side, from the 10 Hz log samples (read on the Pi 2026-12-13, script in the session scratchpad):
+
+| Quantity | Value |
+|---|---|
+| Motor current while moving | p50 3.8 A, p90 10.4 A, p99 18 A |
+| Motor current peaks | 56-76 A in 9 sessions, each a fraction of a second (launches, pivots, bumps) |
+| Straight-line cruise | 3-6 A per side; left and right within about 20 % on current and 1 % on eRPM |
+| Battery current per VESC | highest 18.7 A drive, -7.9 A regen |
+| Duty | reaches 0.94-0.95 at full stick in most sessions |
+| Highest eRPM | 20,400 (the 20000 command plus overshoot) |
+| VESC FET temperature | highest 39 °C |
+| Lowest bus voltage | 45.3 V |
+
+The TorqueGuard calibration on the 2026-12-12 drives (`TorqueGuardConfig` docstring) agrees: p50 1.6-4 A, p95 9-12 A, p99 14-22 A, launch and regen pulses 22-38 A for 0.1-0.2 s.
+
+Both sides carried current and followed the command through the last drive in the logs (2026-12-13 11:45). Nothing there looks like a slipping or broken gear.
+
+## 7. What limits speed and torque today
+
+Ground speed per motor rpm (MEASURED, all constants and the 0.815 scale together): 1.310 m/s at 2,857 motor rpm, so 4.585e-4 m/s per motor rpm, or 2,181 motor rpm per m/s. This product is right even though nobody knows which constant carries the 23 % error.
+
+Speed:
+
+- Software ceiling: byte 254 = 20000 eRPM = 2,857 motor rpm = 1.31 m/s.
+- Motor ceiling: about 0.95 x 66 x pack volts of motor rpm before load. 50 V: 3,135 rpm (1.44 m/s). 46.8 V: 2,935 rpm (1.35 m/s). 44 V: 2,760 rpm (1.27 m/s). So below about 46 V the robot cannot reach byte 254, and above it there is only about 10 % to spare.
+
+Torque (INFERRED, rough; assumes 85 % efficiency through the gearbox and two chains):
+
+- Push at the ground per motor amp: 0.125 Nm/A x 2,181 rpm per m/s x 2π/60 x 0.85 = about 24 N per amp per side.
+- p99 (18 A per side) is about 870 N for the robot, more than its weight of about 690 N. Straight-line driving is limited by grip, not torque.
+- The current goes into pivots (skid-steer scrub) and launches. Those are where a speed-for-torque trade shows up first.
+
+## 8. Open questions to answer at the bench
+
+Measure these while the drive is apart for the gear. Items 1-2 also settle the 23 % speed error.
+
+1. Count the teeth on all four sprockets. The comment says 14, 20, 10, 40. A 40/8 in place of 40/10 would explain the whole 23 % error by itself.
+2. Gearbox ratio: mark the input and output, turn the input by hand and count turns per output turn (6 expected).
+3. Chain pitch (pin to pin: 0.25 in = #25, 0.375 in = #35, 0.5 in = #40; 8 mm = 05B or T8F) and chain width.
+4. For each sprocket: bore, keyway or set screw, hub type. For each shaft: diameter, flats or key.
+5. Motor: any label (model, KV), can diameter and length, shaft diameter and length, mounting bolt pattern, hall connector type, phase connector size.
+6. Gearbox: any label, input bore or coupling, output shaft, mounting pattern. This decides which motors bolt on.
+7. Wheel: rolling distance of 4 turns on a tape (`docs/wheel_speed_scale_2026-11-10.md` section 8). 4.63 m if the label radius is right, about 3.77 m if the tyre carries the whole error.
+8. Wheel centre-to-centre across the robot (for `pursuit_wheelbase_m`).
+9. Weigh the robot.
+
+## 9. What a replacement motor needs
+
+To bolt into the same gearbox and chain and keep the software almost unchanged:
+
+- Brushless, sensored (halls). Follow-me, the gate pass creep (0.39 m/s) and the limp floor (0.33 m/s) all run near the hall-to-sensorless switch; sensorless starts at these speeds would be rough.
+- A motor temperature sensor the VESC reads (NTC 10K or KTY84), wired to the VESC.
+- Fits the gearbox input (shaft and mount), or comes with its own gearbox of the same ratio.
+- KV for the top speed you want, at the 44 V cutoff with 10 % load margin (INFERRED; same gearing; 14 poles):
+
+| Ground top speed | Motor rpm | Minimum KV | `max_erpm` at 14 poles |
+|---|---|---|---|
+| 1.31 m/s (today) | 2,857 | 76 | 20,000 |
+| 1.5 m/s | 3,270 | 87 | 22,900 |
+| 1.6 m/s | 3,490 | 93 | 24,400 |
+| 1.8 m/s | 3,925 | 104 | 27,500 |
+
+  Today's 66 KV is below the 76 needed for full speed on a low pack. That is why the robot slows as the pack drains.
+- Power class: peaks of about 700 W per motor (the battery limit), cruise about 100-200 W. Higher speed at the same weight raises the current per newton: a motor 1.2 times faster needs 1.2 times the current for the same push (peaks about 91 A against the 98 A limit).
+- Pole count: any, but it changes every eRPM threshold in `config.py` (section 11). Same 14 poles is the least work.
+- Phase resistance near today's 28 mΩ or lower keeps the heat at the same current the same or lower.
+
+## 10. Gearing changes with today's motor
+
+Speed factor = old ratio / new ratio. Byte 254 speed assumes `max_erpm` stays 20000; the motor ceiling column is at 46.8 V (nominal). The current column scales today's 76 A peak.
+
+| Change | Overall ratio | Speed factor | Byte 254 on the ground | Motor ceiling at 46.8 V | Peak motor current |
+|---|---|---|---|---|---|
+| Today (10T) | 34.29 | 1.00 | 1.31 m/s | 1.35 m/s | 76 A |
+| 14T to 15T on stage 1 | 32.00 | 1.07 | 1.40 m/s | 1.44 m/s | 81 A |
+| 10T to 11T on stage 2 | 31.17 | 1.10 | 1.44 m/s | 1.48 m/s | 84 A |
+| 40T to 36T on stage 2 | 30.86 | 1.11 | 1.46 m/s | 1.50 m/s | 84 A |
+| 14T to 16T on stage 1 | 30.00 | 1.14 | 1.50 m/s | 1.54 m/s | 87 A |
+| 10T to 12T on stage 2 | 28.57 | 1.20 | 1.57 m/s | 1.62 m/s | 91 A |
+
+If the tooth count turns out different (item 1 of section 8), recompute: the measured ground constant in section 7 stays valid only for the gearing that is on the robot now.
+
+Heat in the motor goes with current squared: 1.2 times the current is 1.44 times the copper loss, with no temperature sensor today.
+
+## 11. What changes after a motor or gearing change
+
+Safety first (from `CLAUDE.md`):
+
+- VESC motor detection spins the motors. Ask Kevin whether the wheels are blocked first, every time. Stopping `wall-e` for VESC Tool needs his go-ahead in the same turn.
+- A new gearing makes every byte faster by the speed factor: the limp floor (32 bytes), the stale-depth floor, the gate pass creep (38 bytes), the netting caps, the follow-me approach slope and the arms-up twitch (22 bytes) all move in m/s. That is a motion change: Grok safety review and Kevin's approval before the push, and a push that restarts `wall-e`.
+
+VESC (each side, wheels off the ground):
+
+1. Run FOC motor detection and hall detection. Check R, L and flux linkage against the other side.
+2. Set the motor current limits for the new motor. Keep part A battery limits (`docs/battery_settings.md` section 4.1).
+3. Enable and set the motor temperature sensor and its derate (`l_temp_motor_start` / `_end`).
+4. Set `si_motor_poles`, `si_gear_ratio` and `si_wheel_diameter` correctly on both, so VESC Tool's speed reads true.
+5. Check the speed loop (`s_pid` gains, `s_pid_ramp_erpms_s`) on the stand. Its units are eRPM.
+6. Read everything back with `tools/vesc_info.py`, and again after a VESC reboot (a failed flash store is silent).
+
+`config.py`:
+
+- `VescConfig`: `motor_poles`, `drive_gear_ratio`, `wheel_radius_m`, `max_erpm`; `wheel_ground_scale` stays until a new GPS or tape check.
+- Values in eRPM that move with pole count or gearing: `rpm_plausibility_min_erpm` 150, `rpm_witness_min_erpm` 30, `twitch_max_still_erpm` 300, `TorqueGuardConfig.impact_decel_erpm_s` 28000, `slip_cmd_diff_per_byte` 53.3.
+- Values in m/s per byte: `FollowMeConfig.speed_loop_mps_per_byte` (pinned by `test_wheel_ground_scale.py`), `trail_speed_scale_mps_per_byte`.
+- Values in motor amps that move with torque per amp and gearing: `TorqueGuardConfig` `snag_current_a` 18, `impact_current_a` 24, `impact_delta_a` 16, `asym_diff_a` 12. Re-calibrate from new drives (`tools/analyze_torque_logs.py`).
+- `pursuit_wheelbase_m` once the track is measured.
+
+## 12. Sources
+
+- `config.py` (`VescConfig`, `TorqueGuardConfig`, `FollowMeConfig`), `pi_app/hardware/vesc.py`, `pi_app/control/rpm_plausibility.py`.
+- `docs/gearing_memo.md`, `docs/wheel_speed_scale_2026-11-10.md`, `docs/can_vesc.md`, `docs/battery_settings.md`, `docs/fuse_plan_2026-11-15.md`, `docs/stand_test_2026-11-11.md`, `docs/gate_pass_design.md`.
+- VESC motor-config backups of 2026-11-11, decoded with `tools/vesc_info.py` (`decode_mcconf`).
+- Armed drive logs on the robot, `logs/arm_20261205_*` to `arm_20261213_*`.
