@@ -119,6 +119,14 @@ class GatePassConfig:
     sky_max_sat: float = 60.0
     sky_max_grad: float = 4.0
     sky_top_border_min_frac: float = 0.05
+    # BEV 3x3 isolated-speckle filter (2026-12-13): drops single isolated 5 cm
+    # OCCUPIED cells with 0 occupied 8-neighbors AND fewer than keep_px depth
+    # pixels, preserving all real posts, bars, wires, and standalone thin poles.
+    bev_despeckle_enabled: bool = True
+    bev_despeckle_keep_px: int = 5
+    # Allow at most this many isolated PARTIAL speckle frames inside an OPEN
+    # streak without resetting open_streak (CLOSED / UNKNOWN always reset).
+    open_max_glitch_polls: int = 1
     min_ground_fit_frac: float = 0.70
     ground_band_m: float = 0.06
     column_min_free_frac: float = 1.0
@@ -853,6 +861,16 @@ def build_bev(
     ground_free = (per_class[:, 1] > 0).reshape(nz, nx)
     direct = per_class.any(axis=1).reshape(nz, nx)
     occupied = ((count >= int(cfg.cell_min_px)) & (area >= np.float32(cfg.cell_min_area_m2))).reshape(nz, nx)
+    if cfg.bev_despeckle_enabled and np.any(occupied):
+        occ_u8 = occupied.astype(np.uint8)
+        p = np.pad(occ_u8, 1, mode="constant")
+        nbrs = (
+            p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+            + p[1:-1, :-2] + p[1:-1, 2:]
+            + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+        )
+        dense_single = count.reshape(nz, nx) >= int(cfg.bev_despeckle_keep_px)
+        occupied = occupied & ((nbrs >= 1) | dense_single)
 
     free = (~occupied) & (far_free | ground_free)
     cells = np.zeros((nz, nx), dtype=np.uint8)
@@ -1339,6 +1357,16 @@ class GapDebouncer:
                     self.open_and_clear = False
             else:
                 self.open_and_clear = False
+        elif (
+            analysis.status is GateVerdict.PARTIAL
+            and self.open_streak > 0
+            and self.non_open_streak < int(self._cfg.open_max_glitch_polls)
+        ):
+            # Single isolated PARTIAL speckle frame inside an OPEN streak:
+            # pause without resetting open_streak, but never assert open_and_clear
+            # on the glitch frame itself.
+            self.non_open_streak += 1
+            self.open_and_clear = False
         else:
             self.open_streak = 0
             self.non_open_streak += 1

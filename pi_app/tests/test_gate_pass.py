@@ -1873,3 +1873,72 @@ def test_textureless_sky_filter_disabled_or_no_sky_border_noop():
     rgb_indoor[65:105, 100:540, :] = 246
     an_indoor = analyze_gate_bev(build_bev(depth, K, pose, cfg_on, rgb_frame=rgb_indoor), cfg_on)
     assert an_indoor.status is GateVerdict.CLOSED
+
+
+def test_bev_despeckle_drops_isolated_3px_noise_keeps_poles_and_surfaces():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    depth = render_scene(open_gate(gap_m=1.8, z=2.9), pose=pose, cfg=cfg)
+    # Inject a tiny 2x2 (4 px) isolated mid-air stereo speckle right at gate center.
+    depth_sp = depth.copy()
+    depth_sp[195:197, 333:335] = 2900
+    an_off = analyze_gate_bev(build_bev(depth_sp, K, pose, _cfg(bev_despeckle_enabled=False)), cfg)
+    an_on = analyze_gate_bev(build_bev(depth_sp, K, pose, cfg), cfg)
+    assert an_on.status is GateVerdict.OPEN
+    assert an_on.clear_width_m >= 1.5
+    # Verify a real thin vertical pole (dense >= 12 px) in the center is NEVER dropped!
+    depth_pole = depth.copy()
+    depth_pole[120:240, 332:337] = 2900  # 5 px wide x 120 px tall thin pole
+    an_pole = analyze_gate_bev(build_bev(depth_pole, K, pose, cfg), cfg)
+    assert an_pole.status is not GateVerdict.OPEN
+    assert an_off.gate_z_m is not None
+
+
+def test_gap_debouncer_tolerates_single_partial_glitch_resets_on_two_or_closed():
+    cfg = _cfg(open_polls=10, open_max_glitch_polls=1)
+    d = GapDebouncer(cfg)
+    partial = GateAnalysis(
+        status=GateVerdict.PARTIAL,
+        blocked_reason="too_narrow",
+        gate_z_m=3.0,
+        barrier_score=40,
+        barrier_x_min_m=-2.0,
+        barrier_x_max_m=2.0,
+        clear_width_m=0.8,
+        x_left_m=-0.4,
+        x_right_m=0.4,
+        center_x_m=0.0,
+        bearing_deg=0.0,
+        free_runs=((-0.4, 0.4),),
+        look_ahead_z_m=5.0,
+        lane_valid_frac=1.0,
+    )
+    t = 0.0
+    for _ in range(5):
+        t += 0.07
+        d.update(_open_a(center=0.0), frame_ts=t, now=t)
+    assert d.open_streak == 5
+    # 1 isolated PARTIAL glitch pauses without wiping open_streak.
+    t += 0.07
+    d.update(partial, frame_ts=t, now=t)
+    assert d.open_streak == 5
+    assert not d.open_and_clear
+    # Next 5 OPEN frames complete the 10-poll streak!
+    for _ in range(5):
+        t += 0.07
+        d.update(_open_a(center=0.0), frame_ts=t, now=t)
+    assert d.open_and_clear
+    # Two consecutive PARTIAL frames reset completely.
+    t += 0.07
+    d.update(partial, frame_ts=t, now=t)
+    t += 0.07
+    d.update(partial, frame_ts=t, now=t)
+    assert d.open_streak == 0
+    assert not d.open_and_clear
+    # One CLOSED frame immediately resets.
+    for _ in range(6):
+        t += 0.07
+        d.update(_open_a(center=0.0), frame_ts=t, now=t)
+    t += 0.07
+    d.update(_closed_a(), frame_ts=t, now=t)
+    assert d.open_streak == 0

@@ -1860,6 +1860,16 @@ class OakDetectionConfig:
     nn_inference_threads: int = 2
     # Today's NeuralNetwork.setNumShavesPerInferenceThread value.
     nn_shaves_per_thread: int = 4
+    # Hardware VPU stereo depth noise filters (2026-12-13, DepthAI 3.6.1):
+    # PresetMode.DENSITY leaves confidence loose (~245), lr_check=10 px, and
+    # speckle/spatial filters OFF, letting overcast sky and distant treelines
+    # hallucinate close obstacles. These on-chip VPU filters run at zero Pi CPU
+    # cost; set confidence_threshold=0 / lr_check_threshold=0 to keep preset default.
+    stereo_confidence_threshold: int = 150
+    stereo_lr_check_threshold: int = 5
+    stereo_speckle_filter_enabled: bool = True
+    stereo_speckle_range: int = 50
+    stereo_spatial_filter_enabled: bool = True
     # 2026-09-25 17:43: CAM_A (the YOLO input and the preview) stalled after
     # 23 h. Mono and depth kept running at 15 fps. get_person_detections()
     # kept returning one frozen person (x -0.8 m, z 2.52 m, track 453) for
@@ -2042,9 +2052,11 @@ class GatePassConfig:
     # Heading abort in COMMITTING. 2.5 deg keeps the lateral drift (0.186 m)
     # inside the 0.200 m half-clearance of a 1.25 m lane; 3.0 does not.
     heading_abort_deg: float = 2.5
-    # Pose from the stationary accelerometer mean (latched once per watch);
-    # False = level fallback pose (0, 1, 0) always.
-    gravity_pose_enabled: bool = True
+    # Local ground-plane pose: False uses the chassis-parallel camera frame
+    # (0, 1, 0), which stays aligned with sloped farm ground (2026-12-13: on
+    # the 1.87 deg sloped gate approach, horizontal gravity pose dropped
+    # ground_fit_frac from 0.979 to 0.53 -> false ground_mismatch).
+    gravity_pose_enabled: bool = False
     # Minimum motor offset for a non-zero command (as WaypointNavConfig).
     motor_deadband_byte: int = 12
     # One journal line with the BEV latency every this many seconds while

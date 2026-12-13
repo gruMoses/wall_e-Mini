@@ -3197,6 +3197,39 @@ class OakDepthReader:
             stereo.setDefaultProfilePreset(dai.node.StereoDepth.PresetMode.DENSITY)
             stereo.setLeftRightCheck(True)
             stereo.setOutputSize(640, 400)
+            # Layer hardware VPU stereo noise filters on top of DENSITY so
+            # overcast sky and distant treelines do not hallucinate close
+            # obstacles while preserving thin-fence fill rate (2026-12-13).
+            try:
+                _scfg = getattr(stereo, "initialConfig", None)
+                if _scfg is not None:
+                    _conf_thr = int(getattr(_det_cfg, "stereo_confidence_threshold", 150) or 0)
+                    _lr_thr = int(getattr(_det_cfg, "stereo_lr_check_threshold", 5) or 0)
+                    _speckle_on = bool(getattr(_det_cfg, "stereo_speckle_filter_enabled", True))
+                    _speckle_rng = int(getattr(_det_cfg, "stereo_speckle_range", 50) or 50)
+                    _spatial_on = bool(getattr(_det_cfg, "stereo_spatial_filter_enabled", True))
+                    if _conf_thr > 0 and hasattr(_scfg, "setConfidenceThreshold"):
+                        _scfg.setConfidenceThreshold(_conf_thr)
+                    if _lr_thr > 0 and hasattr(_scfg, "setLeftRightCheckThreshold"):
+                        _scfg.setLeftRightCheckThreshold(_lr_thr)
+                    _pp = getattr(_scfg, "postProcessing", None)
+                    if _pp is not None:
+                        _sf = getattr(_pp, "speckleFilter", None)
+                        if _sf is not None:
+                            _sf.enable = _speckle_on
+                            if _speckle_on and hasattr(_sf, "speckleRange"):
+                                _sf.speckleRange = _speckle_rng
+                        _sp = getattr(_pp, "spatialFilter", None)
+                        if _sp is not None:
+                            _sp.enable = _spatial_on
+                    logger.info(
+                        "OAK StereoDepth VPU filters: conf=%d lr_th=%d speckle=%s(%d) spatial=%s",
+                        _conf_thr, _lr_thr,
+                        "on" if _speckle_on else "off", _speckle_rng,
+                        "on" if _spatial_on else "off",
+                    )
+            except Exception as exc:
+                logger.warning("OAK StereoDepth VPU filter setup skipped: %s", exc)
             if _use_yolo:
                 # Extended disparity halves the minimum detectable range (0.35 m vs 0.7 m)
                 # which helps catch close-range obstacles and improves near-field Follow Me.
