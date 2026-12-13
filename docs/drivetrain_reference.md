@@ -229,6 +229,23 @@ Flipsky hobby motors (checked 2026-12-13, flipsky.net "hobby motors for esk8, eb
 
 Option A gives the noise and speed goals without new motors. B is the route if new motors are wanted anyway. The tooth counts and the chain size (section 8) are still needed for either.
 
+### 12.2 Chosen direction: Flipsky 7070 110 KV, one belt, a bigger first-stage sprocket (Kevin, 2026-12-13)
+
+Kevin: change the chain gearing so one belt is enough. Per side:
+
+motor (7070, 10 mm shaft) -> belt 16T to 64T (4:1, HTD 5M) -> new short shaft in two bearings (the 64T pulley and today's 14T) -> chain 14T to 40T (in place of today's 20T) -> jackshaft -> 10T to 40T as today -> wheel.
+
+- The planetary's output bearings go away with it, so the new short shaft needs its own two bearings (pillow blocks or flange bearings).
+- Front reduction (everything before the 10T/40T stage) goes from 8.57:1 (6 x 20/14) to 11.43:1 (4 x 40/14). Overall 45.71:1. The scaling is relative to today's front reduction, so it stays right whatever the 10T/40T and the tyre really are; it assumes the 6:1 and the 14T/20T counts (section 8, items 1-2).
+- 15T to 60T is the same 4:1. Other pairs with the same result: belt 3:1 (16T to 48T) with chain 11T to 42T; belt 3.5:1 (16T to 56T) with chain 11T to 36T. The 4:1 belt keeps today's 14T and changes one sprocket only.
+- Speed: 1.6 m/s at byte 254 with `max_erpm` about 32,600. The motor ceiling is 1.68 m/s at 46.8 V and 1.58 m/s at the 44 V cutoff.
+- Torque: today's pivot peak needs about 7.1 Nm and 95 A from the 7070 (100 A maximum, about 9 Nm maximum). Pivots will run near the limit.
+- Belt: esk8 drives use 12-15 mm HTD 5M; for about 9 Nm peak on a 16T pulley (about 700 N of belt pull) use 20-25 mm wide. A GT-profile belt is quieter than HTD if noise is still an issue.
+- 40T sprocket size on the jackshaft (pitch diameter): #25 81 mm, #35 121 mm, #40 162 mm. Check the space and the chain pitch first.
+- The 7070 lists no temperature sensor. A 10K NTC glued in the stator and wired to the VESC hall plug's temperature pin is the usual esk8 fix.
+
+Software after this change (section 11 applies): `motor_poles` stays 14; `drive_gear_ratio` 45.71; `max_erpm` about 32,600; every eRPM threshold times 1.33 (45.71 / 34.29) to mean the same speed; TorqueGuard amp thresholds times about 1.25 (torque per amp at the wheel drops to 0.80 of today), then recalibrate from new drives; `wheel_ground_scale` re-checked. Every byte becomes about 1.22 times faster in m/s, so this is a motion change with a safety review.
+
 ## 13. Sources
 
 - `config.py` (`VescConfig`, `TorqueGuardConfig`, `FollowMeConfig`), `pi_app/hardware/vesc.py`, `pi_app/control/rpm_plausibility.py`.
