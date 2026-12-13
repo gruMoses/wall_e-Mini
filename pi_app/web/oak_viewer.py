@@ -2451,6 +2451,23 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
         """
         return Response(json.dumps(read_ups_status()), content_type="application/json")
 
+    @app.route("/api/torque_guard")
+    def api_torque_guard():
+        """Read-only shadow-detector snapshot. Never arms, never cuts motors."""
+        getter = getattr(controller, "get_torque_guard_status", None) if controller is not None else None
+        if not callable(getter):
+            return Response(
+                json.dumps({"enabled": False, "available": False}),
+                content_type="application/json",
+            )
+        try:
+            body = getter()
+        except Exception:
+            body = {"enabled": False, "available": False}
+        if not isinstance(body, dict):
+            body = {"enabled": False, "available": False}
+        return Response(json.dumps(body), content_type="application/json")
+
     # -- MJPEG streams -------------------------------------------------------
 
     def _mjpeg_generator(get_jpeg_fn, fps: float = 10.0, stream_name: str | None = None,

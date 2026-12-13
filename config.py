@@ -513,6 +513,62 @@ class VescConfig:
 
 
 @dataclass(frozen=True)
+class TorqueGuardConfig:
+    """Shadow-only VESC snag / bump / asymmetric-drag detector.
+
+    HARD RULE: this never cuts motors. ``log_only`` is forced True at
+    runtime in ``pi_app.control.torque_guard.TorqueGuard``. Wiring an
+    active motor-cut path in ``Controller`` later requires field shadow
+    validation on real armed drives (zero false positives), an independent
+    safety review by a second model, and Kevin's approval.
+
+    Defaults are calibrated against the 2026-12-12 armed MANUAL drives
+    (``arm_20261212_153243.log``, ``arm_20261212_153905.log``,
+    ``arm_20261212_154435.log``):
+
+      moving |motor_a| p50 ~1.6–4.0 A, p95 ~9–12 A, p99 ~14–22 A
+      brief 1–2 tick launch / regen pulses 22–38 A for ~0.1–0.2 s
+      |I_L|−|I_R| while straight: p95 ~8–12 A, never held ≥ 0.3 s
+      |eRPM|/s "decel" at 10 Hz sampling: p95 ~9–21 k, p99 ~20–30 k
+
+    Replay of those three logs must yield 0 shadow alerts. Keep the
+    persistence floors if you retune: a lower persist re-opens the
+    launch-breakaway false positives.
+    """
+    enabled: bool = True
+    # Forced True at runtime. Do not set False expecting a motor cut.
+    log_only: bool = True
+
+    min_cmd_bytes: int = 12
+    # Wheel-speed kinematics (max_erpm, poles, gearing, radius, ground
+    # scale) live on VescConfig only. TorqueGuard reads them from the
+    # VescConfig passed at construction — do not duplicate them here.
+
+    launch_grace_s: float = 0.60
+    snag_current_a: float = 18.0
+    snag_erpm_lag_frac: float = 0.30
+    snag_persist_s: float = 0.40
+
+    impact_min_speed_mps: float = 0.40
+    impact_current_a: float = 24.0
+    impact_delta_a: float = 16.0
+    impact_decel_erpm_s: float = 28000.0
+    impact_window_s: float = 0.25
+    impact_cmd_release_tol: int = 4
+
+    straight_cmd_tol: int = 8
+    asym_diff_a: float = 12.0
+    asym_persist_s: float = 0.40
+
+    event_cooldown_s: float = 2.0
+    max_events: int = 20
+    load_ema_tau_s: float = 2.0
+    peak_decay_tau_s: float = 5.0
+    grade_gain: float = 2.0
+    max_dt_s: float = 1.0
+
+
+@dataclass(frozen=True)
 class ObstacleAvoidanceConfig:
     """Configuration for OAK-D Lite depth-based obstacle avoidance."""
     enabled: bool = True
@@ -2026,6 +2082,8 @@ class Config:
     safety: SafetyConfig = SafetyConfig()
     # VESC config
     vesc: VescConfig = VescConfig()
+    # Shadow-only VESC snag/bump/drag detector. Never cuts motors.
+    torque_guard: TorqueGuardConfig = TorqueGuardConfig()
 
     # OAK-D Lite obstacle avoidance
     obstacle_avoidance: ObstacleAvoidanceConfig = ObstacleAvoidanceConfig()

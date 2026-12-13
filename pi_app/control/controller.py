@@ -43,6 +43,7 @@ from pi_app.control.rpm_plausibility import (
     RpmPlausibilityGate,
     erpm_to_wheel_mps,
 )
+from pi_app.control.torque_guard import TorqueGuard
 from pi_app.hardware.rtk_gps import GpsReading
 from config import config
 
@@ -405,6 +406,18 @@ class Controller:
         self._vesc_left_status_age_s: Optional[float] = None
         self._vesc_right_status_age_s: Optional[float] = None
         self._vesc_rx_thread_alive: Optional[bool] = None
+
+        # Shadow-only VESC snag/bump/drag detector. NEVER cuts motors; see
+        # TorqueGuard / TorqueGuardConfig. Raw snapshot is taken BEFORE the
+        # RPM-plausibility gate nulls rpm/speed, so a stall is still visible.
+        # Kinematics come from VescConfig (single source of truth).
+        _tg_cfg = getattr(config, "torque_guard", None)
+        self._torque_guard: Optional[TorqueGuard] = TorqueGuard(
+            _tg_cfg, vesc=getattr(config, "vesc", None),
+        )
+        self._tg_raw_telem: Optional[dict] = None
+        self._tg_raw_sample_ts: Optional[float] = None
+        self._tg_exc_last_log: Optional[float] = None
 
         # Gate pass (docs/gate_pass_design.md, pi_app/control/gate_pass.py).
         # The state machine runs on the control thread only. The web thread
@@ -2012,6 +2025,8 @@ class Controller:
         dropped on an IMU frame discontinuity (see _check_imu_frame_continuity).
         Before this change every disarm forced another straight run.
         """
+        if self._torque_guard is not None:
+            self._torque_guard.reset()
 
     def _check_imu_frame_continuity(self, mono_now: float) -> None:
         """Drop the GPS heading lock if the IMU heading frame was reseeded.
@@ -2947,6 +2962,16 @@ class Controller:
                     )
                 else:
                     self._actual_speed_mps = None
+                # Raw snapshot for TorqueGuard (before stale / RPM-gate nulling).
+                # Stamp mono_now so IMPACT_BUMP uses poll dt, not the 30 Hz tick.
+                self._tg_raw_telem = {
+                    "left_rpm": self._actual_left_rpm,
+                    "right_rpm": self._actual_right_rpm,
+                    "left_current_a": self._actual_left_current_a,
+                    "right_current_a": self._actual_right_current_a,
+                    "speed_mps": self._actual_speed_mps,
+                }
+                self._tg_raw_sample_ts = mono_now
                 self._vesc_rx_frame_count = int(getattr(_telem, "can_rx_frame_count", self._vesc_rx_frame_count))
                 self._vesc_rx_parse_error_count = int(
                     getattr(_telem, "can_rx_parse_error_count", self._vesc_rx_parse_error_count)
@@ -3017,6 +3042,8 @@ class Controller:
                     self._actual_right_bus_v = None
                     self._actual_left_bus_a = None
                     self._actual_right_bus_a = None
+                    self._tg_raw_telem = None
+                    self._tg_raw_sample_ts = None
                 else:
                     self._telem_stale_warned = False
 
@@ -3074,6 +3101,8 @@ class Controller:
                 self._actual_right_bus_v = None
                 self._actual_left_bus_a = None
                 self._actual_right_bus_a = None
+                self._tg_raw_telem = None
+                self._tg_raw_sample_ts = None
             if isinstance(_rx_health, dict):
                 self._vesc_rx_frame_count = int(_rx_health.get("rx_frame_count", self._vesc_rx_frame_count))
                 self._vesc_rx_parse_error_count = int(
@@ -3150,6 +3179,9 @@ class Controller:
             self._stamp_auto_disarm_telemetry(rc_telem, mono_now)
             self._end_vision_tick()
             self._track_follow_me_exit()
+            self._tick_torque_guard(
+                mono_now, CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE, rc_telem, armed=False,
+            )
             return cmd, [SafetyEvent.RC_STALE], rc_telem
 
         # No signal on a channel (safety findings 1 and 5,
@@ -4087,6 +4119,9 @@ class Controller:
         self._stamp_auto_disarm_telemetry(telemetry, mono_now)
         self._end_vision_tick()
         self._track_follow_me_exit()
+        # AFTER motor bytes are decided and sent. Shadow-only: never writes
+        # tracks, never disarms, never raises e-stop.
+        self._tick_torque_guard(mono_now, left, right, telemetry, cmd.is_armed)
         return cmd, events, telemetry
 
     def _bytes_to_steering_input(self, left_byte: int, right_byte: int) -> float:
@@ -4138,6 +4173,75 @@ class Controller:
             "right_rpm": self._actual_right_rpm,
             "actual_speed_mps": self._actual_speed_mps,
         }
+
+    def get_torque_guard_status(self) -> dict:
+        """Read-only shadow-detector snapshot for ``GET /api/torque_guard``."""
+        if self._torque_guard is None:
+            return {"enabled": False, "available": False, "log_only": True}
+        return self._torque_guard.get_status()
+
+    def _tick_torque_guard(
+        self,
+        now: float,
+        left: int,
+        right: int,
+        telemetry: dict,
+        armed: bool,
+    ) -> None:
+        """Feed TorqueGuard AFTER motors are commanded. Log only; never cut.
+
+        An active motor-cut later needs field shadow validation, an independent
+        safety review, and Kevin's approval. This helper has no path that
+        writes ``set_tracks``, disarms, or raises e-stop.
+        """
+        tg = self._torque_guard
+        if tg is None:
+            return
+        pitch = None
+        if self._imu_compensator is not None:
+            try:
+                status = self._imu_compensator.get_status()
+                p = getattr(status, "pitch_deg", None)
+                if isinstance(p, (int, float)) and math.isfinite(float(p)):
+                    pitch = float(p)
+            except Exception:
+                pitch = None
+        try:
+            event = tg.update(
+                now,
+                int(left),
+                int(right),
+                self._tg_raw_telem,
+                pitch,
+                bool(armed),
+                str(telemetry.get("mode", self._mode)),
+                bool(self._vesc_rpm_plausible),
+                sample_ts=self._tg_raw_sample_ts,
+            )
+        except Exception:
+            last = self._tg_exc_last_log
+            if last is None or (now - last) >= 10.0:
+                _logger.exception("TorqueGuard.update failed; ignoring (shadow-only)")
+                self._tg_exc_last_log = now
+            telemetry["torque_guard"] = {
+                "enabled": False, "available": False, "log_only": True,
+            }
+            return
+        if event is not None:
+            _logger.warning(
+                "TORQUE_GUARD [shadow] %s wheel=%s I=%sA rpm=%s "
+                "cmd=L%d/R%d — log only, motors unchanged",
+                event.get("type"),
+                event.get("wheel"),
+                event.get("motor_a"),
+                event.get("rpm"),
+                int(left),
+                int(right),
+            )
+        try:
+            telemetry["torque_guard"] = tg.get_tick_telem()
+        except Exception:
+            telemetry["torque_guard"] = {"log_only": True, "available": True}
 
     def get_imu_status(self) -> Optional[dict]:
         """Get IMU status information for monitoring."""

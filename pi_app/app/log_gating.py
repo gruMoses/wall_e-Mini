@@ -676,6 +676,8 @@ def build_log_obj(
             "l_bus_a_min": _bus_peaks.get("left_bus_a_min"),
             "r_bus_a_min": _bus_peaks.get("right_bus_a_min"),
         },
+        # Shadow-only snag/bump/drag detector (never cuts motors).
+        "torque_guard": telem.get("torque_guard"),
         "motor": to_int({"L": cmd.left_byte, "R": cmd.right_byte}),
         "safety": {"armed": cmd.is_armed, "emergency": cmd.emergency_active},
         "loop_dt_ms": loop_dt_ms,
