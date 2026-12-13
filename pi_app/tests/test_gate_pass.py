@@ -1962,3 +1962,28 @@ def test_build_bev_confidence_map_filters_low_confidence_pixels():
     an_filt = analyze_gate_bev(build_bev(depth_noisy, K, pose, cfg_strict, confidence_map=conf), cfg_strict)
     assert an_filt.status is GateVerdict.OPEN
     assert an_filt.clear_width_m >= 1.5
+
+
+def test_gap_debouncer_wide_open_gate_common_corridor_tolerates_edge_flicker():
+    cfg = _cfg(open_polls=15)
+    d = GapDebouncer(cfg)
+    # Mirrors real 2026-12-13 wide open red gate: width 2.20..2.85 m, center
+    # jitter +/-0.19 m due to far-post edge flicker, common clear corridor 2.10 m.
+    frames = [
+        (-1.55, 1.15),  # w=2.70, cx=-0.20
+        (-1.35, 1.25),  # w=2.60, cx=-0.05
+        (-1.00, 1.20),  # w=2.20, cx=+0.10
+        (-1.55, 1.10),  # w=2.65, cx=-0.225
+        (-1.55, 1.30),  # w=2.85, cx=-0.125
+        (-1.25, 1.15),  # w=2.40, cx=-0.05
+    ]
+    for i in range(15):
+        xl, xr = frames[i % len(frames)]
+        w = xr - xl
+        cx = 0.5 * (xl + xr)
+        d.update(
+            _open_a(width=w, center=cx),
+            frame_ts=i * 0.07,
+            now=i * 0.07,
+        )
+    assert d.open_and_clear

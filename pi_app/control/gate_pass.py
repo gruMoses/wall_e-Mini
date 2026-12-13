@@ -1322,6 +1322,7 @@ class GapDebouncer:
         self._closed_streak: int = 0
         self._last_frame_ts: Optional[float] = None
         self._open_centers: list[float] = []
+        self._open_runs: list[tuple[float, float]] = []
 
     def reset(self) -> None:
         self.seen_closed = False
@@ -1332,6 +1333,7 @@ class GapDebouncer:
         self._closed_streak = 0
         self._last_frame_ts = None
         self._open_centers = []
+        self._open_runs = []
 
     def update(self, analysis: GateAnalysis, frame_ts: float, now: float) -> None:
         if not _finite(frame_ts) or not _finite(now):
@@ -1352,17 +1354,31 @@ class GapDebouncer:
             self.open_streak += 1
             self.non_open_streak = 0
             self._open_centers.append(float(analysis.center_x_m))
+            if analysis.x_left_m is not None and analysis.x_right_m is not None:
+                self._open_runs.append((float(analysis.x_left_m), float(analysis.x_right_m)))
+            else:
+                self._open_runs = []
             if len(self._open_centers) > self._cfg.open_polls:
                 self._open_centers = self._open_centers[-self._cfg.open_polls :]
+            if len(self._open_runs) > self._cfg.open_polls:
+                self._open_runs = self._open_runs[-self._cfg.open_polls :]
             if self.open_streak >= self._cfg.open_polls:
                 mean_c = sum(self._open_centers) / len(self._open_centers)
-                if all(
-                    abs(c - mean_c) <= self._cfg.open_center_tolerance_m
-                    for c in self._open_centers
+                max_dev = max(abs(c - mean_c) for c in self._open_centers)
+                center_stable = max_dev <= self._cfg.open_center_tolerance_m
+                # On wide open farm gates (>= 2.0 m), edge flicker on an open
+                # leaf can shift the run midpoint by ~0.18-0.25 m even when a
+                # >= 1.80 m common corridor stays 100% continuously clear.
+                wide_common_ok = False
+                if (
+                    not center_stable
+                    and max_dev <= 0.30
+                    and len(self._open_runs) == len(self._open_centers)
+                    and all((r - l) >= 2.0 for l, r in self._open_runs)
                 ):
-                    self.open_and_clear = True
-                else:
-                    self.open_and_clear = False
+                    common_w = min(r for _, r in self._open_runs) - max(l for l, _ in self._open_runs)
+                    wide_common_ok = common_w >= max(1.80, self._cfg.min_clear_width_m + 0.55)
+                self.open_and_clear = bool(center_stable or wide_common_ok)
             else:
                 self.open_and_clear = False
         elif (
@@ -1380,6 +1396,7 @@ class GapDebouncer:
             self.non_open_streak += 1
             self.open_and_clear = False
             self._open_centers = []
+            self._open_runs = []
 
 
 @dataclass(frozen=True)
