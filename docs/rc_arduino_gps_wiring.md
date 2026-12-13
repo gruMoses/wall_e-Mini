@@ -442,16 +442,20 @@ disarms. That is safe, but the robot cannot be driven.
 2. Check the Pi change with the flashed firmware: arm, drive, disarm, and
    use the e-stop switch as before. The journal must show no
    `RC CHn NO SIGNAL` line.
-3. Build the sketch for the Nano with the Arduino toolchain
-   (`arduino:avr:nano:cpu=atmega328old`). The Mac has no AVR toolchain;
-   the Pi has one (section 10, check 2). Stop `wall-e` first, because it
-   holds the Arduino port. Upload at 57600 baud. Keep the `dcc550e` image
-   (section 10, check 2) as the fallback.
-4. Run `python3 -m pi_app.cli.monitor_rc` with `wall-e` stopped. Expect 6
-   fields, CH6 as `NOSIG` if no CH6 lead is connected, and the other
-   channels as before.
-5. Do bench checks 6 and 7 of section 10 on the stand, with `wall-e`
-   stopped.
+3. **Done 2026-12-12:** Built `arduino_rc_reader/arduino_rc_reader.ino` on
+   `walle` with Debian `arduino-builder` (`arduino:avr:nano:cpu=atmega328old`,
+   3,882 B flash / 510 B RAM), stopped `wall-e` with Kevin's go-ahead, and
+   flashed `/dev/ttyUSB0` at 57600 baud via `avrdude` (3,882 B verified). The
+   `dcc550e` image (section 10, check 2) remains saved as the fallback.
+4. **Done 2026-12-12:** Ran `python3 -m pi_app.cli.monitor_rc` and a 25 s
+   remote sweep with `wall-e` stopped: 1,236 frames at 49.4 Hz, 0 bad CRC or
+   parse errors, CH1 (`1008–2000 µs`), CH2 (`992–1972 µs`), CH3
+   (`2004→1004 µs`), CH4 (`1992→1004 µs`), CH5 (`1992→988 µs`), and CH6
+   `NOSIG` (`0`) on all frames. Confirmed CH5 LOW (`988–992 µs`) before
+   restarting `wall-e`; `wall-e` resumed `active` with clean RC lines,
+   `armed=N`, and zero `RC CHn NO SIGNAL` or CRC errors.
+5. **Open (stand):** Do bench checks 6 and 7 of section 10 on the stand, with
+   `wall-e` stopped.
 6. Start `wall-e`, with the robot on the stand and the wheels free. Arm,
    then disconnect the CH3 signal lead. Expect a disarm and the journal
    line `RC CH3 NO SIGNAL`. Connect the lead with the arm switch still up.
