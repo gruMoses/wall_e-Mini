@@ -287,6 +287,7 @@ def client(tmp_path):
         app,
         RouteTeachRecorder(tmp_path, min_interval_s=0.0),
         sample_provider=_provider_factory(),
+        routes_dir=tmp_path / "routes",
     )
     app.testing = True
     return app.test_client(), rec
@@ -300,6 +301,7 @@ ROUTES = [
     ("POST", "/api/teach/start", {"name": "yard"}),
     ("POST", "/api/teach/marker", {"kind": "START"}),
     ("POST", "/api/teach/stop", None),
+    ("POST", "/api/teach/compile", {"filename": "nope.jsonl", "allow_float": False}),
 ]
 
 
@@ -343,6 +345,9 @@ def test_teach_page(client):
         "/api/teach/start",
         "/api/teach/marker",
         "/api/teach/stop",
+        "/api/teach/compile",
+        "Compile",
+        "/routes",
     ):
         assert s in html
 
@@ -539,6 +544,7 @@ def test_post_guard_wraps_posts_only(tmp_path):
     assert c.post("/api/teach/start", json={"name": "x"}, environ_base=LOCAL).status_code == 418
     assert c.post("/api/teach/marker", json={"kind": "START"}, environ_base=LOCAL).status_code == 418
     assert c.post("/api/teach/stop", environ_base=LOCAL).status_code == 418
+    assert c.post("/api/teach/compile", json={"filename": "x.jsonl"}, environ_base=LOCAL).status_code == 418
     assert rec.status()["recording"] is False
     # The peer guard still wraps the outside of post_guard.
     assert c.post("/api/teach/start", json={"name": "x"},
@@ -584,3 +590,153 @@ def test_teach_drive_compiles_with_build_route(tmp_path):
     assert gate.gate_kind == "farm" and gate.start_mode == "watch"
     assert gate.clear_lat is not None and gate.clear_lon is not None
     assert gate.stage_heading_deg == pytest.approx(88.5)
+
+
+def _yard_log(rec: RouteTeachRecorder) -> str:
+    """Fixed RTK teach log: START, gate, clear, STOP. Returns the JSONL filename."""
+    rec.start("yard_gate")
+    rec.add_marker("START", label="yard", sample=_pt(0.0, 0.0))
+    for i, east in enumerate((2.0, 4.0, 6.0, 8.0), start=1):
+        assert rec.record_sample(_pt(float(i), east, hdg=90.0))
+    stage = _pt(5.0, 10.0, hdg=88.5)
+    assert rec.record_sample(stage)
+    rec.add_marker("GATE_STAGE", gate_type="farm", label="red_gate", sample=stage)
+    assert rec.record_sample(_pt(6.0, 12.0, hdg=88.5))
+    clear = _pt(7.0, 14.0, hdg=88.5)
+    assert rec.record_sample(clear)
+    rec.add_marker("GATE_CLEAR", label="red_gate", sample=clear)
+    for i, east in enumerate((16.0, 18.0, 20.0), start=8):
+        assert rec.record_sample(_pt(float(i), east, hdg=92.0))
+    end = _pt(11.0, 22.0, hdg=92.0)
+    assert rec.record_sample(end)
+    rec.add_marker("STOP", label="stop", sample=end)
+    summary = rec.stop()
+    return Path(summary["path"]).name
+
+
+def test_api_compile_round_trip_is_listed(client, tmp_path, monkeypatch):
+    """Compile writes routes_dir/<name>.json and /api/route/list returns it."""
+    from config import OakWebViewerConfig
+    from pi_app.control.route_schema import DRIVE_RTK, GATE_PASS, parse_route_v2
+    from pi_app.web import oak_viewer
+
+    c, rec = client
+    routes = tmp_path / "routes"
+    filename = _yard_log(rec)
+    resp = c.post(
+        "/api/teach/compile",
+        json={"filename": filename, "route_name": "yard_gate", "allow_float": False},
+        environ_base=LOCAL,
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["ok"] is True
+    assert body["route_file"] == "yard_gate.json"
+    assert body["segment_count"] == 3
+    assert [seg["type"] for seg in body["segments"]] == [DRIVE_RTK, GATE_PASS, DRIVE_RTK]
+    saved = routes / body["route_file"]
+    assert saved.is_file()
+    route = parse_route_v2(json.loads(saved.read_text(encoding="utf-8")))
+    assert route.name == "yard_gate"
+    assert len(route) == 3
+    # No temp file left behind the atomic replace.
+    assert list(routes.glob("*.tmp")) == []
+
+    monkeypatch.setattr(oak_viewer, "_ROUTE_DIR", routes)
+    app = oak_viewer.create_app(None, OakWebViewerConfig())
+    listed = app.test_client().get("/api/route/list", environ_base=LOCAL)
+    assert listed.status_code == 200
+    rows = listed.get_json()["routes"]
+    assert [row["file"] for row in rows] == ["yard_gate.json"]
+    assert rows[0]["name"] == "yard_gate"
+    assert rows[0]["segments"] == 3
+
+
+@pytest.mark.parametrize("filename", [
+    "../outside.jsonl",
+    "..",
+    "/etc/passwd",
+    "nested/../../outside.jsonl",
+    "good/../../../tmp/secret.jsonl",
+])
+def test_api_compile_rejects_path_traversal(client, tmp_path, filename):
+    c, _rec = client
+    outside = tmp_path.parent / "compile_escape.jsonl"
+    outside.write_text('{"ts": 1, "lat": 30.2, "lon": -95.4, "fix": 4}\n', encoding="utf-8")
+    resp = c.post("/api/teach/compile", json={"filename": filename}, environ_base=LOCAL)
+    assert resp.status_code == 400
+    body = resp.get_json()
+    assert body["ok"] is False
+    assert "escape" in body["error"] or "path" in body["error"]
+    assert not (tmp_path / "routes").exists() or list((tmp_path / "routes").glob("*.json")) == []
+    outside.unlink(missing_ok=True)
+
+
+def test_api_compile_rejects_symlink_outside_out_dir(client, tmp_path):
+    c, rec = client
+    outside = tmp_path.parent / "linked_secret.jsonl"
+    outside.write_text('{"ts": 1, "lat": 30.2, "lon": -95.4, "fix": 4, "heading_deg": 90}\n', encoding="utf-8")
+    link = Path(rec.out_dir) / "20260101_000000_escape.jsonl"
+    link.symlink_to(outside)
+    resp = c.post("/api/teach/compile", json={"filename": link.name, "route_name": "escaped"}, environ_base=LOCAL)
+    assert resp.status_code == 400
+    assert resp.get_json()["ok"] is False
+    assert "path escapes" in resp.get_json()["error"]
+    routes = tmp_path / "routes"
+    assert not routes.exists() or list(routes.glob("*.json")) == []
+    outside.unlink(missing_ok=True)
+
+
+def test_api_compile_rejects_route_name_that_would_leave_routes_dir(client, tmp_path):
+    c, rec = client
+    filename = _yard_log(rec)
+    resp = c.post(
+        "/api/teach/compile",
+        json={"filename": filename, "route_name": "../../pwn"},
+        environ_base=LOCAL,
+    )
+    assert resp.status_code == 200
+    saved = tmp_path / "routes" / resp.get_json()["route_file"]
+    assert saved.is_file()
+    assert saved.parent == (tmp_path / "routes").resolve()
+    assert not (tmp_path / "pwn.json").exists()
+    assert not (tmp_path.parent / "pwn.json").exists()
+
+
+def test_api_compile_rejects_rtk_float(client, tmp_path):
+    c, rec = client
+    rec.start("floaty")
+    assert rec.record_sample(_pt(1.0, 1.0, fix=5))
+    assert rec.record_sample(_pt(2.0, 3.0, fix=5))
+    assert rec.record_sample(_pt(3.0, 5.0, fix=1))
+    rec.add_marker("STOP", sample=_pt(3.0, 5.0, fix=5))
+    filename = Path(rec.stop()["path"]).name
+    resp = c.post(
+        "/api/teach/compile",
+        json={"filename": filename, "route_name": "floaty", "allow_float": False},
+        environ_base=LOCAL,
+    )
+    assert resp.status_code == 400
+    body = resp.get_json()
+    assert body["ok"] is False
+    assert "RTK" in body["error"] or "fix" in body["error"]
+    routes = tmp_path / "routes"
+    assert not routes.exists() or list(routes.glob("*.json")) == []
+
+    allowed = c.post(
+        "/api/teach/compile",
+        json={"filename": filename, "route_name": "floaty", "allow_float": True},
+        environ_base=LOCAL,
+    )
+    assert allowed.status_code == 200
+    assert allowed.get_json()["ok"] is True
+    assert (routes / "floaty.json").is_file()
+
+
+def test_api_compile_missing_recording(client):
+    c, _rec = client
+    resp = c.post("/api/teach/compile", json={"filename": "20260101_000000_missing.jsonl"}, environ_base=LOCAL)
+    assert resp.status_code == 400
+    assert resp.get_json()["ok"] is False
+    assert "not found" in resp.get_json()["error"]
+
