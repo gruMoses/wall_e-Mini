@@ -213,6 +213,20 @@ What the motor needs, beyond section 9:
 
 Noise: the first chain stage also turns 6 times slower, which quiets it. A smaller N (9-10T) is noisier and wears the chain faster than 12-14T. A toothed belt (HTD) in place of the first chain stage is the quiet alternative if the chain is still loud.
 
+### 12.1 Market check and the three ways to get there (2026-12-13)
+
+Target chosen by Kevin: 1.6 m/s on the ground.
+
+Web search for a shaft-output motor at 15-25 KV, 48 V, about 1 kW, with halls: none found as a catalog part. 48 V 1 kW BLDC motors are 2,000-4,200 rpm (about 45-90 KV): for example the ATO-D110BLD1000 (110 mm flange, 3,000 rpm rated, 4,200 no-load, 3.18 Nm, halls, 4.2 kg, IP54) and the Neoton CW110BLBT-05020 (110 mm, 1,050 W, 5 Nm at 2,000 rpm, halls). Low-KV robot torque motors (CubeMars RO100 KV55) are frameless and have no shaft. So a motor straight onto today's 20T is not practical.
+
+| Option | What changes | Speed | Noise | Notes |
+|---|---|---|---|---|
+| A. Keep today's motors, replace the 6:1 planetary with a 5:1 toothed belt (HTD or GT) | belt, two pulleys, a bracket per side | factor 1.20: 1.57 m/s at byte 254, motor ceiling 1.62 m/s at 46.8 V, 1.52 m/s at 44 V | belt is the quiet option; the chain stays slow | no motor purchase, no VESC re-detection, same motors and thresholds; `drive_gear_ratio` 28.57. Size the belt for about 10 Nm peak at the small pulley (76 A x 0.125 Nm/A): a wide 5M or a two-stage belt. Peaks about 91 A |
+| B. Industrial 110 mm BLDC, about 2,000 rpm rated (about 45-55 KV), one chain stage of about 4.5-5:1 onto the jackshaft | motor, motor sprocket (10-11T), a 44-50T sprocket in place of the 20T | 1.6 m/s with the KV table above (D/N = KV / 10.8) | no gearbox; chain at about 2,000 rpm | keyed shafts and bearings made for side load; heavier (about 4-6 kg each); check the peak torque reaches 15-18 Nm for today's pivot punch; VESC re-detection and the eRPM thresholds change |
+| C. Hub motors as the wheels | wheels, axles, frame | any | quietest (no gears, no chain) | a redesign of the running gear |
+
+Option A gives the noise and speed goals without new motors. B is the route if new motors are wanted anyway. The tooth counts and the chain size (section 8) are still needed for either.
+
 ## 13. Sources
 
 - `config.py` (`VescConfig`, `TorqueGuardConfig`, `FollowMeConfig`), `pi_app/hardware/vesc.py`, `pi_app/control/rpm_plausibility.py`.
