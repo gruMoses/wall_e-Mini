@@ -362,6 +362,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <a href="/debug" class="nav-link">Debug</a>
     <a href="/reports" class="nav-link">Reports</a>
     <a href="/record" class="nav-link">Record</a>
+    <a href="/teach" class="nav-link">Teach</a>
     <span id="rec-badge" class="rec-badge rec-idle">IDLE</span>
   </div>
 </header>
@@ -3346,6 +3347,50 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                                       logs_dir=Path(__file__).resolve().parents[2] / "logs")
     except Exception:
         logger.exception("Gate recorder failed to load — skipping")
+
+    # -- Teach-drive route recorder (read-only taps, pi_app/web/route_teach_ui.py) --
+    try:
+        from pi_app.hardware.route_teach_recorder import RouteTeachRecorder
+        from pi_app.web.route_teach_ui import register_route_teach_routes
+
+        def _teach_sample_provider():
+            if controller is None:
+                return {}
+            out = {"ts": time.time()}
+            gps = getattr(controller, "_gps_reading", None)
+            if gps is not None:
+                out["lat"] = getattr(gps, "lat", None)
+                out["lon"] = getattr(gps, "lon", None)
+                out["fix"] = getattr(gps, "fix_quality", 0)
+            imu_fn = getattr(controller, "get_imu_status", None)
+            if callable(imu_fn):
+                imu = imu_fn() or {}
+                if isinstance(imu, dict) and "heading_deg" in imu:
+                    out["heading_deg"] = imu["heading_deg"]
+            vesc_fn = getattr(controller, "get_vesc_telemetry", None)
+            if callable(vesc_fn):
+                vesc = vesc_fn() or {}
+                if isinstance(vesc, dict) and "speed_mps" in vesc:
+                    out["speed_mps"] = vesc["speed_mps"]
+            odom = getattr(controller, "_odometry", None)
+            if odom is not None:
+                dist = getattr(odom, "total_distance_m", None)
+                if dist is None:
+                    dist = getattr(odom, "distance_m", None)
+                if dist is not None:
+                    out["odom_dist_m"] = dist
+            return out
+
+        teach_rec = RouteTeachRecorder(
+            out_dir=Path(__file__).resolve().parents[2] / "data" / "teach_routes"
+        )
+        register_route_teach_routes(
+            app,
+            recorder=teach_rec,
+            sample_provider=_teach_sample_provider,
+        )
+    except Exception:
+        logger.exception("Route teach recorder failed to load — skipping")
 
     return app
 
