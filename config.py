@@ -3,7 +3,7 @@ Configuration file for WALL-E Mini robot control system.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -1960,6 +1960,43 @@ class SafetyConfig:
 
 
 @dataclass(frozen=True)
+class GatePassConfig:
+    """Gate pass (docs/gate_pass_design.md): drive straight through an open farm gate.
+
+    Opt-in per run: nothing starts until the operator taps WATCH GATE (or
+    ALREADY OPEN, then GO) while armed in MANUAL. ``enabled`` False refuses
+    every request. The geometry below overrides the defaults of
+    pi_app.control.gate_pass.GatePassConfig (the module does not import this
+    file); test_gate_pass_controller pins that the two agree.
+    """
+
+    enabled: bool = True
+    # Robot geometry, tape-measured by Kevin on 2026-12-12.
+    # Total height with the GPS plate 54.25 in = 1.378 m; +12.2 cm margin.
+    obstacle_max_height_m: float = 1.50
+    # Camera to the rear of the chassis / mast, 44.5 in = 1.130 m.
+    camera_to_rear_m: float = 1.13
+    # Camera on the chassis centreline.
+    camera_x_offset_m: float = 0.0
+    # Camera height 19.25 in = 0.489 m (ground-plane fits: 0.488-0.494 m).
+    camera_height_m: float = 0.489
+    # Robot width 33.375 in = 0.848 m. Gate pass only:
+    # ObstacleAvoidanceConfig.robot_width_m (corridor) stays 0.82.
+    robot_width_m: float = 0.85
+    # Heading abort in COMMITTING. 2.5 deg keeps the lateral drift (0.186 m)
+    # inside the 0.200 m half-clearance of a 1.25 m lane; 3.0 does not.
+    heading_abort_deg: float = 2.5
+    # Pose from the stationary accelerometer mean (latched once per watch);
+    # False = level fallback pose (0, 1, 0) always.
+    gravity_pose_enabled: bool = True
+    # Minimum motor offset for a non-zero command (as WaypointNavConfig).
+    motor_deadband_byte: int = 12
+    # One journal line with the BEV latency every this many seconds while
+    # the analysis runs.
+    latency_log_s: float = 60.0
+
+
+@dataclass(frozen=True)
 class Config:
     """Main configuration class."""
     
@@ -2034,6 +2071,9 @@ class Config:
 
     # Kasa plug on the charger (ChargeManager)
     charger_plug: ChargerPlugConfig = ChargerPlugConfig()
+
+    # Gate pass (opt-in per run from the phone; docs/gate_pass_design.md)
+    gate_pass: GatePassConfig = field(default_factory=GatePassConfig)
 
     # Debug settings
     log_imu_data: bool = False

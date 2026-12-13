@@ -150,9 +150,19 @@ def _analyze(depth, pose=None, cfg=None, extra=None, committed=None):
 # ---------------------------------------------------------------------------
 
 
-def test_config_heading_budget_3_deg_passes_6_deg_fails():
-    GatePassConfig()
-    GatePassConfig(heading_abort_deg=3.0)
+def test_config_heading_budget_measured_geometry():
+    # Measured 2026-12-12: robot 0.85 m wide, camera 1.13 m from the rear.
+    # Travel 1.30 + 1.13 = 2.43 m against 0.20 m half-clearance at 1.25 m:
+    # 2.5 deg drifts 0.186 m (passes), 3.0 deg drifts 0.207 m (rejected).
+    cfg = GatePassConfig()
+    assert cfg.heading_abort_deg == 2.5
+    assert cfg.robot_width_m == 0.85
+    assert cfg.camera_to_rear_m == 1.13
+    GatePassConfig(heading_abort_deg=2.5)
+    with pytest.raises(ValueError, match="heading-abort"):
+        GatePassConfig(heading_abort_deg=3.0)
+    # The old 0.82 m / 1.0 m placeholder geometry still passes 3.0 deg.
+    GatePassConfig(heading_abort_deg=3.0, robot_width_m=0.82, camera_to_rear_m=1.0)
     with pytest.raises(ValueError, match="heading-abort"):
         GatePassConfig(heading_abort_deg=6.0)
     with pytest.raises(ValueError):
@@ -169,6 +179,15 @@ def test_config_default_drift_fits_half_clearance():
     travel = cfg.handoff_z_m + cfg.camera_to_rear_m
     drift = cfg.handoff_max_offset_m + math.tan(math.radians(cfg.heading_abort_deg)) * travel
     assert drift <= half
+
+
+def test_config_measured_dimensions_2026_12_12():
+    cfg = GatePassConfig()
+    assert cfg.obstacle_max_height_m == pytest.approx(1.50)
+    assert cfg.obstacle_max_height_m - 1.378 >= 0.12  # 54.25 in robot + margin
+    assert cfg.camera_height_m == pytest.approx(0.489)
+    assert cfg.camera_x_offset_m == 0.0
+    assert cfg.min_clear_width_m == pytest.approx(1.25)  # today's 1.35 m gate passes
 
 
 # ---------------------------------------------------------------------------

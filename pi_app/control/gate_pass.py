@@ -93,12 +93,19 @@ class GatePassConfig:
     depth_max_mm: int = 6500
     edge_mask_px: int = 8
     obstacle_min_height_m: float = 0.15
-    obstacle_max_height_m: float = 1.5
+    # Measured by Kevin, 2026-12-12 (tape on the robot): total height with the
+    # GPS plate 54.25 in = 1.378 m; 1.50 m leaves 12.2 cm above it.
+    obstacle_max_height_m: float = 1.50
     cell_min_px: int = 3
     cell_min_area_m2: float = 2.0e-4
-    camera_height_m: float = 0.497
+    # Measured 2026-12-12: 19.25 in = 0.489 m (the snapshot ground-plane fits
+    # gave 0.488-0.494 m).
+    camera_height_m: float = 0.489
+    # Measured 2026-12-12: the camera is on the chassis centreline.
     camera_x_offset_m: float = 0.0
-    robot_width_m: float = 0.82
+    # Measured 2026-12-12: 33.375 in = 0.848 m. Gate pass only; the corridor
+    # keeps ObstacleAvoidanceConfig.robot_width_m (0.82).
+    robot_width_m: float = 0.85
     max_tilt_deg: float = 5.0
     gravity_tolerance_mss: float = 0.5
     min_valid_frac: float = 0.40
@@ -150,10 +157,15 @@ class GatePassConfig:
     handoff_max_bearing_deg: float = 3.0
     handoff_max_yaw_rate_dps: float = 3.0
     handoff_polls: int = 3
-    camera_to_rear_m: float = 1.0
+    # Measured 2026-12-12: camera to the rear of the chassis / mast, 44.5 in
+    # = 1.130 m.
+    camera_to_rear_m: float = 1.13
     clear_past_m: float = 0.5
     max_commit_distance_m: float = 5.5
-    heading_abort_deg: float = 3.0
+    # 2.5 deg, not 3.0: with the measured width (0.85 m) and rear (1.13 m),
+    # 3.0 drifts 0.207 m over the 2.43 m travel, past the 0.200 m
+    # half-clearance of a 1.25 m lane; 2.5 drifts 0.186 m (__post_init__).
+    heading_abort_deg: float = 2.5
     stall_ratio: float = 0.30
     stall_s: float = 0.5
     commit_speed_mps: float = 0.39

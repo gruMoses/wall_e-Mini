@@ -1,6 +1,6 @@
 # Design: Gate Pass v1
 
-Status: Phase 1 implementation target after Grok adversarial review (`PROCEED_WITH_FIXES`, 2026-12-12, of commit `4bedb4a`). Phase 1 (section 9) is pure code, tests and an offline tool: it cannot move the robot. Phase 2 (section 10) wires it into the controller and needs Kevin's go after the Phase 1 review. Physical measurements in section 11 stay open until Kevin answers; they are not guessed here.
+Status: Phase 1 signed off (Opus and Grok, 2026-12-12). Phase 2 (section 10) wires it into the controller, the vision thread and the phone, on branch `gate-pass-v1`; it is not pushed and has not moved the robot. The robot geometry was tape-measured by Kevin on 2026-12-12 (section 0b); no Phase 2 geometry placeholder is left.
 
 The robot drives itself through an open farm gate: straight through, slowly, and stops on the far side in MANUAL. The camera finds the opening in a bird's-eye grid built from the depth frame. The robot lines up while it can still see both posts, then holds its gyro heading and counts wheel distance through the part the camera cannot see.
 
@@ -29,13 +29,27 @@ Phase 1 code review (Opus, 2026-12-12, of `d7d7ec3`), now the contract:
 
 SHOULD-FIX, now the contract: `request` is a `GatePassRequest` enum; `analysis is None` in a driving state aborts `"depth_stale"`; ground floor stays 0.15 m; look-ahead `z_far = max(z_gate + look_ahead_past_gate_m, committed_distance_m)`.
 
+## 0b. Robot measurements (Kevin, tape on the robot, 2026-12-12)
+
+| Measurement | Value | Parameter |
+|---|---|---|
+| Total height with the GPS plate | 54.25 in = 1.378 m | `obstacle_max_height_m` = 1.50 (12.2 cm above the robot) |
+| Camera to the rear of the chassis / mast | 44.5 in = 1.130 m | `camera_to_rear_m` = 1.13 |
+| Camera lateral offset | 0.0 (centred) | `camera_x_offset_m` = 0.0 |
+| Camera height off the ground | 19.25 in = 0.489 m | `camera_height_m` = 0.489 (the snapshot ground-plane fits gave 0.488-0.494 m) |
+| Robot width | 33.375 in = 0.848 m | `GatePassConfig.robot_width_m` = 0.85. `ObstacleAvoidanceConfig.robot_width_m` (the corridor) stays 0.82 in this change |
+
+With the measured width and rear, `heading_abort_deg` 3.0 fails the clearance check (drift 0.08 + tan 3.0 deg x 2.43 m = 0.207 m against a half-clearance of (1.25 - 0.85) / 2 = 0.200 m). It is now **2.5 deg** (drift 0.186 m, 0.014 m spare). `min_clear_width_m` stays 1.25 m, so the 1.35 m open red gate of the snapshots still passes. The 1.50 m ceiling keeps the 1.2 m line of the open snapshot as an obstacle (OPEN 1.35 m, section 3.3).
+
+The values live in `config.GatePassConfig` and are also the defaults of `pi_app.control.gate_pass.GatePassConfig`; a test pins that the two agree.
+
 ## 1. Scope
 
 ### 1.1 In scope (v1)
 
 - A straight-through farm gate: tubular steel (like the red 12 ft gate of the snapshots) or a welded-wire panel gate, hinged on a post, opened by a person.
 - The robot is parked by the operator 2.0 m to 4.0 m in front of the gate, roughly facing it (within 20 degrees of the opening's centre).
-- The opening, seen straight along the robot's heading, is at least `min_clear_width_m` = 1.25 m wide (robot 0.82 m, `ObstacleAvoidanceConfig.robot_width_m`, plus 0.215 m each side), from the robot's nose to `look_ahead_past_gate_m` = 2.0 m beyond the gate plane, at every height from `obstacle_min_height_m` to `obstacle_max_height_m`.
+- The opening, seen straight along the robot's heading, is at least `min_clear_width_m` = 1.25 m wide (robot 0.85 m, measured 2026-12-12, plus 0.20 m each side), from the robot's nose to `look_ahead_past_gate_m` = 2.0 m beyond the gate plane, at every height from `obstacle_min_height_m` to `obstacle_max_height_m`.
 - Near-level ground: the camera's gravity tilt is at most 5 degrees and the ground ahead fits the camera pose (section 2.6).
 - The robot ends on the far side, stopped, in MANUAL.
 
@@ -73,7 +87,7 @@ Sources of `d`, in order:
 1. Gravity. `d = -a / |a|` from the OAK accelerometer (`_ImuState.ax_mss, ay_mss, az_mss`; at rest it reads about -1 g on Y, i.e. it points up). Accepted only when: the mean over at least 0.5 s while the robot is stationary (wheel eRPM 0, `stationary` true), `| |a| - 9.81 | <= 0.5 m/s^2`, and the tilt (angle between `d` and +y) is at most `max_tilt_deg` = 5. Latched at the start of a watch (the robot stands still) and not updated while the wheels turn: the accelerometer then carries motion.
 2. Fallback: `d = (0, 1, 0)` (camera level on the chassis) with `pose.source = "fallback"`. Used when gravity is not available or not accepted. Shown on the phone.
 
-Height: `height_m` = `ObstacleAvoidanceConfig.camera_height_m` (0.497 m). The snapshots measure 0.488-0.494 m (section 3.2).
+Height: `height_m` = `GatePassConfig.camera_height_m` = 0.489 m, measured by Kevin on 2026-12-12 (19.25 in). The snapshots measure 0.488-0.494 m (section 3.2). `ObstacleAvoidanceConfig.camera_height_m` (0.497 m) is not changed.
 
 A tilt above 5 degrees gives status UNKNOWN ("tilt"), not the fallback: on a slope the chassis frame and the gravity frame disagree, and v1 does not decide which is right.
 
@@ -89,11 +103,11 @@ NOTE: v1 uses no IMU-to-CAM_A extrinsic. The BMI270 RDF axes are assumed paralle
 | `depth_min_mm`, `depth_max_mm` | 350, 6500 | pixels outside are invalid; 6500 leaves room for `zf` up to 6.0 m off-axis |
 | `edge_mask_px` | 8 | the first and last 8 columns are dropped (stereo edge artefacts; section 3.3) |
 | `obstacle_min_height_m` | 0.15 | grass, leaves and ground noise below; 0.10 and 0.20 gave the same verdicts (section 3.3). Kept at 0.15 m (review SHOULD-FIX). |
-| `obstacle_max_height_m` | **Phase 2 measurement gate** | Robot height including the GPS plate (and any mast). 1.5 m is the placeholder until Kevin measures it. The 1.2 m line in the open snapshot is inside a 1.5 m ceiling and outside a 1.0 m ceiling (section 3.3). The replay tool (`--max-height-m`) must be able to run both. |
+| `obstacle_max_height_m` | 1.50 | Measured 2026-12-12: robot with the GPS plate 1.378 m, plus 12.2 cm. The 1.2 m line in the open snapshot is inside this ceiling (section 3.3). The replay tool (`--max-height-m`) still runs 1.0 for comparison. |
 | `cell_min_px` | 3 | |
 | `cell_min_area_m2` | 2.0e-4 | metric area of the pixels in the cell; this is the distance-weighted obstacle support |
-| `camera_x_offset_m` | 0.0 | until measured |
-| `robot_width_m` | 0.82 | chassis width used by the heading-abort budget |
+| `camera_x_offset_m` | 0.0 | measured 2026-12-12: centred |
+| `robot_width_m` | 0.85 | measured 2026-12-12 (0.848 m); used by the heading-abort budget |
 
 Three cell states (`BevCell`):
 
@@ -305,7 +319,7 @@ A `"person"` abort in ALIGNING or COMMITTING zeroes `yaw_cmd` and `v_cmd` on the
 - Handoff to COMMITTING when **3 consecutive** fresh OPEN polls each satisfy: `gate_z_m <= handoff_z_m` (1.30), `|center_x_m| <= handoff_max_offset_m` (0.08), |bearing| <= 3 degrees, |yaw rate| <= 3 deg/s. One poll is not enough. A poll that misses the gate resets the streak to 0.
   - Why 1.30 m: at 1.30 m the half-FOV after the edge mask covers 0.93 m left and 0.84 m right (0.86 / 0.78 m with the 2 degree margin), so both posts of a 1.25 m opening (0.625 m) are still in view. Rendered approach (tests): a 1.35 m and a 1.5 m gate stay OPEN with the tracked window to about 1.15 m and hand off at a reported `gate_z_m` of 1.225 m (the post front face on the 5 cm grid).
   - Posts leaving the view early: a centred gate wider than about 1.55 m loses its right post before 1.30 m. The lane never extends past the visible columns, so a post out of view is never inside the lane; once the posts are gone the score drops under 10 and the pass ends "gap_lost" (a 2.4 m gate ends at about 1.7 m; tests pin both). v1 does not pass wide gates centred; that is a usability limit, not a safety one.
-- Commit distance at handoff: `D = gate_z_m + camera_to_rear_m + clear_past_m` (0.5). If D > `max_commit_distance_m` (5.5), ABORTED "commit_too_long" before any blind travel. `camera_to_rear_m` is NOT measured (placeholder 1.0; section 11).
+- Commit distance at handoff: `D = gate_z_m + camera_to_rear_m + clear_past_m` (0.5). If D > `max_commit_distance_m` (5.5), ABORTED "commit_too_long" before any blind travel. `camera_to_rear_m` = 1.13 m (measured 2026-12-12), so D = 1.225 + 1.13 + 0.5 = about 2.86 m at a typical handoff.
 - `analysis is None` aborts `"depth_stale"` on this tick.
 
 ### 5.6 COMMITTING (blind at the sides; BEV still runs)
@@ -316,13 +330,13 @@ A `"person"` abort in ALIGNING or COMMITTING zeroes `yaw_cmd` and `v_cmd` on the
 - BEV on every fresh depth frame, with `committed_distance_m` = remaining commit distance so `z_far = max(gate_z + 2.0, remaining)`. Abort `"lane_blocked"` the same tick if any still-visible column of the committed lane (`x_left_m`..`x_right_m` latched at handoff) is `OCCUPIED` or `UNKNOWN`. A column that has left the FOV is skipped (that is the blind zone). Columns still in the FOV are not allowed to become holes or obstacles.
 - COMPLETE when distance >= D. Output neutral; the controller exits to MANUAL.
 - Abort reasons specific to COMMITTING:
-  - "heading_deviation": `|heading - target| > heading_abort_deg` (3.0);
+  - "heading_deviation": `|heading - target| > heading_abort_deg` (2.5);
   - "stall": measured mean wheel speed < `stall_ratio` (0.30) of `commit_speed_mps` for `stall_s` (0.5 s), including from the first COMMITTING tick (a start at 0 m/s that never moves);
   - "collision": reverse wheel speed (either side or the mean < 0) on any COMMITTING tick, including the first; or a sudden drop from moving (previous mean >= 0.5 * `commit_speed_mps` and current mean <= 0.2 * `commit_speed_mps`);
   - "commit_timeout": D / `commit_speed_mps` x 1.5 + 2 s, at most 16 s;
   - "lane_blocked": BEV check above;
   - "corridor_unmeasured" / "corridor_obstacle" / "depth_stale": section 5.7.
-- Lateral error budget for a 1.25 m lane (0.215 m each side): handoff offset 0.08 m + heading error 3 degrees over 2.3 m (handoff_z 1.30 + camera_to_rear 1.0) = 0.08 + 0.120 = 0.200 m. 0.015 m spare. `GatePassConfig.__post_init__` computes `handoff_max_offset_m + tan(heading_abort_deg) * (handoff_z_m + camera_to_rear_m)` and rejects the config when that exceeds `(min_clear_width_m - robot_width_m) / 2`. A 6 degree abort at 1.25 m / 0.82 m fails this check; 3 degrees passes. This is why v1 needs 1.25 m and does not do man gates.
+- Lateral error budget for a 1.25 m lane (0.20 m each side with the measured 0.85 m robot): handoff offset 0.08 m + heading error 2.5 degrees over 2.43 m (handoff_z 1.30 + camera_to_rear 1.13) = 0.08 + 0.106 = 0.186 m. 0.014 m spare. `GatePassConfig.__post_init__` computes `handoff_max_offset_m + tan(heading_abort_deg) * (handoff_z_m + camera_to_rear_m)` and rejects the config when that exceeds `(min_clear_width_m - robot_width_m) / 2`. With the measured geometry 3.0 degrees fails this check (0.207 m) and 2.5 passes. This is why v1 needs 1.25 m and does not do man gates.
 
 ### 5.7 Safety invariants (every state)
 
@@ -398,12 +412,12 @@ A `"person"` abort in ALIGNING or COMMITTING zeroes `yaw_cmd` and `v_cmd` on the
 | `depth_min_mm`, `depth_max_mm` | 350, 6500 | 2.3 |
 | `edge_mask_px` | 8 | 2.3 |
 | `obstacle_min_height_m` | 0.15 | 2.3 |
-| `obstacle_max_height_m` | 1.5 (placeholder; Phase 2 measurement = robot height including GPS plate) | 2.3 |
+| `obstacle_max_height_m` | 1.50 (measured robot 1.378 m + 12.2 cm) | 2.3 |
 | `cell_min_px` | 3 | 2.3 |
 | `cell_min_area_m2` | 2.0e-4 | 2.3 |
-| `camera_height_m` | 0.497 | 2.2 |
-| `camera_x_offset_m` | 0.0 (placeholder, measure) | 2.2 |
-| `robot_width_m` | 0.82 | 5.6 |
+| `camera_height_m` | 0.489 (measured) | 2.2 |
+| `camera_x_offset_m` | 0.0 (measured: centred) | 2.2 |
+| `robot_width_m` | 0.85 (measured 0.848) | 5.6 |
 | `max_tilt_deg` | 5.0 | 2.2 |
 | `gravity_tolerance_mss` | 0.5 | 2.2 |
 | `min_valid_frac` | 0.40 | 4 |
@@ -439,10 +453,10 @@ A `"person"` abort in ALIGNING or COMMITTING zeroes `yaw_cmd` and `v_cmd` on the
 | `handoff_z_m`, `handoff_min_z_m` | 1.30, 1.00 | 5.5 |
 | `handoff_max_offset_m`, `handoff_max_bearing_deg`, `handoff_max_yaw_rate_dps` | 0.08, 3.0, 3.0 | 5.5 |
 | `handoff_polls` | 3 | 5.5 |
-| `camera_to_rear_m` | 1.0 (placeholder, measure) | 5.5 |
+| `camera_to_rear_m` | 1.13 (measured) | 5.5 |
 | `clear_past_m` | 0.5 | 5.5 |
 | `max_commit_distance_m` | 5.5 | 5.5 |
-| `heading_abort_deg` | 3.0 | 5.6 |
+| `heading_abort_deg` | 2.5 | 5.6 |
 | `stall_ratio`, `stall_s` | 0.30, 0.5 | 5.6 |
 | `commit_speed_mps` | 0.39 | 5.6 |
 | `collision_moving_ratio` | 0.50 | 5.6 |
@@ -465,7 +479,7 @@ drift = handoff_max_offset_m + tan(radians(heading_abort_deg)) * travel
 reject if drift > half_clear
 ```
 
-A default config (3.0 deg, 1.25 m, 0.82 m) passes. The same config with `heading_abort_deg=6.0` raises.
+A default config (2.5 deg, 1.25 m, 0.85 m, rear 1.13 m) passes. The same config with `heading_abort_deg=3.0` raises (0.207 m > 0.200 m).
 
 ## 9. Phase 1 contract (implementation target)
 
@@ -692,7 +706,7 @@ Pass criteria for Phase 1: `python3 -m pytest pi_app/tests/test_gate_pass.py -q`
 
 Do not touch `pi_app/control/controller.py`, `pi_app/hardware/oak_depth.py` or `config.py` in Phase 1.
 
-1. Config: add `GatePassConfig` to `config.py` with `enabled = False`; map it to the module's dataclass. Measure and set `obstacle_max_height_m` (robot height with the GPS plate and any mast) and `camera_to_rear_m` and `camera_x_offset_m`. Do not ship the 1.5 m placeholder as if it were measured.
+1. Config: `config.GatePassConfig` (`Config.gate_pass`) with `enabled = True` (Phase 2 brief, 2026-12-12): every run still needs the operator's tap while armed in MANUAL, and nothing starts by itself. Its measured geometry (section 0b) overrides the module dataclass defaults, which carry the same values.
 2. Vision thread: `OakDepthReader.set_gate_pass_wanted()`; when wanted, `build_bev` + `analyze_gate_bev` after each depth poll, **including the whole of COMMITTING**, passing `track_gate_z_m=controller.gate_search_hint_m` (read under the same lock as the state) and in COMMITTING `committed_distance_m` = remaining travel; publish `(analysis, frame_ts)` under the lock; latch the gravity pose from the stationary accelerometer mean. Log the latency each minute.
 3. Controller — introduce `_is_autonomous_mode()` and use it everywhere the code now lists FOLLOW_ME and WAYPOINT_NAV as the autonomous set. GATE_PASS is autonomous. The helper is `return self._mode in ("FOLLOW_ME", "WAYPOINT_NAV", "GATE_PASS")`. Wiring checklist (every row is a code site, not a comment):
 
@@ -725,9 +739,9 @@ Do not touch `pi_app/control/controller.py`, `pi_app/hardware/oak_depth.py` or `
 
 ## 11. Open items for Kevin
 
-1. Robot height with the GPS plate (and the planned handlebar mount): sets `obstacle_max_height_m`. It decides whether the 1.2 m line in the open snapshot blocks (OPEN 1.35 m at a max height of 1.5; OPEN 2.20 m at 1.0). Phase 2 does not pick a production ceiling without this number.
+1. CLOSED (2026-12-12). Robot height with the GPS plate 1.378 m; `obstacle_max_height_m` 1.50. The 1.2 m line in the open snapshot blocks (OPEN 1.35 m). A planned handlebar mount that is taller needs a new measurement.
 2. Is there a wire across that gateway at about 1.2 m (post to post, above the top rail)? If it is an electric wire, it must be down before a pass.
-3. Camera to the rear of the body, along the robot (for the commit distance), and any lateral offset of the camera from the centre line (`camera_x_offset_m`).
+3. CLOSED (2026-12-12). Camera to the rear 1.13 m; lateral offset 0.0; camera height 0.489 m; width 0.848 m (section 0b).
 4. Accept the "stand behind the robot" rule and the 8 m person/animal clear range (a goat in the near field blocks the start)?
 5. Accept the automatic start after seen-closed (watch mode) without a deadman, as chosen? Alternative: the phone shows GO when the gate is open, and the pass runs only while GO is held.
 
