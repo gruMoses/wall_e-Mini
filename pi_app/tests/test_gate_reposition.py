@@ -488,7 +488,9 @@ def test_v1_status_keys_unchanged():
     out = GatePassController(GatePassConfig()).update(_input(0.0, np.random.RandomState(0), None))
     v1 = {"state", "gap_status", "clear_width_m", "center_x_m", "gate_z_m", "blocked_reason",
           "lane_valid_frac", "exit_reason", "seen_closed", "open_and_clear"}
-    assert set(out.status) == v1 | {"reposition_verdict", "reposition_reason", "reposition_lateral_m"}
+    # 2026-12-13: refusal in words and the RGB rail count (test_gate_pass_rails).
+    reasons = {"refused_detail", "go_block", "rail_count"}
+    assert set(out.status) == v1 | reasons | {"reposition_verdict", "reposition_reason", "reposition_lateral_m"}
 
 
 # --------------------------------------------------------------------------

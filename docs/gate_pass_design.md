@@ -246,6 +246,10 @@ Input: `BevGrid`, `GatePassConfig`, optional `extra_blockers`, optional `committ
    - CLOSED: no lane, `barrier_score >= min_closed_score` (60), and the widest run < `closed_max_gap_m` (0.40).
    - PARTIAL: everything else with a gate plane ("too_narrow", "bearing", "jog", or "unknown_hole").
    - UNKNOWN: quality / plane failures above.
+9. RGB cross-gap rail check (`detect_cross_gap_rails`, 2026-12-13). Only an OPEN candidate outside COMMITTING, and only with an RGB frame (`build_bev(rgb_frame=...)`, within 0.5 s of the depth frame). It can only turn OPEN into CLOSED "rails_across_gap"; with no RGB the result is depth-only and unchanged.
+   - Why: on the red tubular gate (horizontal rails, 4 vertical stiles) stereo returns no depth on the horizontal tubes; the rails come back as invalid stripes with the pasture behind them far-valid. Depth sees only the 4 cm stiles, about 1.0-1.15 m apart, just under the 1.25 m lane. A frame that loses one stile merges two gaps: the closed gate read "OPEN (2.55 m)" in the field on 2026-12-13 (snapshot `closed_gate_151953.npz`: 5.7 % of pixels hit the gate). The stiles are not erased by the BEV filters: their returns thinned at random to 5 % still give occupied cells. They are lost whole, by stereo, in single frames.
+   - Test: ROI = the lane's columns at the gate plane (inset 10 % each side) x the rows of heights 0.15-1.50 m from `gate_z - min(0.5, 0.15 gate_z)` to `gate_z + 0.3`. A pixel is on a bar when it is darker (or brighter) than BOTH the pixels `t` rows above and below (t = 6 cm at the plane) by `rail_contrast` (12 grey levels); a step edge (horizon, tree line) fails one side. Rows are scored on 16 px column blocks (each block >= `rail_block_cover` 0.6 of its columns, best of rows y-1..y+1) along sheared lines up to `rail_max_slope` (0.12). A bar is a run of rows where `rail_min_cover` (0.6) of the blocks hit, at least ~2 cm (2 rows) tall once the 2-row spread of the block test is taken off, so a 1 px fence wire is not one. CLOSED at `rail_min_count` (2) bars. The scale is run at the depth plane and at `gate_z_max_m` (4.0) over its own rows: a wrong near plane (1.9 m on a gate at 2.9 m) must not hide 6 px rails behind a 14 px probe.
+   - Replay (fallback and IMU gravity pose, 257 depth-OPEN frames): every closed-gate frame that depth read OPEN is CLOSED with 3-6 bars (the 2026-12-13 snapshot with the rail returns and one stile removed; red-gate recording frames 44-49, the gate still closed at 10:38 and the plane misplaced at 1.9 m); every open-gate frame (snapshots and the 355-frame drive) stays OPEN with 0-1 bars. 0.5-2 ms on a Mac (median); not yet timed on the Pi 5.
 
 Quantisation is conservative: a cell with any qualifying obstacle pixels is fully occupied, so the reported width is at most 0.10 m smaller than the true one, never larger.
 
@@ -284,7 +288,7 @@ COMPLETE / ABORTED --(next tick)--> IDLE, controller mode MANUAL
 5. WATCHING_OPEN until all of these hold on one tick:
    - OPEN_AND_CLEAR;
    - same gate: |z_gate - closed z_gate| <= 0.5 m, and the lane lies inside the closed barrier's x-extent (the robot does not go through a gap beside the gate, for example over a down electric fence);
-   - person clear (5.4) for `person_clear_s` (2.0) continuously;
+   - person clear (5.4) for `person_clear_s` (1.0) continuously;
    - the robot has not moved since SEEN_CLOSED: wheel distance < 0.05 m and heading change < 2 degrees (else ABORTED "robot_moved").
 6. Then ALIGNING starts with no further tap. This is the only automatic start in the design.
 
@@ -297,7 +301,7 @@ COMPLETE / ABORTED --(next tick)--> IDLE, controller mode MANUAL
 
 ### 5.4 Person / animal clear (before ALIGNING)
 
-Clear means, over the last `person_clear_s` with `vision_fresh` true on every tick of that window: no stop-tier detection (person or any animal class, `OakDetectionConfig` stop tier) with a range below `person_clear_range_m` (8.0) or with an unknown range, anywhere in the frame; and no person stop hold active. Goats in the field beyond 8 m do not block; a goat at 6 m does.
+Clear means, over the last `person_clear_s` with `vision_fresh` true on every tick of that window: no stop-tier detection (person or any animal class, `OakDetectionConfig` stop tier) with a range below `person_clear_range_m` (2.5) or with an unknown range, anywhere in the frame; and no person stop hold active. Animals beyond 2.5 m do not block; a dog at 2 m does. Was 8.0 m / 2.0 s until 2026-12-13 (Kevin): a dog lying ~6 m away in the pasture refused GO and ended a pass. The creep is 0.39 m/s and stops in ~0.15 m; the 0.8 m hard stop and `PersonStopHold` are separate and unchanged. A GO refused for this, or for any other reason, now says why on the phone card (`go_block`, `refused_detail`).
 
 `vision_fresh` is required for the whole window. A stale detection stream never counts as "no one there". Passing `stop_tier=()` while `vision_fresh=False` does not start the clear timer and does not keep it running; the timer resets. Phase 2 must pass the live freshness flag, not invent an empty list on stale.
 
@@ -442,7 +446,7 @@ A `"person"` abort in ALIGNING or COMMITTING zeroes `yaw_cmd` and `v_cmd` on the
 | `same_gate_z_tolerance_m` | 0.5 | 5.2 |
 | `watch_timeout_s` | 120 | 5.2 |
 | `confirm_window_s` | 15 | 5.3 |
-| `person_clear_s`, `person_clear_range_m` | 2.0, 8.0 | 5.4 |
+| `person_clear_s`, `person_clear_range_m` | 1.0, 2.5 (2026-12-13; was 2.0, 8.0) | 5.4 |
 | `creep_v_cmd` | 0.30 | 5.5 |
 | `align_pivot_deg` | 10.0 | 5.5 |
 | `pivot_yaw_max`, `pivot_yaw_min`, `pivot_full_error_deg` | 0.35, 0.18, 90.0 | 5.5 |
@@ -763,7 +767,7 @@ Items 1-5 are built; 6-9 (stand test, log-only field run, first powered pass, Gr
 1. CLOSED (2026-12-12). Robot height with the GPS plate 1.378 m; `obstacle_max_height_m` 1.50. The 1.2 m line in the open snapshot blocks (OPEN 1.35 m). A planned handlebar mount that is taller needs a new measurement.
 2. Is there a wire across that gateway at about 1.2 m (post to post, above the top rail)? If it is an electric wire, it must be down before a pass.
 3. CLOSED (2026-12-12). Camera to the rear 1.13 m; lateral offset 0.0; camera height 0.489 m; width 0.848 m (section 0b).
-4. Accept the "stand behind the robot" rule and the 8 m person/animal clear range (a goat in the near field blocks the start)?
+4. Accept the "stand behind the robot" rule and the person/animal clear range? Kevin set it to 2.5 m on 2026-12-13.
 5. Accept the automatic start after seen-closed (watch mode) without a deadman, as chosen? Alternative: the phone shows GO when the gate is open, and the pass runs only while GO is held.
 
 Design defects from the Phase 1 code review (2026-12-12):

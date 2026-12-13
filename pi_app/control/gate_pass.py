@@ -138,6 +138,24 @@ class GatePassConfig:
     # Allow at most this many isolated PARTIAL speckle frames inside an OPEN
     # streak without resetting open_streak (CLOSED / UNKNOWN always reset).
     open_max_glitch_polls: int = 1
+    # RGB cross-gap rail check (2026-12-13, closed red gate read OPEN 2.55 m).
+    # Stereo returns no depth on horizontal tubes, so a closed bar gate shows
+    # only its 4 cm stiles, ~1.1 m apart; one stile lost in a frame merges two
+    # gaps into an "opening". An OPEN lane is turned CLOSED ("rails_across_gap")
+    # when at least rail_min_count thin bars, each darker (or brighter) than
+    # BOTH the rows above and below it by rail_contrast, cross rail_min_cover of
+    # the lane width between obstacle_min_height_m and obstacle_max_height_m.
+    # No RGB: depth-only, unchanged. It can only remove an OPEN, never add one.
+    rail_check_enabled: bool = True
+    rail_min_count: int = 2
+    # 0.60 / 0.60: on the 2026-12-12/13 frames every closed gate read OPEN by
+    # depth showed >= 3 bars and every open gate <= 1 (docs/gate_pass_design.md 4.9).
+    rail_min_cover: float = 0.60
+    rail_contrast: float = 12.0
+    rail_max_slope: float = 0.12
+    rail_block_cover: float = 0.60
+    rail_lane_inset_frac: float = 0.10
+    rail_near_m: float = 0.5
     min_ground_fit_frac: float = 0.70
     ground_band_m: float = 0.06
     # Bounded per-frame local near-ground plane fit (2026-12-13): tracks
@@ -176,8 +194,12 @@ class GatePassConfig:
     same_gate_z_tolerance_m: float = 0.5
     watch_timeout_s: float = 120.0
     confirm_window_s: float = 15.0
-    person_clear_s: float = 2.0
-    person_clear_range_m: float = 8.0
+    # Gate-pass person/animal clear cone only (Kevin, 2026-12-13): 8.0 m
+    # refused GO and aborted the pass on a dog lying ~6 m away in the pasture.
+    # The creep is 0.39 m/s and stops in ~0.15 m. The 0.8 m hard stop,
+    # PersonStopHold and the obstacle corridor are separate and unchanged.
+    person_clear_s: float = 1.0
+    person_clear_range_m: float = 2.5
     creep_v_cmd: float = 0.30
     align_pivot_deg: float = 10.0
     pivot_yaw_max: float = 0.35
@@ -356,6 +378,16 @@ class GatePassConfig:
         ):
             if getattr(self, name) < 0.0:
                 raise ValueError(f"{name} must be >= 0")
+        if (
+            self.rail_min_count < 1
+            or not (0.0 < self.rail_min_cover <= 1.0)
+            or self.rail_contrast <= 0.0
+            or not (0.0 <= self.rail_max_slope <= 0.5)
+            or not (0.0 < self.rail_block_cover <= 1.0)
+            or not (0.0 <= self.rail_lane_inset_frac < 0.5)
+            or self.rail_near_m < 0.0
+        ):
+            raise ValueError("rail check bounds invalid")
         if not (0.0 < self.reposition_speed_mps <= 0.25):
             raise ValueError("reposition_speed_mps must be in (0, 0.25]")
         if not (0.0 <= self.max_unknown_frac <= 1.0):
@@ -704,6 +736,12 @@ class BevGrid:
     # Cells whose centre bearing is inside the unmasked image. None = treat
     # every cell as in view (strictest).
     in_fov: Optional[np.ndarray] = None
+    # For the cross-gap rail check: the RGB frame centre-cropped to the depth
+    # aspect (a view, any resolution), the depth intrinsics (fx, fy, cx, cy)
+    # and the depth (height, width). None = depth-only.
+    rgb_aligned: Optional[np.ndarray] = None
+    intrinsics: Optional[tuple] = None
+    image_shape: Optional[tuple] = None
 
     def x_center_m(self, ix: int) -> float:
         return self.x_min_m + (int(ix) + 0.5) * self.cell_m
@@ -794,6 +832,203 @@ def compute_textureless_sky_mask(
     if not np.any(sky):
         return None
     return sky
+
+
+def _rgb_crop_to_depth_aspect(depth_shape: tuple[int, int], rgb_frame: Any) -> Optional[np.ndarray]:
+    """RGB centre-cropped to the depth aspect ratio (a view), or None.
+
+    Same mapping as compute_textureless_sky_mask: the depth is aligned to the
+    RGB camera, 640x480 RGB -> 640x400 depth drops 40 rows top and bottom.
+    """
+    if rgb_frame is None:
+        return None
+    arr = np.asarray(rgb_frame)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.size == 0:
+        return None
+    dh, dw = int(depth_shape[0]), int(depth_shape[1])
+    rh, rw = int(arr.shape[0]), int(arr.shape[1])
+    if dh < 8 or dw < 8 or rh < 8 or rw < 8:
+        return None
+    target_aspect = dw / float(dh)
+    cur_aspect = rw / float(rh)
+    if cur_aspect < target_aspect - 1e-3:
+        crop_h = max(2, int(round(rw / target_aspect)))
+        y0 = max(0, (rh - crop_h) // 2)
+        return arr[y0:y0 + crop_h, :, :3]
+    if cur_aspect > target_aspect + 1e-3:
+        crop_w = max(2, int(round(rh * target_aspect)))
+        x0 = max(0, (rw - crop_w) // 2)
+        return arr[:, x0:x0 + crop_w, :3]
+    return arr[:, :, :3]
+
+
+def detect_cross_gap_rails(
+    bev: "BevGrid",
+    cfg: GatePassConfig,
+    gate_z_m: float,
+    x_left_m: float,
+    x_right_m: float,
+) -> Optional[int]:
+    """Count horizontal bars crossing the lane in the RGB frame.
+
+    None when there is no RGB, the check is off, or the lane is out of view.
+    The ROI is the lane's image columns at the gate plane (inset by
+    rail_lane_inset_frac per side) and the rows of obstacle_min_height_m to
+    obstacle_max_height_m from gate_z - min(rail_near_m, 0.15 * gate_z) to
+    gate_z + 0.3 m.
+
+    A row pixel is a bar when it is darker (or brighter) than BOTH the pixels
+    t rows above and below by rail_contrast, t ~ 6 cm at the gate. A step
+    edge (horizon, tree line, grass to dirt) fails that on one side. Rows are
+    scored in column blocks over a shear search up to rail_max_slope, so a
+    gate seen at an angle still counts. A bar is a run of rows where
+    rail_min_cover of the 16 px blocks have rail_block_cover of their columns
+    on the bar, at least ~2 cm tall (a 1 px fence wire
+    is too thin). Cost ~1-4 ms on the 640x400 frame.
+    """
+    rgb = bev.rgb_aligned
+    if (
+        not cfg.rail_check_enabled
+        or rgb is None
+        or bev.intrinsics is None
+        or bev.image_shape is None
+        or not (_finite(gate_z_m) and _finite(x_left_m) and _finite(x_right_m))
+        or float(gate_z_m) <= 0.0
+        or float(x_right_m) <= float(x_left_m)
+    ):
+        return None
+    fx, fy, cx, cy = (float(v) for v in bev.intrinsics[:4])
+    dh, dw = int(bev.image_shape[0]), int(bev.image_shape[1])
+    gz = float(gate_z_m)
+    d, f, r = _level_axes(bev.pose)
+    inset = cfg.rail_lane_inset_frac * (float(x_right_m) - float(x_left_m))
+    xs = (float(x_left_m) + inset, float(x_right_m) - inset)
+    hs = (cfg.obstacle_min_height_m, cfg.obstacle_max_height_m)
+
+    def project(x: float, h: float, z: float) -> Optional[tuple[float, float]]:
+        p = (x - cfg.camera_x_offset_m) * r + (bev.pose.height_m - h) * d + z * f
+        if p[2] <= 0.05:
+            return None
+        return cx + fx * float(p[0]) / float(p[2]), cy + fy * float(p[1]) / float(p[2])
+
+    def row_band(z_gate: float) -> Optional[tuple[float, float]]:
+        # The height band from just before the plane (stereo range error
+        # grows with z) to just past it.
+        near_m = min(cfg.rail_near_m, 0.15 * z_gate)
+        vv: list[float] = []
+        for z in (max(cfg.z_min_m, z_gate - near_m), z_gate + 0.3):
+            for x in xs:
+                for h in hs:
+                    uv = project(x, h, z)
+                    if uv is None:
+                        return None
+                    vv.append(uv[1])
+        return min(vv), max(vv)
+
+    # Columns: the lane's bearings at the gate plane.
+    us: list[float] = []
+    for x in xs:
+        for h in hs:
+            uv = project(x, h, gz)
+            if uv is None:
+                return None
+            us.append(uv[0])
+    # Bar scales: the gate plane found by depth, and the far end of the gate
+    # window over its own rows. A wrong (near) plane must not hide rails
+    # ~6 px thick at 3 m behind a 14 px probe (red-gate recording
+    # 2026-12-13, frames 44-49).
+    planes = sorted({gz, max(gz, cfg.gate_z_max_m)})
+    bands = [row_band(z) for z in planes]
+    if any(b is None for b in bands):
+        return None
+    scales = [_rail_scale(fy, z) for z in planes]
+    pad = max(t for t, _ in scales)
+    u0 = max(0, int(math.ceil(min(us))))
+    u1 = min(dw, int(math.floor(max(us))) + 1)
+    v0 = max(pad, int(math.floor(min(b[0] for b in bands))))
+    v1 = min(dh - pad, int(math.ceil(max(b[1] for b in bands))) + 1)
+    if u1 - u0 < 24 or v1 - v0 < 6:
+        return None
+
+    # Column stride >= 2, at most ~160 columns: rails are horizontal, the row
+    # resolution is what counts.
+    stride = max(2, int(math.ceil((u1 - u0) / 160.0)))
+    ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
+    rows = np.arange(v0 - pad, v1 + pad)
+    cols = np.arange(u0, u1, stride)
+    if (ch, cw) != (dh, dw):
+        rows = np.clip(np.round(rows * (ch / float(dh))).astype(np.intp), 0, ch - 1)
+        cols = np.clip(np.round(cols * (cw / float(dw))).astype(np.intp), 0, cw - 1)
+        sub = rgb[np.ix_(rows, cols)]
+    else:
+        sub = rgb[v0 - pad:v1 + pad, u0:u1:stride]
+    g = sub[:, :, :3].astype(np.float32).sum(axis=2)
+    g *= np.float32(1.0 / 3.0)
+    best = 0
+    for (t, min_rows), (b_lo, b_hi) in zip(scales, bands):
+        lo = max(0, int(math.floor(b_lo)) - v0)
+        hi = min(v1 - v0, int(math.ceil(b_hi)) + 1 - v0)
+        if hi - lo >= 6:
+            best = max(best, _rail_count(g[lo:hi + 2 * pad], pad, t, min_rows, stride, cfg))
+    return best
+
+
+def _rail_scale(fy: float, z_m: float) -> tuple[int, int]:
+    """(probe offset t, minimum bar height) in rows for rails at z_m.
+
+    t ~ 6 cm: past both edges of a 4-5 cm tube. A bar must be >= ~2 cm
+    tall (2 rows at least): a 1 px fence wire is not a rail.
+    """
+    return max(2, int(round(0.06 * fy / z_m))), max(2, int(round(0.02 * fy / z_m)))
+
+
+def _rail_count(
+    g: np.ndarray, pad: int, t: int, min_rows: int, stride: int, cfg: GatePassConfig
+) -> int:
+    """Bars in gray ROI g (rows padded by pad >= t, every stride-th column).
+    See detect_cross_gap_rails."""
+    n = g.shape[0] - 2 * pad
+    c = g[pad:pad + n]
+    up = g[pad - t:pad - t + n]
+    dn = g[pad + t:pad + t + n]
+    k = np.float32(cfg.rail_contrast)
+    w = c.shape[1]
+    # 8-column blocks. Each block takes its best of rows y-1, y, y+1, so a
+    # rail drifting about a row across the block still counts.
+    nb = max(3, w // 8)
+    edges = np.linspace(0, w, nb + 1).astype(np.intp)
+    widths = np.diff(edges).astype(np.float32)
+    centers = (0.5 * (edges[:-1] + edges[1:]) - 0.5 * w) * float(stride)  # full-res px
+    max_shift = cfg.rail_max_slope * float(np.abs(centers).max())
+    slopes = np.linspace(-cfg.rail_max_slope, cfg.rail_max_slope, 2 * int(math.ceil(max_shift / 2.0)) + 1)
+    # Row index of block b on the sheared line through row y: (slope, y, b).
+    rr = (
+        np.arange(n)[np.newaxis, :, np.newaxis]
+        + np.round(slopes[:, np.newaxis] * centers[np.newaxis, :]).astype(np.intp)[:, np.newaxis, :]
+    )
+    in_roi = (rr >= 0) & (rr < n)
+    flat = np.clip(rr, 0, n - 1) * nb + np.arange(nb)
+    best = np.zeros(n, dtype=np.float32)
+    for m in (np.minimum(up - c, dn - c) >= k, np.minimum(c - up, c - dn) >= k):
+        cov = np.add.reduceat(m.astype(np.float32), edges[:-1], axis=1) / widths
+        near = cov.copy()
+        near[1:] = np.maximum(near[1:], cov[:-1])
+        near[:-1] = np.maximum(near[:-1], cov[1:])
+        hit = (near >= np.float32(cfg.rail_block_cover)).ravel()
+        frac = (hit[flat] & in_roi).mean(axis=2, dtype=np.float32).max(axis=0)
+        np.maximum(best, frac, out=best)
+
+    count = 0
+    run = 0
+    for flag in (best >= np.float32(cfg.rail_min_cover)).tolist() + [False]:
+        if flag:
+            run += 1
+            continue
+        # The best-of-3-rows block test widens every run by 2 rows.
+        if run - 2 >= min_rows:
+            count += 1
+        run = 0
+    return count
 
 
 def _fit_local_ground_pose(
@@ -1082,6 +1317,9 @@ def build_bev(
     cells[free] = int(BevCell.FREE)
     cells[occupied] = int(BevCell.OCCUPIED)
 
+    rgb_aligned = (
+        _rgb_crop_to_depth_aspect((h_px, w_px), rgb_frame) if cfg.rail_check_enabled else None
+    )
     return BevGrid(
         cells=cells,
         occupied=occupied,
@@ -1099,6 +1337,9 @@ def build_bev(
         half_fov_left_deg=half_l,
         half_fov_right_deg=half_r,
         in_fov=in_fov,
+        rgb_aligned=rgb_aligned,
+        intrinsics=(fx, fy, cx, cy),
+        image_shape=(h_px, w_px),
     )
 
 
@@ -1163,6 +1404,9 @@ class GateAnalysis:
     column_free: Optional[np.ndarray] = None
     column_visible: Optional[np.ndarray] = None
     column_occupied: Optional[np.ndarray] = None
+    # Bars counted across the candidate OPEN lane (detect_cross_gap_rails).
+    # None = not checked (no RGB, not an OPEN candidate, or COMMITTING).
+    rail_count: Optional[int] = None
 
     @property
     def z_gate_m(self) -> Optional[float]:
@@ -1450,9 +1694,14 @@ def analyze_gate_bev(
     if chosen_metrics is not None:
         width, x_l, x_r, center, bearing, lane_frac = chosen_metrics
         if abs(bearing) <= cfg.max_lane_bearing_deg:
+            # A closed bar gate whose stiles alone reached depth: rails seen
+            # across the lane in RGB make it CLOSED. Not in COMMITTING (the
+            # gate plane is behind the nose; the lane check runs there).
+            rails = None if committing else detect_cross_gap_rails(bev, cfg, gate_z_m, x_l, x_r)
+            railed = rails is not None and rails >= int(cfg.rail_min_count)
             return GateAnalysis(
-                status=GateVerdict.OPEN,
-                blocked_reason="ok",
+                status=GateVerdict.CLOSED if railed else GateVerdict.OPEN,
+                blocked_reason="rails_across_gap" if railed else "ok",
                 gate_z_m=gate_z_m,
                 barrier_score=barrier_score,
                 barrier_x_min_m=barrier_x_min,
@@ -1469,6 +1718,7 @@ def analyze_gate_bev(
                 column_free=col_free,
                 column_visible=col_visible,
                 column_occupied=col_occupied,
+                rail_count=rails,
             )
         display = chosen_metrics
         reason = "bearing"
@@ -1673,6 +1923,65 @@ def _coerce_request(value: Any) -> Optional[GatePassRequest]:
         return None
 
 
+# Refusal and gap codes in words, for the phone card, the API and the journal.
+REFUSAL_TEXT = {
+    "disarm": "not armed",
+    "disabled": "gate pass is disabled in config",
+    "rc_stale": "RC link stale",
+    "stick": "sticks not at neutral (hold them still 0.5 s)",
+    "phone_estop": "phone E-STOP latched",
+    "charger": "charger connected",
+    "pack_guard": "pack guard block (battery)",
+    "depth_stale": "depth stale (no fresh gate analysis)",
+    "vision_stale": "camera detections stale",
+    "heading_stale": "heading stale",
+    "odometry_stale": "wheel odometry stale",
+    "person": "person stop hold active",
+    "mode_change": "another mode is active",
+    "busy": "a gate pass is already running",
+    "not_confirm_open": "tap ALREADY OPEN first",
+    "not_open": "gate not seen open and clear yet",
+    "cancel_pending": "a cancel is pending",
+    "go": "GO refused",
+}
+
+GAP_REASON_TEXT = {
+    "closed": "gate closed",
+    "rails_across_gap": "rails across the gap",
+    "too_narrow": "too narrow",
+    "unknown_hole": "depth hole in the lane",
+    "bearing": "opening too far to the side",
+    "ground_mismatch": "ground_mismatch (no ground plane)",
+    "low_valid": "too little depth",
+    "tilt": "robot tilted",
+    "no_gate_plane": "no gate found",
+    "too_far": "gate too far",
+}
+
+
+def describe_refusal(code: Optional[str], status: Optional[dict] = None) -> Optional[str]:
+    """Words for a refusal code. GO refusals use the live go_block reason."""
+    if code is None:
+        return None
+    if isinstance(status, dict) and code in ("go", "not_open", "go_blocked"):
+        detail = status.get("refused_detail") if code == "go" else None
+        detail = detail or status.get("go_block")
+        if detail:
+            return str(detail)
+    return REFUSAL_TEXT.get(str(code), str(code))
+
+
+def describe_gap(analysis: Optional["GateAnalysis"], cfg: GatePassConfig) -> str:
+    if analysis is None:
+        return "no gate analysis (depth stale)"
+    status = analysis.status.value if isinstance(analysis.status, enum.Enum) else str(analysis.status)
+    reason = str(analysis.blocked_reason)
+    text = GAP_REASON_TEXT.get(reason, reason)
+    if reason == "too_narrow":
+        text = f"too narrow, {analysis.clear_width_m:.2f} m < {cfg.min_clear_width_m:.2f} m"
+    return f"gate not open ({status}: {text})"
+
+
 def _json_safe(value: Any) -> Any:
     if value is None or isinstance(value, (bool, str)):
         return value
@@ -1695,6 +2004,10 @@ class GatePassController:
         self._debouncer = GapDebouncer(cfg)
         self._exit_reason: Optional[str] = None
         self._refused: Optional[str] = None
+        # The refusal in words, and why GO would be refused right now (None
+        # = GO would be taken). Both are for the phone card and the journal.
+        self._refused_detail: Optional[str] = None
+        self._go_block: Optional[str] = None
         self._last_now: Optional[float] = None
         self._watch_since: Optional[float] = None
         self._confirm_since: Optional[float] = None
@@ -1847,6 +2160,9 @@ class GatePassController:
             "exit_reason": self._exit_reason,
             "seen_closed": self._debouncer.seen_closed,
             "open_and_clear": self._debouncer.open_and_clear,
+            "refused_detail": self._refused_detail if self._refused is not None else None,
+            "go_block": self._go_block,
+            "rail_count": None if analysis is None else _json_safe(getattr(analysis, "rail_count", None)),
         }
         status.update(self._reposition_status())
         return GatePassOutput(
@@ -1904,6 +2220,53 @@ class GatePassController:
             if r is None or not _finite(r) or float(r) < self._cfg.person_clear_range_m:
                 return True
         return False
+
+    def _person_block_text(self, inp: GatePassInput) -> Optional[str]:
+        """Why _person_blocking is True, in words; None when it is False."""
+        if inp.person_hold_active:
+            return "person stop hold active (0.8 m stop)"
+        if not inp.vision_fresh:
+            return "camera detections stale"
+        rng = self._cfg.person_clear_range_m
+        nearest: Optional[StopTierDet] = None
+        for det in inp.stop_tier:
+            r = det.range_m
+            if r is None or not _finite(r):
+                return f"person/animal in view ({det.label or 'object'}, range unknown)"
+            if float(r) < rng and (nearest is None or float(r) < float(nearest.range_m)):
+                nearest = det
+        if nearest is not None:
+            return f"person/animal within {rng:g} m ({nearest.label or 'object'} at {float(nearest.range_m):.1f} m)"
+        return None
+
+    def _go_block_reason(self, inp: GatePassInput) -> Optional[str]:
+        """Why a GO on this tick would be refused, in words; None = taken.
+
+        Same tests as the CONFIRM_OPEN GO branch (gap open and clear, person
+        clear for person_clear_s, an analysis). Driving aborts on the GO tick
+        are not refusals: they end the pass with their own exit reason.
+        """
+        parts: list[str] = []
+        analysis = inp.analysis
+        deb = self._debouncer
+        if analysis is None:
+            parts.append(describe_gap(None, self._cfg))
+        elif not deb.open_and_clear:
+            if analysis.status is not GateVerdict.OPEN:
+                parts.append(describe_gap(analysis, self._cfg))
+            elif deb.open_streak < self._cfg.open_polls:
+                parts.append(f"gate OPEN, confirming {deb.open_streak}/{self._cfg.open_polls} frames")
+            else:
+                parts.append("opening not steady (centre moving)")
+        person = self._person_block_text(inp)
+        if person is not None:
+            parts.append(person)
+        elif self._person_clear_since is None or (
+            inp.now - self._person_clear_since
+        ) < self._cfg.person_clear_s:
+            waited = 0.0 if self._person_clear_since is None else inp.now - self._person_clear_since
+            parts.append(f"person/animal clear {waited:.1f} of {self._cfg.person_clear_s:g} s")
+        return "; ".join(parts) if parts else None
 
     def _update_person_clear(self, inp: GatePassInput) -> bool:
         if self._person_blocking(inp):
@@ -2171,6 +2534,8 @@ class GatePassController:
 
     def update(self, inp: GatePassInput) -> GatePassOutput:
         self._refused = None
+        self._refused_detail = None
+        self._go_block = None
         self._exit_reason = None if self._state is not GatePassState.ABORTED else self._exit_reason
         self._reposition = getattr(inp, "reposition", None) if self._cfg.reposition_enabled else None
         req = _coerce_request(inp.request)
@@ -2189,12 +2554,14 @@ class GatePassController:
                 return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
             if req is GatePassRequest.GO:
                 self._refused = "go"
+                self._refused_detail = "no gate pass running: tap ALREADY OPEN first"
                 self._last_now = inp.now
                 return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
             if req in (GatePassRequest.WATCH, GatePassRequest.ALREADY_OPEN):
                 refusal = self._start_refusal(inp)
                 if refusal is not None:
                     self._refused = refusal
+                    self._refused_detail = describe_refusal(refusal)
                     self._last_now = inp.now
                     return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=inp.analysis)
                 self._reset_session()
@@ -2226,6 +2593,9 @@ class GatePassController:
         person_clear = self._update_person_clear(inp)
         if req is GatePassRequest.GO and self._state is not GatePassState.CONFIRM_OPEN:
             self._refused = "go"  # GO is not a start request (5.3 item 4)
+            self._refused_detail = f"GO is only for ALREADY OPEN (now {self._state.value})"
+        if self._state in (GatePassState.CONFIRM_OPEN, GatePassState.WATCHING_OPEN):
+            self._go_block = self._go_block_reason(inp)
 
         if self._state is GatePassState.WATCHING_CLOSED:
             if self._watch_since is not None and (inp.now - self._watch_since) > self._cfg.watch_timeout_s:
@@ -2274,6 +2644,7 @@ class GatePassController:
                         return self._abort(blocked, inp, False)
                     return self._enter_aligning(inp, analysis)
                 self._refused = "go"
+                self._refused_detail = self._go_block or "gate not open and clear"
             self._last_now = inp.now
             return self._output(drive=False, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
 

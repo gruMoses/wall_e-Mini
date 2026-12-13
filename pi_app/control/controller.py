@@ -48,7 +48,7 @@ from pi_app.control.route_mission import (
 from pi_app.control.route_schema import RouteSchemaError, load_route_v2, parse_route_v2
 from pi_app.control.gate_pass import (
     GatePassController, GatePassInput, GatePassOutput, GatePassRequest,
-    GatePassState, StopTierDet, gate_pass_config_from,
+    GatePassState, StopTierDet, describe_refusal, gate_pass_config_from,
 )
 from pi_app.control.gps_heading_align import GpsHeadingAligner
 from pi_app.control.rpm_plausibility import (
@@ -488,6 +488,8 @@ class Controller:
         self._gate_pass_heading_target_state: Optional[GatePassState] = None
         self._gate_pass_last_state = GatePassState.IDLE
         self._gate_pass_refused: Optional[str] = None
+        # The refusal in words (phone card, journal). Set with _refused.
+        self._gate_pass_refused_detail: Optional[str] = None
         self._gate_pass_status: dict = self._gate_pass_idle_status()
 
         # Replay Route supervisor (pi_app/control/route_mission.py). None
@@ -1808,6 +1810,9 @@ class Controller:
             "seen_closed": False,
             "open_and_clear": False,
             "refused": None,
+            "refused_detail": None,
+            "go_block": None,
+            "rail_count": None,
             "last_result": None,
             "go_allowed": False,
             "warming": False,
@@ -1876,8 +1881,15 @@ class Controller:
             return False, "not_confirm_open"
         with self._gate_pass_lock:
             open_now = bool(self._gate_pass_status.get("open_and_clear"))
+            go_block = self._gate_pass_status.get("go_block")
         if not open_now:
             return False, "not_open"
+        if go_block:
+            # The module would refuse it on the next tick (a person or animal
+            # in the clear cone, the clear dwell): say why now. The words are
+            # in the status (go_block); describe_refusal() turns this code
+            # into them.
+            return False, "go_blocked"
         return self._gate_pass_queue(GatePassRequest.GO)
 
     def request_gate_pass_cancel(self) -> tuple[bool, str]:
@@ -2115,13 +2127,16 @@ class Controller:
                 self._gate_pass_start_req = req
                 self._gate_pass_warming_since = mono_now
                 self._gate_pass_refused = None
+                self._gate_pass_refused_detail = None
             else:
                 self._gate_pass_refused = "busy"
+                self._gate_pass_refused_detail = describe_refusal("busy")
             req = None
         elif req is GatePassRequest.CANCEL and self._gate_pass_start_req is not None:
             self._gate_pass_start_req = None
             self._gate_pass_warming_since = None
             self._gate_pass_refused = None
+            self._gate_pass_refused_detail = None
             status = dict(self._gate_pass_status)
             status.update(warming=False, exit_reason="operator_cancel", last_result="ABORTED")
             self._gate_pass_publish(status)
@@ -2137,7 +2152,7 @@ class Controller:
                 self._gate_pass_warming_since = None
             else:
                 status = dict(self._gate_pass_status)
-                status.update(warming=True, refused=None)
+                status.update(warming=True, refused=None, refused_detail=None)
                 self._gate_pass_publish(status)
 
         if gp.state is GatePassState.IDLE and req is None:
@@ -2207,12 +2222,17 @@ class Controller:
 
         if out.refused is not None:
             self._gate_pass_refused = out.refused
-            _logger.warning("GATE_PASS request refused: %s", out.refused)
+            self._gate_pass_refused_detail = (
+                out.status.get("refused_detail") or describe_refusal(out.refused)
+            )
+            _logger.warning("GATE_PASS request refused: %s (%s)",
+                            out.refused, self._gate_pass_refused_detail)
         if out.enter_gate_pass_mode and out.drive:
             self._mode = "GATE_PASS"
             self._gate_pass_heading_target_set = None
             self._gate_pass_heading_target_state = None
             self._gate_pass_refused = None
+            self._gate_pass_refused_detail = None
             # The start ramps at the GATE_PASS rates from neutral (never a
             # snap_first_command step); the watch kept the output neutral.
             if (self._slew_last_left == CENTER_OUTPUT_VALUE
@@ -2288,11 +2308,13 @@ class Controller:
             exit_reason=exit_reason,
             last_result=last_result,
             refused=self._gate_pass_refused,
+            refused_detail=self._gate_pass_refused_detail if self._gate_pass_refused else None,
             warming=self._gate_pass_start_req is not None,
             go_allowed=bool(
                 state is GatePassState.CONFIRM_OPEN
                 and status.get("open_and_clear")
                 and status.get("gap_status") == "OPEN"
+                and not status.get("go_block")
                 and self._safety_state.is_armed
             ),
             pose_source=res.get("pose_source"),

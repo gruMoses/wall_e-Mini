@@ -1669,6 +1669,8 @@ body.more-open .sticks,body.more-open .spd-seg{display:none;}
 .mcard h3 .mb.warn{border-color:var(--amber);color:var(--amber);}
 .mcard h3 .mb.bad{border-color:var(--red);color:var(--red);}
 .mline{font-size:12px;line-height:1.35;color:var(--text);font-weight:600;}
+.gp-why{font-size:15px;font-weight:800;color:#f0a500;}
+.gp-why:empty{display:none;}
 .mhint{font-size:11px;line-height:1.35;color:var(--t2);font-weight:500;margin-top:6px;min-height:1em;}
 .mbtns{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;}
 .mbtn{border:1px solid var(--bd);border-radius:var(--r-seg);background:var(--s2);color:var(--text);
@@ -1767,6 +1769,7 @@ body.more-open .sticks,body.more-open .spd-seg{display:none;}
   <div class="mcard">
     <h3>GATE PASS <span class="mb" id="m-gp-badge">&mdash;</span></h3>
     <div class="mline" id="m-gp-line">&hellip;</div>
+    <div class="mline gp-why" id="m-gp-why"></div>
     <div class="mbtns">
       <button type="button" class="mbtn wide go" id="m-gp-watch">WATCH GATE</button>
       <button type="button" class="mbtn" id="m-gp-open">ALREADY OPEN</button>
@@ -2649,8 +2652,15 @@ connect();
       if (g.gap_status === 'OPEN' && w != null) return ['OPEN (' + num(w, 2) + ' m)', 'ok'];
       return [s === 'CONFIRM_OPEN' ? 'CONFIRM: NOT OPEN' : 'WATCHING', ''];
     }
-    if (g.refused) return ['REFUSED: ' + g.refused, 'warn'];
+    if (g.refused) return ['REFUSED', 'warn'];
     return ['IDLE', ''];
+  }
+  /* Why GO is (or was) refused, in words: shown big under the badge. */
+  function gateWhy(g) {
+    if (!g) return '';
+    if (g.refused) return 'Refused: ' + (g.refused_detail || g.refused);
+    if ((g.state === 'CONFIRM_OPEN' || g.state === 'WATCHING_OPEN') && g.go_block) return 'Waiting: ' + g.go_block;
+    return '';
   }
   function renderGate(g, stale) {
     var lab = gateLabel(g);
@@ -2665,11 +2675,11 @@ connect();
       if (g.state === 'WATCHING_OPEN' && g.open_and_clear) l.push('waiting for clear: stand behind the robot');
       if (g.pose_source) l.push('pose ' + g.pose_source);
       if (g.travel_m != null && g.commit_d_m != null) l.push(num(g.travel_m, 2) + ' / ' + num(g.commit_d_m, 2) + ' m');
-      if (g.refused) l.push('refused: ' + g.refused);
     } else {
       l.push(stale ? 'no status from the robot' : 'gate pass not available');
     }
     $('m-gp-line').textContent = l.join(' · ');
+    $('m-gp-why').textContent = gateWhy(g);
     var idle = !!g && g.state === 'IDLE' && !g.warming && g.enabled !== false
                && !!robot && !!robot.is_armed && !robot.phone_estop_latched;
     $('m-gp-watch').disabled = !idle;
@@ -2680,7 +2690,12 @@ connect();
   }
   function gatePost(url, body) {
     post(url, body)
-      .then(function (d) { $('m-gp-hint').textContent = replyText(d); })
+      .then(function (d) {
+        var why = d.reason_text || d.reason || d.error || d.action || '';
+        var ok = d.__ok && d.ok !== false;
+        $('m-gp-hint').textContent = (ok ? 'OK' : 'Refused') + (why ? ': ' + why : '');
+        if (!ok && why) $('m-gp-why').textContent = 'Refused: ' + why;
+      })
       .catch(function (err) { $('m-gp-hint').textContent = 'Error: ' + err; })
       .then(pollRobot);
   }

@@ -784,7 +784,9 @@ def test_person_clear_and_person_abort_zeroes_yaw():
     ctl = GatePassController(cfg)
     t = _step_watch_to_open(ctl)
     n = max(cfg.open_polls, int(math.ceil(cfg.person_clear_s / 0.07)) + 2)
-    det = StopTierDet("person", 7.9)
+    # The clear cone is person_clear_range_m (2.5 m since 2026-12-13, was 8.0).
+    rng = cfg.person_clear_range_m
+    det = StopTierDet("person", rng - 0.1)
     for _ in range(n):
         out = ctl.update(
             _inp(now=t, analysis=_open_a(), frame_ts=t - 0.02, stop_tier=(det,), vision_fresh=True)
@@ -805,7 +807,7 @@ def test_person_clear_and_person_abort_zeroes_yaw():
         )
         t += 0.07
     assert out.state is GatePassState.WATCHING_OPEN
-    # 8.1 m does not block.
+    # Just past the cone does not block.
     ctl = GatePassController(cfg)
     t = _step_watch_to_open(ctl)
     for _ in range(n):
@@ -814,7 +816,7 @@ def test_person_clear_and_person_abort_zeroes_yaw():
                 now=t,
                 analysis=_open_a(),
                 frame_ts=t - 0.02,
-                stop_tier=(StopTierDet("goat", 8.1),),
+                stop_tier=(StopTierDet("goat", rng + 0.1),),
             )
         )
         t += 0.07
@@ -825,7 +827,7 @@ def test_person_clear_and_person_abort_zeroes_yaw():
             now=t,
             analysis=_open_a(center=0.4, gate_z=2.5),
             frame_ts=t - 0.02,
-            stop_tier=(StopTierDet("person", 3.0),),
+            stop_tier=(StopTierDet("person", rng - 0.5),),
         )
     )
     assert out.state is GatePassState.ABORTED

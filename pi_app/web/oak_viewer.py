@@ -503,6 +503,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <div id="gate-panel" class="fm-panel">
     <h2>Gate Pass <span id="gate-badge" class="fm-badge">IDLE</span></h2>
     <div class="charger-line" id="gate-line">&hellip;</div>
+    <div class="charger-line" id="gate-why" style="font-weight:bold;color:#d68910"></div>
     <div class="charger-btns">
       <button type="button" class="charger-btn" id="gate-btn-watch" onclick="gatePost('/api/gate_pass/watch', {})">WATCH GATE</button>
       <button type="button" class="charger-btn" id="gate-btn-open" onclick="gatePost('/api/gate_pass/confirm_open', {step: 'already_open'})">ALREADY OPEN</button>
@@ -969,8 +970,14 @@ function gateLabel(g) {
     if (g.gap_status === 'OPEN' && w != null) { return ['OPEN (' + Number(w).toFixed(2) + ' m)', '#27ae60']; }
     return [s === 'CONFIRM_OPEN' ? 'CONFIRM: NOT OPEN' : 'WATCHING', '#2e86c1'];
   }
-  if (g.refused) { return ['REFUSED: ' + g.refused, '#d68910']; }
+  if (g.refused) { return ['REFUSED: ' + (g.refused_detail || g.refused), '#d68910']; }
   return ['IDLE', ''];
+}
+function gateWhy(g) {
+  if (!g) { return ''; }
+  if (g.refused) { return 'Refused: ' + (g.refused_detail || g.refused); }
+  if ((g.state === 'CONFIRM_OPEN' || g.state === 'WATCHING_OPEN') && g.go_block) { return 'Waiting: ' + g.go_block; }
+  return '';
 }
 function updateGatePass(g) {
   var badge = document.getElementById('gate-badge');
@@ -988,9 +995,10 @@ function updateGatePass(g) {
     if (g.state === 'WATCHING_OPEN' && g.open_and_clear) { line.push('waiting for clear'); }
     if (g.pose_source) { line.push('pose ' + g.pose_source); }
     if (g.travel_m != null && g.commit_d_m != null) { line.push(Number(g.travel_m).toFixed(2) + ' / ' + Number(g.commit_d_m).toFixed(2) + ' m'); }
-    if (g.refused) { line.push('refused: ' + g.refused); }
   }
   document.getElementById('gate-line').textContent = line.length ? line.join(' · ') : '—';
+  var why = document.getElementById('gate-why');
+  if (why) { why.textContent = gateWhy(g); }
   var idle = !!g && g.state === 'IDLE' && !g.warming && g.enabled !== false && !!g.armed;
   document.getElementById('gate-btn-watch').disabled = !idle;
   document.getElementById('gate-btn-open').disabled = !idle;
@@ -1001,7 +1009,7 @@ function gatePost(url, body) {
   fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
               body: JSON.stringify(body || {})})
     .then(function(r){ return r.json(); })
-    .then(function(d){ if (hint) { hint.textContent = (d.ok ? 'OK: ' : 'Refused: ') + (d.reason || d.error || ''); } })
+    .then(function(d){ if (hint) { hint.textContent = (d.ok ? 'OK: ' : 'Refused: ') + (d.reason_text || d.reason || d.error || ''); } })
     .catch(function(e){ if (hint) { hint.textContent = 'Error: ' + e; } });
 }
 var nettingEngaged = false;
@@ -2928,16 +2936,27 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
             return Response(json.dumps({"ok": False, "error": "gate pass unavailable"}),
                             status=503, content_type="application/json")
         if refuse_on_estop and _teleop_estopped():
-            return Response(json.dumps({"ok": False, "reason": "phone_estop"}),
+            return Response(json.dumps({"ok": False, "reason": "phone_estop",
+                                        "reason_text": _gate_reason_text("phone_estop", None)}),
                             status=409, content_type="application/json")
         try:
             ok, reason = fn()
         except Exception as exc:
             return Response(json.dumps({"ok": False, "error": str(exc)}), status=500,
                             content_type="application/json")
-        body = {"ok": bool(ok), "reason": reason, "gate_pass": _gate_pass_status()}
+        status = _gate_pass_status()
+        body = {"ok": bool(ok), "reason": reason, "gate_pass": status,
+                "reason_text": None if ok else _gate_reason_text(reason, status)}
         return Response(json.dumps(body), status=200 if ok else 409,
                         content_type="application/json")
+
+    def _gate_reason_text(reason, status):
+        """A refusal code in words (the phone shows it). Never raises."""
+        try:
+            from pi_app.control.gate_pass import describe_refusal
+            return describe_refusal(reason, status)
+        except Exception:
+            return None if reason is None else str(reason)
 
     @app.route("/api/gate_pass", methods=["GET"])
     @local_peer_required
