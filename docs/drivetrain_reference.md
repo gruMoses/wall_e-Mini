@@ -25,6 +25,7 @@ Older analyses: `docs/gearing_memo.md` (2026-04, old 15000 eRPM numbers) and `do
 | Overall | 34.2857:1 (motor turns per wheel turn) | READ: `VescConfig.drive_gear_ratio` |
 | Wheel | 14.5 in label diameter, radius 0.18415 m | READ: `VescConfig.wheel_radius_m`; rolling radius never measured |
 | Ground scale | 0.815 (±0.03) | MEASURED: 5 drives against GPS, `docs/wheel_speed_scale_2026-11-10.md` |
+| Running gear | 2 driven wheels plus casters (Kevin, 2026-12-13); the one-sheet's "tracked rover" is wrong | Kevin |
 | Wheel track (centre to centre) | 0.28 m in `pursuit_wheelbase_m` | READ; looks wrong next to the measured robot width of 0.848 m. Never measured |
 | Robot width | 0.848 m | MEASURED: tape, 2026-12-12 |
 | Robot mass | about 70 kg | READ: `docs/power_module_spec.md`; never weighed |
@@ -243,6 +244,10 @@ motor (7070, 10 mm shaft) -> belt 16T to 64T (4:1, HTD 5M) -> new short shaft in
 - Belt: esk8 drives use 12-15 mm HTD 5M; for about 9 Nm peak on a 16T pulley (about 700 N of belt pull) use 20-25 mm wide. A GT-profile belt is quieter than HTD if noise is still an issue.
 - 40T sprocket size on the jackshaft (pitch diameter): #25 81 mm, #35 121 mm, #40 162 mm. Check the space and the chain pitch first.
 - The 7070 lists no temperature sensor. A 10K NTC glued in the stator and wired to the VESC hall plug's temperature pin is the usual esk8 fix.
+
+Chain-free layouts were weighed and dropped (Kevin, 2026-12-13): hub motors turn only about 90-120 rpm at 1.6 m/s and would need a very high-torque motor; belts all the way need a pulley of about 250-280 mm at each wheel. The chain stays at the wheel, where the torque and the dirt are.
+
+Pulleys (2026-12-13): eBay listing 166856313778 (HomeDIYer, ships from China, about 8 USD each), HTD 5M AF-type for a 20 mm belt, round bore with set screws, sizes 10T-100T but no 64T. Use 15T to 60T (also 4:1): 15T with a 10 mm bore on the motor, 60T with the bore of the new short shaft. The same seller lists a keyway-bore version (15T-100T, for 15/20 mm belts) for the 60T on a keyed shaft. Belt: HTD 5M, 20 mm wide, length from the centre distance.
 
 Software after this change (section 11 applies): `motor_poles` stays 14; `drive_gear_ratio` 45.71; `max_erpm` about 32,600; every eRPM threshold times 1.33 (45.71 / 34.29) to mean the same speed; TorqueGuard amp thresholds times about 1.25 (torque per amp at the wheel drops to 0.80 of today), then recalibrate from new drives; `wheel_ground_scale` re-checked. Every byte becomes about 1.22 times faster in m/s, so this is a motion change with a safety review.
 
