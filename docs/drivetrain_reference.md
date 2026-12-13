@@ -225,6 +225,8 @@ Web search for a shaft-output motor at 15-25 KV, 48 V, about 1 kW, with halls: n
 | B. Industrial 110 mm BLDC, about 2,000 rpm rated (about 45-55 KV), one chain stage of about 4.5-5:1 onto the jackshaft | motor, motor sprocket (10-11T), a 44-50T sprocket in place of the 20T | 1.6 m/s with the KV table above (D/N = KV / 10.8) | no gearbox; chain at about 2,000 rpm | keyed shafts and bearings made for side load; heavier (about 4-6 kg each); check the peak torque reaches 15-18 Nm for today's pivot punch; VESC re-detection and the eRPM thresholds change |
 | C. Hub motors as the wheels | wheels, axles, frame | any | quietest (no gears, no chain) | a redesign of the running gear |
 
+Flipsky hobby motors (checked 2026-12-13, flipsky.net "hobby motors for esk8, ebike, efoil"): all 14 poles, hall sensored, 8-12 mm D, round or keyed shafts, no motor temperature sensor listed. The lowest KV is the 7070 at 110 KV (70 x 70 mm, 4200 W max, 100 A max, max torque about 9 Nm, about 101-108 USD); then the 80100 at 130 KV (17 Nm, 148 A, 12 mm shaft, 229 USD) and the 6354/6368/6374/6384/63100 at 140 KV. They turn faster per volt than today's 66 KV motor, so they need more reduction in front of the chain, not less: about 8:1 for the 7070 and 10:1 for a 140 KV motor (for 1.6 m/s at byte 254 with 5 % duty to spare at 46.8 V; `max_erpm` about 32,600 for the 7070). That is two belt stages. Today's pivot peaks would need about 7 Nm and 95 A from a 7070, near its 100 A maximum.
+
 Option A gives the noise and speed goals without new motors. B is the route if new motors are wanted anyway. The tooth counts and the chain size (section 8) are still needed for either.
 
 ## 13. Sources
