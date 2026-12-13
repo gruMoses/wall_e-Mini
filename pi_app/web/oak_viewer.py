@@ -961,7 +961,7 @@ function gateLabel(g) {
   if (!g) { return ['NO STATUS', '#7f8c8d']; }
   var s = g.state, w = g.clear_width_m;
   if (g.warming) { return ['STARTING', '#d68910']; }
-  if (s === 'ALIGNING' || s === 'COMMITTING') { return [s, '#c0392b']; }
+  if (s === 'SURVEY' || s === 'AIM' || s === 'COMMITTING') { return [s, '#c0392b']; }
   if (s === 'COMPLETE' || (s === 'IDLE' && g.last_result === 'COMPLETE')) { return ['COMPLETE', '#27ae60']; }
   if (s === 'ABORTED' || (s === 'IDLE' && g.last_result === 'ABORTED')) {
     return ['ABORTED:' + (g.exit_reason || '?'), '#d68910'];
@@ -3362,8 +3362,19 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
     # -- Gate drive recorder (read-only taps, pi_app/web/gate_recorder_ui.py) --
     try:
         from pi_app.web.gate_recorder_ui import register_gate_recorder_routes
-        register_gate_recorder_routes(app, oak_reader=oak_reader, controller=controller,
-                                      logs_dir=Path(__file__).resolve().parents[2] / "logs")
+        _gate_rec = register_gate_recorder_routes(
+            app, oak_reader=oak_reader, controller=controller,
+            logs_dir=Path(__file__).resolve().parents[2] / "logs")
+        # Auto-record every gate pass (read-only status tap, own thread).
+        from config import config as _app_config
+        _gp_app_cfg = getattr(_app_config, "gate_pass", None)
+        _status_fn = getattr(controller, "get_gate_pass_status", None)
+        if (_gate_rec.available and callable(_status_fn)
+                and bool(getattr(_gp_app_cfg, "auto_record", True))):
+            from pi_app.hardware.gate_pass_recorder import GatePassAutoRecorder
+            _auto = GatePassAutoRecorder(_gate_rec, _status_fn)
+            app.extensions["gate_auto_recorder"] = _auto
+            _auto.start()
     except Exception:
         logger.exception("Gate recorder failed to load — skipping")
 

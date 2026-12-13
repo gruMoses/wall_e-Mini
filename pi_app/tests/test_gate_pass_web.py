@@ -213,10 +213,10 @@ def test_drive_robot_carries_gate_pass():
                         follow_target_z_m=None, follow_target_x_m=None,
                         netting_mute=None, gps_fix=None, gps_sats=None,
                         gps_hdop=None, gps_diff_age_s=None)
-    ctrl = FakeGateController(status={"state": "ALIGNING", "go_allowed": False})
+    ctrl = FakeGateController(status={"state": "SURVEY", "go_allowed": False})
     body = _client(ctrl, recorder=SimpleNamespace(get_latest_telemetry=lambda: t)) \
         .get("/api/drive/robot").get_json()
-    assert body["gate_pass"]["state"] == "ALIGNING"
+    assert body["gate_pass"]["state"] == "SURVEY"
 
 
 # ---------------------------------------------------------------- UI smoke
@@ -240,7 +240,7 @@ def test_drive_more_panel_has_the_gate_pass_card():
     _button(html, "m-gp-open")
     for s in ("/api/gate_pass/watch", "/api/gate_pass/cancel",
               "{step: 'go'}", "{step: 'already_open'}", "go_allowed",
-              "ABORTED:", "'OPEN (' + num(w, 2) + ' m)'", "ALIGNING", "COMMITTING",
+              "ABORTED:", "'OPEN (' + num(w, 2) + ' m)'", "SURVEY", "AIM", "COMMITTING",
               "mode === 'GATE_PASS'"):
         assert s in html, s
 

@@ -366,7 +366,7 @@ def test_dog_lying_6m_away_does_not_block_go():
     t, out = _feed(ctl, t, cfg.open_polls + 2, dog)
     assert out.status["go_block"] is None
     out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02, stop_tier=dog))
-    assert out.state is GatePassState.ALIGNING and out.refused is None
+    assert out.state is GatePassState.SURVEY and out.refused is None
 
 
 def test_dog_at_2m_refuses_go_with_the_reason():
@@ -388,11 +388,11 @@ def test_dog_6m_does_not_end_the_pass_but_2m_does():
     t = _confirm_open(ctl)
     t, _ = _feed(ctl, t, cfg.open_polls + 2, ())
     out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02))
-    assert out.state is GatePassState.ALIGNING
+    assert out.state is GatePassState.SURVEY
     t += 0.07
     out = ctl.update(_inp(now=t, analysis=_open_a(gate_z=2.95), frame_ts=t - 0.02,
                           stop_tier=(StopTierDet("dog", 6.0),)))
-    assert out.state is GatePassState.ALIGNING
+    assert out.state is GatePassState.SURVEY
     t += 0.07
     out = ctl.update(_inp(now=t, analysis=_open_a(gate_z=2.9), frame_ts=t - 0.02,
                           stop_tier=(StopTierDet("dog", 2.0),)))
@@ -412,7 +412,7 @@ def test_clear_dwell_is_one_second():
     t, out = _feed(ctl, t + 0.07, 12, ())  # > 1.0 s clear
     assert out.status["go_block"] is None
     out = ctl.update(_inp(now=t, request=GatePassRequest.GO, analysis=_open_a(), frame_ts=t - 0.02))
-    assert out.state is GatePassState.ALIGNING
+    assert out.state is GatePassState.SURVEY
 
 
 # ---------------------------------------------------------------- 3. refusal reasons in words
