@@ -9,6 +9,8 @@ Routes, all local-peer only (``peer_guard``):
 - ``POST /api/teach/start``: body ``{"name": "route"}``.
 - ``POST /api/teach/marker``: body ``{"kind": "GATE_STAGE", "gate_type": "farm", "label": ""}``.
 - ``POST /api/teach/stop``.
+- ``POST /api/teach/compile``: body ``{"filename": "<file>.jsonl", "route_name": "<optional>", "allow_float": false}``.
+  Compiles that JSONL into ``routes_dir/<safe_name>.json`` (default ``data/routes``).
 
 ``post_guard``, when passed, is an extra decorator around the POST views
 (inside ``local_peer_required``). The page only reads telemetry and writes
@@ -19,6 +21,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from pi_app.web.peer_guard import local_peer_required
@@ -57,16 +62,57 @@ def _live(sample: Any) -> dict[str, Any]:
     }
 
 
+def _resolve_inside(root: Path, relative: str) -> Path:
+    """File under ``root``. Rejects absolute paths, ``..``, and symlinks that leave ``root``."""
+    if not isinstance(relative, str) or not relative.strip():
+        raise ValueError("path is required")
+    rel = Path(relative.strip())
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError("path escapes directory")
+    root_real = Path(root).resolve()
+    candidate = root_real.joinpath(*rel.parts).resolve()
+    try:
+        candidate.relative_to(root_real)
+    except ValueError as exc:
+        raise ValueError("path escapes directory") from exc
+    return candidate
+
+
+def _atomic_write_json(dest: Path, payload: dict) -> None:
+    """Write ``payload`` then ``os.replace`` it onto ``dest`` (same directory)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def register_route_teach_routes(
     app,
     recorder,
     sample_provider: Optional[Callable[[], Any]] = None,
     post_guard=None,
+    routes_dir: Optional[Path] = None,
 ):
     """Add the teach page and ``/api/teach/*``. Returns ``recorder`` (for tests)."""
     from flask import request
 
+    if routes_dir is None:
+        routes_dir = Path(__file__).resolve().parents[2] / "data" / "routes"
+    routes_dir = Path(routes_dir)
     app.extensions["route_teach_recorder"] = recorder
+    app.extensions["route_teach_routes_dir"] = routes_dir
 
     def read_sample() -> dict:
         if sample_provider is None:
@@ -191,6 +237,68 @@ def register_route_teach_routes(
         st = snapshot(record=False)
         return _json({"ok": True, "summary": summary, "status": st})
 
+    @app.route("/api/teach/compile", methods=["POST"])
+    @guard_post
+    def api_teach_compile():
+        """Compile one teach JSONL into a route_v2 file under ``routes_dir``."""
+        from pi_app.control.route_schema import RouteSchemaError, parse_route_v2
+        from pi_app.hardware.route_teach_recorder import safe_name
+        from tools.build_route import build_route_from_samples, parse_teach_jsonl
+
+        payload = request.get_json(silent=True)
+        if payload is None:
+            payload = {}
+        allowed = {"filename", "route_name", "allow_float"}
+        if not isinstance(payload, dict) or not set(payload) <= allowed or "filename" not in payload:
+            return _json({"ok": False, "error": "body keys: filename, route_name, allow_float"}, 400)
+        filename = payload.get("filename")
+        if not isinstance(filename, str) or not filename.strip():
+            return _json({"ok": False, "error": "filename is required"}, 400)
+        if "route_name" in payload and payload["route_name"] is not None and not isinstance(payload["route_name"], str):
+            return _json({"ok": False, "error": "route_name must be a string"}, 400)
+        allow_float = payload.get("allow_float", False)
+        if not isinstance(allow_float, bool):
+            return _json({"ok": False, "error": "allow_float must be a boolean"}, 400)
+        try:
+            src = _resolve_inside(recorder.out_dir, filename)
+        except ValueError as exc:
+            return _json({"ok": False, "error": str(exc)}, 400)
+        if not src.is_file():
+            return _json({"ok": False, "error": "recording not found"}, 400)
+        raw_name = payload.get("route_name")
+        if raw_name is None or not str(raw_name).strip():
+            raw_name = src.stem
+        try:
+            route_name = safe_name(raw_name)
+            samples, markers = parse_teach_jsonl(src.read_text(encoding="utf-8").splitlines())
+            built = build_route_from_samples(samples, markers, name=route_name)
+            validated = parse_route_v2(built.route)
+            if built.rtk_gaps and not allow_float:
+                gap = built.rtk_gaps[0]
+                return _json({
+                    "ok": False,
+                    "error": (
+                        f"non-RTK-Fixed stretch in {gap.segment_id}: "
+                        f"{gap.sample_count} samples, fix {gap.min_fix}..{gap.max_fix}"
+                        + (f" ({len(built.rtk_gaps)} gaps)" if len(built.rtk_gaps) != 1 else "")
+                        + "; re-teach or pass allow_float"
+                    ),
+                }, 400)
+            dest = _resolve_inside(routes_dir, f"{route_name}.json")
+            _atomic_write_json(dest, validated.to_json())
+        except (RouteSchemaError, ValueError) as exc:
+            return _json({"ok": False, "error": str(exc)}, 400)
+        except OSError as exc:
+            logger.warning("Teach UI: compile failed", exc_info=True)
+            return _json({"ok": False, "error": str(exc)}, 500)
+        segments = [seg.to_json() for seg in validated.segments]
+        return _json({
+            "ok": True,
+            "route_file": dest.name,
+            "segment_count": len(validated),
+            "segments": segments,
+        })
+
     return recorder
 
 
@@ -249,7 +357,18 @@ TEACH_HTML = r"""<!DOCTYPE html>
   ul#log { list-style: none; }
   ul#log li { background: #12151c; border: 2px solid #2c3344; border-radius: 12px;
               padding: 12px 14px; margin-bottom: 8px; font-size: 16px; font-weight: 700; }
-  ul#log li span { display: block; color: #b7c3d6; font-size: 13px; font-weight: 600; margin-top: 3px; }
+  ul#log li span, ul#recs li .meta { display: block; color: #b7c3d6; font-size: 13px; font-weight: 600; margin-top: 3px; }
+  ul#recs li { background: #12151c; border: 2px solid #2c3344; border-radius: 12px;
+               padding: 12px 14px; margin-bottom: 8px; font-size: 16px; font-weight: 700;
+               display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  ul#recs li .meta { flex-basis: 100%; }
+  button.compile { margin-left: auto; min-height: 52px; min-width: 132px; border: none; border-radius: 12px;
+                   background: #1d4ed8; color: #fff; font-size: 18px; font-weight: 900; padding: 8px 16px; }
+  button.compile:disabled { opacity: 0.45; }
+  .cstat { flex-basis: 100%; font-size: 15px; font-weight: 700; min-height: 20px; }
+  .cstat.ok { color: #3ddc84; }
+  .cstat.bad { color: #ff8b98; }
+  .cstat a { color: #9ec1ff; }
 </style>
 </head>
 <body>
@@ -258,7 +377,7 @@ TEACH_HTML = r"""<!DOCTYPE html>
     <h1>Teach Drive</h1>
     <p>Marks the route. Does not move the robot.</p>
   </div>
-  <div><a href="/drive" class="nav-link">Drive</a><a href="/" class="nav-link">Live</a></div>
+  <div><a href="/routes" class="nav-link">Routes</a><a href="/drive" class="nav-link">Drive</a><a href="/" class="nav-link">Live</a></div>
 </header>
 <main>
   <div id="fix">
@@ -288,6 +407,8 @@ TEACH_HTML = r"""<!DOCTYPE html>
     <button class="mk barn" data-kind="BARN_STAGE">BARN STAGE</button>
     <button class="mk stop" data-kind="STOP">STOP</button>
   </div>
+  <h2 style="margin-top:16px">Recordings</h2>
+  <ul id="recs"></ul>
   <h2 style="margin-top:16px">Recent markers</h2>
   <ul id="log"></ul>
 </main>
@@ -376,7 +497,66 @@ document.querySelectorAll('.mk').forEach(btn => {
     finally { busy = false; }
   };
 });
-poll(); setInterval(poll, 500);
+const compileMsg = {};
+let recSig = '', listTick = 0;
+function bindCompile() {
+  document.querySelectorAll('button.compile').forEach(btn => {
+    btn.onclick = () => compileFile(btn);
+  });
+}
+function renderRecs(rows) {
+  const sig = rows.map(row => [row.filename, row.sample_count, row.marker_count, row.active].join(':')).join('|');
+  if (sig === recSig && $('recs').childElementCount) return;
+  recSig = sig;
+  $('recs').innerHTML = rows.length ? rows.map(row => {
+    const fn = row.filename;
+    const note = compileMsg[fn] || {cls: '', html: ''};
+    return '<li><div>' + esc(fn) + '<span class="meta">' + row.sample_count + ' samples · '
+      + row.marker_count + ' markers' + (row.active ? ' · recording' : '') + '</span></div>'
+      + '<button class="compile" data-file="' + esc(fn) + '"' + (row.active ? ' disabled' : '') + '>Compile</button>'
+      + '<div class="cstat ' + note.cls + '">' + (note.html || '') + '</div></li>';
+  }).join('') : '<li>No recordings yet</li>';
+  bindCompile();
+}
+async function loadRecs() {
+  try {
+    const r = await fetch('/api/teach/list', {cache: 'no-store'});
+    const j = await r.json();
+    renderRecs(j.recordings || []);
+  } catch (e) { /* status poll reports offline */ }
+}
+async function compileFile(btn) {
+  if (busy) return;
+  const file = btn.getAttribute('data-file');
+  busy = true;
+  btn.disabled = true;
+  compileMsg[file] = {cls: '', html: 'Compiling…'};
+  recSig = '';
+  await loadRecs();
+  const again = document.querySelector('button.compile[data-file="' + CSS.escape(file) + '"]');
+  if (again) again.disabled = true;
+  try {
+    const name = ($('name').value || '').trim();
+    const body = {filename: file, allow_float: false};
+    if (name) body.route_name = name;
+    const r = await fetch('/api/teach/compile', {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json();
+    if (!r.ok || !j.ok) {
+      compileMsg[file] = {cls: 'bad', html: esc(j.error || 'compile failed')};
+    } else {
+      compileMsg[file] = {cls: 'ok', html: 'Saved ' + esc(j.route_file) + ' · ' + esc(j.segment_count)
+        + ' segments · <a href="/routes">Open Routes</a>'};
+    }
+  } catch (e) {
+    compileMsg[file] = {cls: 'bad', html: 'network error'};
+  } finally {
+    busy = false;
+    recSig = '';
+    await loadRecs();
+  }
+}
+poll(); loadRecs(); setInterval(() => { poll(); if (++listTick % 4 === 0) loadRecs(); }, 500);
 </script>
 </body>
 </html>
