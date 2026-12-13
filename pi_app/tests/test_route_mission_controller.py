@@ -1,0 +1,490 @@
+"""Route supervisor wired into the controller and the web API.
+
+The controller is the only place that changes mode. RouteMission never
+writes a motor byte. With no route started, waypoint completion still
+returns to MANUAL. With a route started, DRIVE_RTK hands straight to
+GATE_PASS and MANUAL appears only when the route is finished or aborted.
+"""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+flask = pytest.importorskip("flask")
+
+from config import OakWebViewerConfig  # noqa: E402
+from pi_app.control.controller import Controller, RCInputs  # noqa: E402
+from pi_app.control.gate_pass import GatePassOutput, GatePassRequest, GatePassState  # noqa: E402
+from pi_app.control.mapping import CENTER_OUTPUT_VALUE  # noqa: E402
+from pi_app.control.waypoint_nav import Waypoint, WaypointNavConfig, WaypointNavController  # noqa: E402
+from pi_app.hardware.rtk_gps import GpsReading  # noqa: E402
+from pi_app.web.oak_viewer import create_app  # noqa: E402
+
+HERE = (40.0, -74.0)
+FAR = (40.001, -74.0)
+
+
+def _drive(seg_id="seg_drive", lat=HERE[0], lon=HERE[1], **over):
+    seg = {
+        "id": seg_id,
+        "type": "DRIVE_RTK",
+        "waypoints": [{"lat": lat, "lon": lon, "name": seg_id}],
+        "arrive_heading_deg": None,
+        "max_speed_byte": None,
+        "arrival_radius_m": None,
+    }
+    seg.update(over)
+    return seg
+
+
+def _gate(seg_id="seg_gate"):
+    return {
+        "id": seg_id,
+        "type": "GATE_PASS",
+        "gate_kind": "farm",
+        "start_mode": "watch",
+        "stage_lat": HERE[0],
+        "stage_lon": HERE[1],
+        "stage_heading_deg": 90.0,
+        "clear_lat": None,
+        "clear_lon": None,
+    }
+
+
+def _route(segments, name="garage_to_barn"):
+    return {"version": 2, "name": name, "segments": segments}
+
+
+class FakeMotor:
+    def __init__(self):
+        self.commands = []
+
+    def set_tracks(self, left_byte, right_byte):
+        self.commands.append((left_byte, right_byte))
+
+    def stop(self):
+        self.commands.append(("stop", "stop"))
+
+    def get_telemetry(self):
+        return None
+
+
+class FakeRelay:
+    def set_armed(self, armed):
+        pass
+
+
+class FakeShutdown:
+    def schedule_shutdown(self, delay_seconds):
+        pass
+
+
+class FakeImu:
+    def __init__(self, heading_deg=0.0, age_s=0.02):
+        self.heading = heading_deg
+        self.age_s = age_s
+        self.imu_reader = None
+
+    def get_heading_deg(self):
+        return self.heading
+
+    def heading_age_s(self, now_s=None):
+        return self.age_s
+
+    def get_status(self):
+        return MagicMock(
+            heading_deg=self.heading,
+            yaw_rate_dps=0.0,
+            is_available=True,
+            heading_stale=False,
+            pid_error_deg=0.0,
+            pid_p=0.0,
+            pid_i=0.0,
+            pid_d=0.0,
+            pid_correction=0.0,
+        )
+
+    def set_target_heading(self, *_a, **_k):
+        pass
+
+    def reset_target_heading(self, *_a, **_k):
+        pass
+
+    def update(self, *_a, **_k):
+        return None
+
+
+class FakeGate:
+    """Gate pass double the real controller loop can drive."""
+
+    def __init__(self):
+        self.state = GatePassState.IDLE
+        self._exit_reason = None
+        self.gate_search_hint_m = None
+        self.requests = []
+
+    @property
+    def is_driving(self):
+        return self.state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+
+    @property
+    def committed_remaining_m(self):
+        return None
+
+    def force_abort(self, reason):
+        if self.state in (GatePassState.IDLE, GatePassState.COMPLETE, GatePassState.ABORTED):
+            return False
+        self.state = GatePassState.ABORTED
+        self._exit_reason = str(reason)
+        return True
+
+    def snapshot(self):
+        return {"travel_m": 0.0, "commit_d": 0.0, "exit_reason": self._exit_reason}
+
+    def update(self, inp):
+        if self.state in (GatePassState.COMPLETE, GatePassState.ABORTED):
+            self.state = GatePassState.IDLE
+        req = inp.request
+        self.requests.append(req)
+        if self.state is GatePassState.IDLE and req is GatePassRequest.WATCH:
+            self.state = GatePassState.WATCHING_CLOSED
+        elif self.state is GatePassState.WATCHING_CLOSED:
+            self.state = GatePassState.ALIGNING
+        elif self.state is GatePassState.ALIGNING:
+            self.state = GatePassState.COMMITTING
+        elif self.state is GatePassState.COMMITTING:
+            self.state = GatePassState.COMPLETE
+            self._exit_reason = "complete"
+        drive = self.is_driving
+        done = self.state is GatePassState.COMPLETE
+        return GatePassOutput(
+            state=self.state,
+            drive=drive,
+            v_cmd=0.2 if drive else 0.0,
+            yaw_cmd=0.0,
+            target_heading_deg=None,
+            enter_gate_pass_mode=drive,
+            exit_to_manual=done,
+            exit_reason="complete" if done else None,
+            refused=None,
+            status={
+                "state": self.state.value,
+                "gap_status": None,
+                "clear_width_m": None,
+                "center_x_m": None,
+                "gate_z_m": None,
+                "open_and_clear": False,
+                "exit_reason": "complete" if done else None,
+                "blocked_reason": None,
+                "lane_valid_frac": None,
+                "seen_closed": self.state is not GatePassState.IDLE,
+            },
+        )
+
+
+def _gps(lat, lon, quality=4):
+    import time
+    return GpsReading(
+        latitude=lat, longitude=lon, altitude_m=0.0, fix_quality=quality,
+        satellites_used=12, hdop=0.8, diff_age_s=0.4, station_id=1,
+        timestamp=time.monotonic(),
+    )
+
+
+class Rig:
+    def __init__(self, waypoints=None):
+        self.nav = WaypointNavController(
+            WaypointNavConfig(),
+            list(waypoints or [Waypoint(lat=HERE[0], lon=HERE[1], name="here")]),
+        )
+        self.motor = FakeMotor()
+        self.gate = FakeGate()
+        self.ctrl = Controller(
+            motor_driver=self.motor,
+            arm_relay=FakeRelay(),
+            shutdown_scheduler=FakeShutdown(),
+            imu_compensator=FakeImu(),
+            waypoint_nav=self.nav,
+        )
+        self.ctrl._gate_pass = self.gate
+        self.ctrl._safety_state.is_armed = True
+        self.ctrl._gps_reading = _gps(*HERE)
+        # A frame timestamp after the request makes the gate warm-up finish
+        # on the same tick, so the test does not wait 1.5 s.
+        self.ctrl._gate_pass_result = {"frame_ts": 1e12, "analysis": {}}
+        self.ch3 = 1900
+
+    def tick(self, *, quality=4, lat=HERE[0], lon=HERE[1]):
+        import time
+        self.ctrl._gps_reading = _gps(lat, lon, quality)
+        rc = RCInputs(
+            ch1_us=1500, ch2_us=1500, ch3_us=self.ch3, ch4_us=1000, ch5_us=1000,
+            last_update_mono_s=time.monotonic(),
+        )
+        return self.ctrl.process(rc)
+
+    def modes_until(self, pred, limit=20):
+        modes = []
+        last = {}
+        for _ in range(limit):
+            _cmd, _events, telem = self.tick()
+            modes.append(telem["mode"])
+            last = telem
+            if pred(telem):
+                break
+        return modes, last
+
+
+def test_no_route_waypoint_completion_still_returns_to_manual():
+    """Standalone WAYPOINT_NAV is unchanged when no route exists."""
+    rig = Rig()
+    assert rig.ctrl._route_mission is None
+    assert rig.ctrl.activate_waypoint_nav() is None
+    _cmd, _events, telem = rig.tick()
+    # Completion drops the mode after telemetry["mode"] is sampled, same as
+    # every other WAYPOINT_NAV exit that happens inside the command.
+    assert rig.ctrl._mode == "MANUAL"
+    assert telem.get("wp_completed") is True
+    assert "route_mission" not in telem
+
+
+def test_start_waypoint_then_gate_with_no_manual_hop():
+    rig = Rig()
+    ok, reason = rig.ctrl.start_route_mission(_route([_drive(), _gate()]))
+    assert ok and reason == "queued"
+    modes, telem = rig.modes_until(
+        lambda t: t.get("route_mission", {}).get("state") == "COMPLETE"
+    )
+    assert modes[0] == "WAYPOINT_NAV"
+    assert "GATE_PASS" in modes
+    assert modes.index("GATE_PASS") > modes.index("WAYPOINT_NAV")
+    assert [m for m in modes if m == "MANUAL"] == ["MANUAL"]
+    assert modes[-1] == "MANUAL"
+    assert telem["route_mission"]["state"] == "COMPLETE"
+    assert GatePassRequest.WATCH in rig.gate.requests
+    # The leg boundary itself is not a MANUAL tick.
+    boundary = modes.index("GATE_PASS")
+    assert "MANUAL" not in modes[:boundary]
+
+
+def test_segment_params_reach_waypoint_nav():
+    rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+    route = _route([
+        _drive(
+            lat=FAR[0], lon=FAR[1],
+            arrive_heading_deg=90.0,
+            max_speed_byte=33,
+            arrival_radius_m=2.5,
+        )
+    ])
+    assert rig.ctrl.start_route_mission(route)[0] is True
+    rig.tick(lat=HERE[0], lon=HERE[1])
+    assert rig.nav.arrive_heading_deg == pytest.approx(90.0)
+    assert rig.nav._cfg.cruise_speed_byte == 33
+    assert rig.nav._cfg.arrival_radius_m == pytest.approx(2.5)
+    assert rig.ctrl._mode == "WAYPOINT_NAV"
+    from config import config
+    assert rig.nav._cfg.rtk_lost_timeout_s == pytest.approx(
+        float(getattr(config.waypoint_nav, "rtk_lost_timeout_s", 0.0))
+    )
+
+
+def test_timeout_and_manual_override_pause_then_resume_and_disarm_aborts():
+    rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+    assert rig.ctrl.start_route_mission(_route([_drive(lat=FAR[0], lon=FAR[1])]))[0]
+    rig.tick()  # START, mode becomes WAYPOINT_NAV
+    rig.tick()  # the leg has been seen in WAYPOINT_NAV
+    assert rig.ctrl._mode == "WAYPOINT_NAV"
+
+    # Operator MANUAL (sticks still neutral): pause, hold, do not stay MANUAL.
+    rig.ctrl.deactivate_waypoint_nav()
+    cmd, _events, telem = rig.tick()
+    status = telem["route_mission"]
+    assert status["state"] == "PAUSED"
+    assert status["pause_reason"].startswith("autonomy_lost")
+    assert telem["mode"] != "MANUAL"
+    assert cmd.left_byte == CENTER_OUTPUT_VALUE
+    assert cmd.right_byte == CENTER_OUTPUT_VALUE
+    assert rig.ctrl.resume_route_mission() == (True, "queued")
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "RUNNING"
+    assert telem["mode"] == "WAYPOINT_NAV"
+
+    # Waypoint RTK timeout pauses and holds. Resume continues the leg.
+    # The loss already started a second ago, so the next compute fires it
+    # without depending on how fast these ticks run.
+    import time
+    rig.nav._cfg.rtk_lost_timeout_s = 1.0
+    rig.nav._rtk_lost_since = time.monotonic() - 5.0
+    for _ in range(4):
+        _cmd, _events, telem = rig.tick(quality=0)
+        if telem["route_mission"]["state"] == "PAUSED":
+            break
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert "waypoint_timeout" in telem["route_mission"]["pause_reason"]
+    assert telem["mode"] != "MANUAL"
+    assert telem["route_mission"]["action"] == "HOLD_AUTONOMOUS"
+    hold, _events, telem = rig.tick(quality=0)
+    assert hold.left_byte == CENTER_OUTPUT_VALUE
+    assert hold.right_byte == CENTER_OUTPUT_VALUE
+    rig.nav._cfg.rtk_lost_timeout_s = 0.0
+    assert rig.ctrl.resume_route_mission() == (True, "queued")
+    _cmd, _events, telem = rig.tick(quality=4)
+    assert telem["route_mission"]["state"] == "RUNNING"
+    assert telem["mode"] == "WAYPOINT_NAV"
+
+    # Disarm aborts. RESUME does not continue; a fresh START does.
+    rig.ch3 = 1000
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "ABORTED"
+    assert telem["route_mission"]["abort_reason"] == "disarmed"
+    assert telem["mode"] == "MANUAL"
+    rig.ctrl._safety_state.is_armed = False
+    assert rig.ctrl.resume_route_mission()[0] is False
+    rig.ctrl._safety_state.is_armed = True
+    rig.ch3 = 1900
+    assert rig.ctrl.resume_route_mission() == (True, "queued")
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "ABORTED"
+    assert rig.ctrl.start_route_mission(_route([_drive(lat=FAR[0], lon=FAR[1])]))[0]
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "RUNNING"
+    assert telem["mode"] == "WAYPOINT_NAV"
+
+
+def test_operator_pause_and_stop():
+    rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+    rig.ctrl.start_route_mission(_route([_drive(lat=FAR[0], lon=FAR[1])]))
+    rig.tick()
+    assert rig.ctrl.pause_route_mission("operator_pause") == (True, "queued")
+    cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert telem["route_mission"]["pause_reason"] == "operator_pause"
+    assert telem["route_mission"]["pause_request_reason"] == "operator_pause"
+    assert cmd.left_byte == CENTER_OUTPUT_VALUE
+    assert telem["mode"] != "MANUAL"
+    assert rig.ctrl.stop_route_mission() == (True, "queued")
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "ABORTED"
+    assert telem["mode"] == "MANUAL"
+    # CANCEL stays queued while the mission object exists; it does not restart it.
+    assert rig.ctrl.stop_route_mission() == (True, "queued")
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "ABORTED"
+
+
+# ---------------------------------------------------------------- web API
+
+
+def _web(ctrl=None, estop=None):
+    app = create_app(
+        None, OakWebViewerConfig(), controller=ctrl,
+        estop_check=estop,
+    )
+    app.testing = True
+    return app.test_client()
+
+
+def _send(client, method, path, body=None, remote="192.168.84.31"):
+    kw = {"environ_base": {"REMOTE_ADDR": remote}}
+    if method != "GET":
+        kw["json"] = body if body is not None else {}
+    return client.open(path, method=method, **kw)
+
+
+def test_route_http_invalid_route_fails_closed_and_valid_one_queues():
+    rig = Rig()
+    rig.ctrl._safety_state.is_armed = False
+    client = _web(rig.ctrl)
+    bad = _send(client, "POST", "/api/route/start", {"version": 2, "name": "x", "segments": []})
+    assert bad.status_code == 409
+    assert bad.get_json()["ok"] is False
+    assert rig.ctrl._route_mission is None
+
+    legacy = _send(client, "POST", "/api/route/start", [{"lat": 1, "lon": 2}])
+    assert legacy.status_code == 400
+
+    rig.ctrl._safety_state.is_armed = True
+    good = _send(client, "POST", "/api/route/start", _route([_drive(lat=FAR[0], lon=FAR[1])]))
+    assert good.status_code == 200
+    body = good.get_json()
+    assert body["ok"] is True and body["reason"] == "queued"
+    assert body["route"]["route"] == "garage_to_barn"
+    rig.tick()
+    assert rig.ctrl.get_route_mission_status()["state"] == "RUNNING"
+
+    status = _send(client, "GET", "/api/route/status")
+    assert status.status_code == 200
+    assert status.get_json()["available"] is True
+    assert status.get_json()["armed"] is True
+
+    paused = _send(client, "POST", "/api/route/pause", {"reason": "operator_pause"})
+    assert paused.status_code == 200 and paused.get_json()["ok"] is True
+    rig.tick()
+    assert rig.ctrl.get_route_mission_status()["state"] == "PAUSED"
+
+    resumed = _send(client, "POST", "/api/route/resume", {})
+    assert resumed.status_code == 200
+    rig.tick()
+    assert rig.ctrl.get_route_mission_status()["state"] == "RUNNING"
+
+    stopped = _send(client, "POST", "/api/route/stop", {})
+    assert stopped.status_code == 200
+    rig.tick()
+    assert rig.ctrl.get_route_mission_status()["state"] == "ABORTED"
+
+
+def test_route_list_returns_only_valid_route_v2_files(tmp_path, monkeypatch):
+    from pi_app.web import oak_viewer
+    monkeypatch.setattr(oak_viewer, "_ROUTE_DIR", tmp_path)
+    (tmp_path / "good.json").write_text(json.dumps(_route([_drive()], name="good_route")))
+    (tmp_path / "legacy.json").write_text(json.dumps([{"lat": 1.0, "lon": 2.0, "name": "a"}]))
+    (tmp_path / "broken.json").write_text("{not json")
+    client = _web(Controller(
+        motor_driver=FakeMotor(), arm_relay=FakeRelay(), shutdown_scheduler=FakeShutdown(),
+    ))
+    resp = _send(client, "GET", "/api/route/list")
+    assert resp.status_code == 200
+    routes = resp.get_json()["routes"]
+    assert [r["name"] for r in routes] == ["good_route"]
+    assert routes[0]["segments"] == 1
+    assert routes[0]["file"] == "good.json"
+
+
+def test_route_posts_match_gate_pass_guards():
+    rig = Rig()
+    estop = {"on": False}
+    client = _web(rig.ctrl, estop=lambda: estop["on"])
+    public = _send(client, "POST", "/api/route/start", _route([_drive()]), remote="203.0.113.9")
+    assert public.status_code == 403
+    assert rig.ctrl._route_mission is None
+
+    missing = _web(None)
+    assert _send(missing, "GET", "/api/route/status").status_code == 503
+    assert _send(missing, "POST", "/api/route/start", _route([_drive()])).status_code == 503
+
+    estop["on"] = True
+    refused = _send(client, "POST", "/api/route/start", _route([_drive()]))
+    assert refused.status_code == 409
+    assert refused.get_json()["reason"] == "phone_estop"
+    assert rig.ctrl._route_mission is None
+    # STOP is never refused for the latch (there is just no route yet).
+    assert _send(client, "POST", "/api/route/stop", {}).status_code == 409
+
+
+def test_legacy_nav_start_rejects_a_route_v2_object():
+    from pi_app.web.waypoint_nav_ui import create_nav_blueprint
+    app = flask.Flask(__name__)
+    app.register_blueprint(create_nav_blueprint(controller=object()))
+    app.testing = True
+    client = app.test_client()
+    resp = client.post(
+        "/api/nav/start",
+        json=_route([_drive()]),
+        environ_base={"REMOTE_ADDR": "127.0.0.1"},
+    )
+    assert resp.status_code == 400
+    assert "route_v2" in resp.get_json()["error"]

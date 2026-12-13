@@ -32,7 +32,20 @@ from pi_app.control.gesture_control import (
     hand_poll_wanted as _hand_poll_wanted,
 )
 from pi_app.control.arms_up import ArmsUpDetector, PoseSample
-from pi_app.control.waypoint_nav import WaypointNavController, NavState, mix_to_bytes
+from pi_app.control.waypoint_nav import Waypoint, WaypointNavController, NavState, mix_to_bytes
+from pi_app.control.route_mission import (
+    ACTION_HOLD_AUTONOMOUS,
+    ACTION_SEND_GATE_GO,
+    ACTION_START_GATE_ALREADY_OPEN,
+    ACTION_START_GATE_WATCH,
+    ACTION_START_WAYPOINT_NAV,
+    ACTION_STOP_TO_MANUAL,
+    RouteMission,
+    RouteMissionInput,
+    RouteMissionRequest,
+    RouteMissionState,
+)
+from pi_app.control.route_schema import RouteSchemaError, load_route_v2, parse_route_v2
 from pi_app.control.gate_pass import (
     GatePassController, GatePassInput, GatePassOutput, GatePassRequest,
     GatePassState, StopTierDet, gate_pass_config_from,
@@ -459,6 +472,24 @@ class Controller:
         self._gate_pass_last_state = GatePassState.IDLE
         self._gate_pass_refused: Optional[str] = None
         self._gate_pass_status: dict = self._gate_pass_idle_status()
+
+        # Replay Route supervisor (pi_app/control/route_mission.py). None
+        # until start_route_mission(), so MANUAL / WAYPOINT_NAV / GATE_PASS
+        # are unchanged when no route is active. The supervisor never writes
+        # a motor byte: this loop queues the existing waypoint and gate-pass
+        # controllers and holds v=0/yaw=0 by staying in an autonomous mode.
+        self._route_lock = threading.Lock()
+        self._route_mission: Optional[RouteMission] = None
+        self._route_request: Optional[RouteMissionRequest] = None
+        self._route_pause_note: Optional[str] = None
+        self._route_force_hold = False
+        self._route_nav_live = False
+        self._route_waypoint_handoff = False
+        self._route_status: dict = {
+            "active": False,
+            "state": RouteMissionState.IDLE.value,
+            "route": None,
+        }
 
     def _is_autonomous_mode(self) -> bool:
         """The modes in which no operator holds the sticks.
@@ -1128,7 +1159,16 @@ class Controller:
             return "waypoint_nav_unavailable"
         if self._operator_estop_latched():
             return "phone_estop"
-        if self._mode == "GATE_PASS" or self._gate_pass.state is not GatePassState.IDLE:
+        gate_busy = (
+            self._mode == "GATE_PASS" or self._gate_pass.state is not GatePassState.IDLE
+        )
+        # A route handoff starts the next drive on the tick the gate leg
+        # finishes. The gate module turns COMPLETE into IDLE on its next
+        # update, and the mode is still GATE_PASS. That is not a second
+        # driver: refuse only while the gate is actually driving.
+        if gate_busy and not (
+            self._route_waypoint_handoff and not self._gate_pass.is_driving
+        ):
             return "gate_pass_active"
         block, _ = self._pack_guard_autonomy_block()
         if block is not None:
@@ -1341,6 +1381,307 @@ class Controller:
         """Return to MANUAL mode from waypoint nav."""
         if self._mode == "WAYPOINT_NAV":
             self._mode = "MANUAL"
+
+    # -- Replay Route (route_v2) ------------------------------------------------
+    # The supervisor decides. This class carries the decision out through the
+    # waypoint and gate-pass controllers. It does not write motor bytes, and
+    # it does not pass through MANUAL between two autonomous legs.
+
+    def _route_owns_mode(self) -> bool:
+        mission = self._route_mission
+        return mission is not None and mission.state in (
+            RouteMissionState.RUNNING,
+            RouteMissionState.PAUSED,
+        )
+
+    def _route_obstacle_blocked(self) -> bool:
+        """Fresh corridor reading inside the 0.8 m stop, for the route timeout.
+
+        Report only. Obstacle avoidance itself is unchanged.
+        """
+        dist = self._obstacle_distance_m
+        age = self._obstacle_age_s
+        if dist is None or age is None:
+            return False
+        oa = getattr(config, "obstacle_avoidance", None)
+        stale_s = float(getattr(oa, "stale_timeout_s", 0.5))
+        try:
+            return float(age) <= stale_s and float(dist) <= 0.8
+        except (TypeError, ValueError):
+            return False
+
+    def _route_world_flags(self) -> dict:
+        gps = self._gps_reading
+        aligner = self._gps_heading_aligner
+        locked = None
+        if aligner is not None and bool(getattr(aligner, "enabled", False)):
+            locked = bool(getattr(aligner, "locked", False))
+        quality = getattr(gps, "fix_quality", None) if gps is not None else None
+        return {
+            "rtk_fixed": quality == 4,
+            "heading_locked": locked,
+            "charger_inhibit": bool(self._charger_inhibit),
+            "person_hold_active": bool(self._person_stop_hold_active),
+            "pack_guard_block": self._pack_guard_block,
+        }
+
+    def _route_provisional_block(self) -> Optional[str]:
+        """Why a START or RESUME from the web thread must not be queued."""
+        if not self._safety_state.is_armed:
+            return "not_armed"
+        if self._operator_estop_latched():
+            return "phone_estop"
+        if self._charger_inhibit:
+            return "charger_inhibit"
+        if self._person_stop_hold_active:
+            return "person_hold_active"
+        if self._calibration_mode:
+            return "calibration"
+        if self._mode not in ("MANUAL", "GATE_PASS"):
+            # WAYPOINT_NAV is allowed: a route leg already owns it. FOLLOW_ME
+            # is the operator's other autonomy and is not a route start.
+            if not (self._route_owns_mode() and self._is_autonomous_mode()):
+                return "mode_change"
+        return None
+
+    def _publish_route_status(self, status: dict) -> None:
+        with self._route_lock:
+            self._route_status = dict(status)
+
+    def start_route_mission(self, route_dict_or_path) -> tuple[bool, str]:
+        """Validate a route_v2 object or file and queue START. Web thread.
+
+        Returns a provisional (ok, reason). The control thread re-checks
+        every start gate. A schema error installs nothing.
+        """
+        try:
+            if isinstance(route_dict_or_path, (str, Path)):
+                route = load_route_v2(route_dict_or_path)
+            else:
+                route = parse_route_v2(route_dict_or_path)
+        except RouteSchemaError as exc:
+            return False, str(exc)
+        block = self._route_provisional_block()
+        if block is not None:
+            return False, block
+        mission = RouteMission(route)
+        status = mission.snapshot()
+        status["active"] = False
+        status["pending_request"] = RouteMissionRequest.START.value
+        with self._route_lock:
+            self._route_mission = mission
+            self._route_request = RouteMissionRequest.START
+            self._route_pause_note = None
+            self._route_status = status
+        return True, "queued"
+
+    def pause_route_mission(self, reason: str = "operator_pause") -> tuple[bool, str]:
+        """Queue PAUSE. Applied on the next tick. Never refused for E-STOP."""
+        note = str(reason or "operator_pause")
+        with self._route_lock:
+            if self._route_mission is None:
+                return False, "no_route"
+            self._route_request = RouteMissionRequest.PAUSE
+            self._route_pause_note = note
+        return True, "queued"
+
+    def resume_route_mission(self) -> tuple[bool, str]:
+        """Queue RESUME. Refused here when a start gate is already closed."""
+        block = self._route_provisional_block()
+        if block is not None:
+            return False, block
+        with self._route_lock:
+            if self._route_mission is None:
+                return False, "no_route"
+            self._route_request = RouteMissionRequest.RESUME
+            self._route_pause_note = None
+        return True, "queued"
+
+    def stop_route_mission(self) -> tuple[bool, str]:
+        """Queue CANCEL. Always accepted when a route exists."""
+        with self._route_lock:
+            if self._route_mission is None:
+                return False, "no_route"
+            self._route_request = RouteMissionRequest.CANCEL
+            self._route_pause_note = None
+        return True, "queued"
+
+    def get_route_mission_status(self) -> dict:
+        """JSON-safe snapshot for the web thread. Never raises."""
+        with self._route_lock:
+            status = dict(self._route_status)
+        status["mode"] = self._mode
+        status["armed"] = bool(self._safety_state.is_armed)
+        status["active"] = bool(status.get("active"))
+        return status
+
+    def _route_queue_gate(self, req: GatePassRequest) -> None:
+        """Queue a gate request from the control thread. A CANCEL sticks."""
+        with self._gate_pass_lock:
+            if self._gate_pass_pending is GatePassRequest.CANCEL and req is not GatePassRequest.CANCEL:
+                return
+            self._gate_pass_pending = req
+
+    def _route_start_waypoint(self, payload: dict) -> Optional[str]:
+        """Install one DRIVE_RTK leg and enter WAYPOINT_NAV. Block reason or None.
+
+        Writes the segment waypoints, arrive heading, speed cap, arrival
+        radius and the configured RTK / blocked timeouts, then uses the
+        normal activation gate. A refusal restores the previous mission.
+        """
+        nav = self._waypoint_nav
+        if nav is None:
+            return "waypoint_nav_unavailable"
+        raw = payload.get("waypoints") or []
+        if not isinstance(raw, list) or not raw:
+            return "no_waypoints"
+        waypoints = [
+            Waypoint(
+                lat=float(wp["lat"]),
+                lon=float(wp["lon"]),
+                name=str(wp.get("name") or ""),
+            )
+            for wp in raw
+        ]
+        snapshot = nav.snapshot_mission()
+        saved_speed = nav._cfg.cruise_speed_byte
+        saved_radius = nav._cfg.arrival_radius_m
+        saved_timeouts = (nav._cfg.rtk_lost_timeout_s, nav._cfg.blocked_timeout_s)
+        cfg = getattr(config, "waypoint_nav", None)
+        try:
+            speed = payload.get("max_speed_byte")
+            if speed is not None:
+                nav._cfg.cruise_speed_byte = int(speed)
+            radius = payload.get("arrival_radius_m")
+            if radius is not None:
+                nav._cfg.arrival_radius_m = float(radius)
+            nav._cfg.rtk_lost_timeout_s = float(getattr(cfg, "rtk_lost_timeout_s", saved_timeouts[0]))
+            nav._cfg.blocked_timeout_s = float(getattr(cfg, "blocked_timeout_s", saved_timeouts[1]))
+            arrive = payload.get("arrive_heading_deg")
+            nav.set_waypoints(waypoints, arrive_heading_deg=arrive)
+            self._route_waypoint_handoff = True
+            blocked = self.activate_waypoint_nav()
+        except Exception:
+            nav.restore_mission(snapshot)
+            nav._cfg.cruise_speed_byte = saved_speed
+            nav._cfg.arrival_radius_m = saved_radius
+            nav._cfg.rtk_lost_timeout_s, nav._cfg.blocked_timeout_s = saved_timeouts
+            raise
+        finally:
+            self._route_waypoint_handoff = False
+        if blocked is not None:
+            nav.restore_mission(snapshot)
+            nav._cfg.cruise_speed_byte = saved_speed
+            nav._cfg.arrival_radius_m = saved_radius
+            nav._cfg.rtk_lost_timeout_s, nav._cfg.blocked_timeout_s = saved_timeouts
+            self._route_nav_live = False
+            _logger.warning("route WAYPOINT_NAV refused: %s", blocked)
+            return blocked
+        self._route_nav_live = True
+        return None
+
+    def _route_hold_allowed(self) -> bool:
+        """HOLD stays autonomous only while the operator still owns an armed robot."""
+        if self._calibration_mode or not self._safety_state.is_armed:
+            return False
+        if self._operator_estop_latched():
+            return False
+        return True
+
+    def _apply_route_action(self, action: Optional[str], payload: dict) -> None:
+        """Carry out one supervisor action. No motor bytes."""
+        if action == ACTION_HOLD_AUTONOMOUS:
+            self._route_force_hold = True
+            self._route_nav_live = False
+            if self._route_hold_allowed() and self._mode == "MANUAL":
+                self._mode = "GATE_PASS"
+            return
+        self._route_force_hold = False
+        if action == ACTION_STOP_TO_MANUAL:
+            self._route_nav_live = False
+            if self._mode != "MANUAL":
+                self._mode = "MANUAL"
+            return
+        if action == ACTION_START_WAYPOINT_NAV:
+            self._route_start_waypoint(payload or {})
+            return
+        if action == ACTION_START_GATE_WATCH:
+            self._route_nav_live = False
+            self._mode = "GATE_PASS"
+            self._route_queue_gate(GatePassRequest.WATCH)
+            return
+        if action == ACTION_START_GATE_ALREADY_OPEN:
+            self._route_nav_live = False
+            self._mode = "GATE_PASS"
+            self._route_queue_gate(GatePassRequest.ALREADY_OPEN)
+            return
+        if action == ACTION_SEND_GATE_GO:
+            self._route_queue_gate(GatePassRequest.GO)
+            return
+
+    def _tick_and_apply_route(
+        self,
+        telemetry: dict,
+        mono_now: float,
+        rc_live: bool,
+        sticks_neutral: bool,
+    ) -> None:
+        """One supervisor tick. No-op when no route has been started."""
+        with self._route_lock:
+            mission = self._route_mission
+            req = self._route_request
+            note = self._route_pause_note
+            self._route_request = None
+            self._route_pause_note = None
+        if mission is None:
+            return
+        nav = self._waypoint_nav
+        gp_status = self._gate_pass_status if isinstance(self._gate_pass_status, dict) else {}
+        try:
+            gate_state = self._gate_pass.state.value
+        except Exception:
+            gate_state = str(gp_status.get("state") or "IDLE")
+        exit_reason = getattr(self._gate_pass, "_exit_reason", None)
+        if not exit_reason:
+            exit_reason = gp_status.get("exit_reason")
+        inp = RouteMissionInput(
+            now=mono_now,
+            request=req,
+            armed=bool(self._safety_state.is_armed),
+            rc_live=bool(rc_live),
+            sticks_neutral=bool(sticks_neutral),
+            phone_estop=self._operator_estop_latched(),
+            charger_inhibit=bool(self._charger_inhibit),
+            pack_guard_block=self._pack_guard_block is not None,
+            person_hold_active=bool(self._person_stop_hold_active),
+            active_mode=self._mode,
+            waypoint_completed=bool(nav is not None and nav.completed),
+            waypoint_timed_out_reason=getattr(nav, "timed_out_reason", None) if nav is not None else None,
+            gate_pass_state=gate_state,
+            gate_pass_exit_reason=exit_reason if isinstance(exit_reason, str) else None,
+            gate_pass_open_and_clear=bool(gp_status.get("open_and_clear")),
+        )
+        out = mission.tick(inp)
+        self._apply_route_action(out.action, out.action_payload)
+        status = dict(out.status)
+        status["active"] = mission.state in (
+            RouteMissionState.RUNNING,
+            RouteMissionState.PAUSED,
+        )
+        status["pending_request"] = None
+        if note:
+            status["pause_request_reason"] = note
+        status.update(self._route_world_flags())
+        self._publish_route_status(status)
+        telemetry["route_mission"] = status
+        if out.action not in (None, ACTION_HOLD_AUTONOMOUS):
+            _logger.warning(
+                "route %s %s segment %s (%s)",
+                out.state.value,
+                out.action,
+                out.segment_id,
+                out.pause_reason or out.abort_reason or "",
+            )
 
     # -- Gate pass (docs/gate_pass_design.md) ---------------------------------
 
@@ -1625,12 +1966,20 @@ class Controller:
         bt_override_bytes,
         rc_live: bool,
         mode_change: bool,
+        sticks_neutral: Optional[bool] = None,
     ) -> Optional[GatePassOutput]:
         """One gate-pass tick, after every controller-level autonomy exit and
         before the command is computed. Sets the mode (GATE_PASS only while
         the module drives) and returns the module output, or None when idle.
+
+        ``sticks_neutral`` is the already-debounced reading when the caller
+        also fed the route supervisor this tick. Passing it avoids a second
+        debounce update.
         """
-        neutral = self._gate_pass_sticks_neutral(rc, bt_override_bytes, mono_now)
+        if sticks_neutral is None:
+            neutral = self._gate_pass_sticks_neutral(rc, bt_override_bytes, mono_now)
+        else:
+            neutral = bool(sticks_neutral)
         if neutral:
             if self._gate_pass_sticks_neutral_since is None:
                 self._gate_pass_sticks_neutral_since = mono_now
@@ -1677,7 +2026,9 @@ class Controller:
 
         if gp.state is GatePassState.IDLE and req is None:
             # Idle: no update, no BEV. GATE_PASS cannot outlive its module.
-            if self._mode == "GATE_PASS":
+            # A route HOLD / watch handoff is the exception: the mode stays
+            # autonomous so PersonStopHold does not drop between legs.
+            if self._mode == "GATE_PASS" and not self._route_owns_mode():
                 self._mode = "MANUAL"
             return None
 
@@ -1755,7 +2106,11 @@ class Controller:
                             float(out.status.get("clear_width_m") or 0.0),
                             float(out.status.get("center_x_m") or 0.0),
                             float(out.status.get("gate_z_m") or 0.0))
-        if out.exit_to_manual or (self._mode == "GATE_PASS" and not out.drive):
+        leaving_gate = out.exit_to_manual or (self._mode == "GATE_PASS" and not out.drive)
+        # A live route keeps the autonomous mode across a watch and across
+        # the tick a leg finishes. The supervisor starts the next leg, HOLDs,
+        # or returns to MANUAL itself. Standalone GATE_PASS is unchanged.
+        if leaving_gate and not self._route_owns_mode():
             # MANUAL now; this tick's target is the sticks. COMPLETE ramps to
             # them through the slew at the MANUAL rates. An abort stops at
             # once like the phone E-STOP / pack-guard exits: the slew is
@@ -2308,9 +2663,12 @@ class Controller:
                 corrected_heading = self._gps_heading_aligner.correct(raw_heading)
             else:
                 corrected_heading = raw_heading
+            route_nav = self._route_nav_live and self._route_owns_mode()
             v_cmd, yaw_cmd, nav_state = self._waypoint_nav.compute(
                 gps.latitude, gps.longitude, gps.fix_quality, gps_age,
                 current_heading_deg=corrected_heading,
+                now_s=mono_now if route_nav else None,
+                obstacle_blocked=self._route_obstacle_blocked() if route_nav else False,
             )
             # Keep target heading in sync so DRIVE transition is seamless.
             if self._imu_compensator is not None and not self._waypoint_nav.completed:
@@ -2339,7 +2697,9 @@ class Controller:
         telemetry["nav_state"] = nav_st.state
         telemetry["wp_v_cmd"] = nav_st.v_cmd
         telemetry["wp_yaw_cmd"] = nav_st.yaw_cmd
-        if nav_st.completed:
+        # A live route takes the next leg itself. Dropping to MANUAL here
+        # would relax PersonStopHold between two autonomous segments.
+        if nav_st.completed and not self._route_owns_mode():
             self._mode = "MANUAL"
 
         return (
@@ -3235,6 +3595,8 @@ class Controller:
             }
             # Ends a watch or a pass (the mode is MANUAL already, above).
             self._gate_pass_force_abort("rc_stale", rc_telem)
+            # The link is gone: the route aborts (rc_link_lost / disarmed).
+            self._tick_and_apply_route(rc_telem, mono_now, rc_live=False, sticks_neutral=True)
             rc_telem["gate_pass"] = self._gate_pass_status
             self._merge_vision_telemetry(rc_telem)
             self._stamp_auto_disarm_telemetry(rc_telem, mono_now)
@@ -3366,6 +3728,10 @@ class Controller:
             }
             # The wizard owns the motors: no watch or pass survives it.
             self._gate_pass_force_abort("mode_change", cal_telem)
+            # Pause the route (HOLD does not pull the mode back while calibrating).
+            self._tick_and_apply_route(
+                cal_telem, mono_now, rc_live=True, sticks_neutral=True,
+            )
             if midband_disarm is not None:
                 cal_telem["arm_midband_disarm"] = midband_disarm
             if rc_no_signal_events:
@@ -3509,12 +3875,22 @@ class Controller:
         self._leave_waypoint_nav_if_unsafe(telemetry, mono_now)
         # And both autonomous modes while the pack guard blocks them.
         self._leave_autonomy_if_pack_guarded(telemetry, mono_now)
+        # Route supervisor, then the gate pass. The route queues a gate
+        # request and sets the mode before the gate module consumes it, so a
+        # leg boundary never spends a tick in MANUAL. Sticks are debounced
+        # once and shared.
+        route_sticks_neutral = self._gate_pass_sticks_neutral(rc, bt_override_bytes, mono_now)
+        self._tick_and_apply_route(
+            telemetry, mono_now,
+            rc_live=not tracks_forced, sticks_neutral=route_sticks_neutral,
+        )
         # Gate pass: after every exit above, before the command. It sets the
         # mode (GATE_PASS only while the module drives). Idle: one early
         # return, no BEV, no allocation.
         gp_out = self._run_gate_pass(
             telemetry, mono_now, rc, bt_override_bytes,
             rc_live=not tracks_forced, mode_change=gate_pass_mode_change,
+            sticks_neutral=route_sticks_neutral,
         )
         gp_watching = (
             self._mode == "MANUAL" and self._gate_pass.state in self._GATE_PASS_WATCH_STATES
@@ -3973,6 +4349,11 @@ class Controller:
             # seen", so a release ramps from there at the mode rates (never a
             # snap_first_command step to a held stick; commit 7057ca0). The
             # driver's set_tracks() enforces the same limit as the last gate.
+            if self._route_force_hold:
+                # Supervisor asked for v=0/yaw=0 without a hop to MANUAL.
+                # Pin the slew so the stop is this tick, not a decel ramp.
+                left = right = CENTER_OUTPUT_VALUE
+                self._hold_slew_at_neutral(mono_now)
             left_in = int(left)
             right_in = int(right)
             pack_prev = (self._slew_last_left, self._slew_last_right, self._slew_last_update)

@@ -2639,6 +2639,13 @@ def create_nav_blueprint(controller=None, estop_check=None) -> Blueprint:
             return _json_resp({"ok": False, "error": "teleop session e-stop latched"}, 409)
 
         data = request.get_json(force=True) or {}
+        # route_v2 is a JSON object with segments. This starter only
+        # understands a waypoint list; a route object fails closed.
+        if isinstance(data, dict) and (data.get("version") == 2 or "segments" in data):
+            return _json_resp({
+                "ok": False,
+                "error": "route_v2 object refused; /api/nav/start accepts a waypoint list only",
+            }, 400)
         cruise_speed, arrival_radius, param_err = _parse_nav_params(data)
         if param_err:
             return _json_resp({"ok": False, "error": param_err}, 400)

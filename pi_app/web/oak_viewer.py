@@ -32,7 +32,11 @@ import sys
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from config import OakWebViewerConfig
+from pi_app.control.route_schema import RouteSchemaError, parse_route_v2
 from pi_app.web.peer_guard import local_peer_required
+
+# Saved route_v2 files. Same directory the legacy waypoint page uses.
+_ROUTE_DIR = Path(__file__).resolve().parents[2] / "data" / "routes"
 
 
 # ---------------------------------------------------------------------------
@@ -2974,6 +2978,117 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
     def api_gate_pass_cancel():
         """STOP / CANCEL: ends a watch or a pass on the next tick. Never refused."""
         return _gate_pass_post("request_gate_pass_cancel", refuse_on_estop=False)
+
+    # -- Replay Route (route_v2) ---------------------------------------------
+    # Same POST shape as /api/gate_pass: local peer, provisional answer,
+    # phone E-STOP refuses a start or a resume, never a pause or a stop.
+
+    def _route_status():
+        fn = getattr(controller, "get_route_mission_status", None) if controller is not None else None
+        if not callable(fn):
+            return None
+        try:
+            status = fn()
+        except Exception:
+            return None
+        return status if isinstance(status, dict) else None
+
+    def _route_post(call, refuse_on_estop=True):
+        if controller is None or not callable(call):
+            return Response(json.dumps({"ok": False, "error": "route unavailable"}),
+                            status=503, content_type="application/json")
+        if refuse_on_estop and _teleop_estopped():
+            return Response(json.dumps({"ok": False, "reason": "phone_estop"}),
+                            status=409, content_type="application/json")
+        try:
+            ok, reason = call()
+        except Exception as exc:
+            return Response(json.dumps({"ok": False, "error": str(exc)}), status=500,
+                            content_type="application/json")
+        body = {"ok": bool(ok), "reason": reason, "route": _route_status()}
+        return Response(json.dumps(body), status=200 if ok else 409,
+                        content_type="application/json")
+
+    def _route_file(name: str):
+        safe = "".join(c for c in name if c.isalnum() or c in "-_ ").strip()
+        if not safe:
+            return None
+        path = (_ROUTE_DIR / f"{safe}.json").resolve()
+        try:
+            path.relative_to(_ROUTE_DIR.resolve())
+        except ValueError:
+            return None
+        return path
+
+    @app.route("/api/route/list", methods=["GET"])
+    @local_peer_required
+    def api_route_list():
+        """Valid route_v2 files in data/routes. Anything that does not parse is skipped."""
+        routes = []
+        if _ROUTE_DIR.is_dir():
+            for path in sorted(_ROUTE_DIR.glob("*.json")):
+                try:
+                    route = parse_route_v2(json.loads(path.read_text()))
+                except (OSError, json.JSONDecodeError, RouteSchemaError, TypeError, ValueError):
+                    continue
+                routes.append({
+                    "file": path.name,
+                    "name": route.name,
+                    "segments": len(route),
+                })
+        return Response(json.dumps({"ok": True, "routes": routes}),
+                        content_type="application/json")
+
+    @app.route("/api/route/status", methods=["GET"])
+    @local_peer_required
+    def api_route_status():
+        status = _route_status()
+        if status is None:
+            return Response(json.dumps({"available": False}), status=503,
+                            content_type="application/json")
+        body = dict(status)
+        body["available"] = True
+        body["phone_estop_latched"] = _teleop_estopped()
+        return Response(json.dumps(body), content_type="application/json")
+
+    @app.route("/api/route/start", methods=["POST"])
+    @local_peer_required
+    def api_route_start():
+        """Start a route_v2 object, or {"name": "<file stem>"} from data/routes."""
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return Response(json.dumps({"ok": False, "error": "JSON object required"}),
+                            status=400, content_type="application/json")
+        if "name" in payload and "version" not in payload and "route" not in payload:
+            path = _route_file(str(payload.get("name") or ""))
+            if path is None or not path.is_file():
+                return Response(json.dumps({"ok": False, "reason": "route not found"}),
+                                status=404, content_type="application/json")
+            target = path
+        elif isinstance(payload.get("route"), dict):
+            target = payload["route"]
+        else:
+            target = payload
+        return _route_post(lambda: controller.start_route_mission(target))
+
+    @app.route("/api/route/pause", methods=["POST"])
+    @local_peer_required
+    def api_route_pause():
+        payload = request.get_json(silent=True)
+        reason = "operator_pause"
+        if isinstance(payload, dict) and payload.get("reason"):
+            reason = str(payload["reason"])
+        return _route_post(lambda: controller.pause_route_mission(reason), refuse_on_estop=False)
+
+    @app.route("/api/route/resume", methods=["POST"])
+    @local_peer_required
+    def api_route_resume():
+        return _route_post(lambda: controller.resume_route_mission())
+
+    @app.route("/api/route/stop", methods=["POST"])
+    @local_peer_required
+    def api_route_stop():
+        return _route_post(lambda: controller.stop_route_mission(), refuse_on_estop=False)
 
     @app.route("/api/follow_me/reset_counter", methods=["POST"])
     def api_follow_me_reset_counter():
