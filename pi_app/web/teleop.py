@@ -7,7 +7,10 @@ wifi drop, the robot stops. The whole point of this module is that stopping is
 enforced by the **server**, in a dedicated watchdog loop, NOT by anything the
 phone or the WebSocket handler does. A dead WS handler thread, a slept phone, a
 dropped wifi link, a crashed browser tab — all converge on the same code path:
-no fresh heartbeat → motor neutral → teleop session disarmed.
+no fresh heartbeat → motor neutral immediately. A gap under a few seconds
+pauses the session (link hold) until the stick is explicitly neutral again;
+a link that stays dead, a disconnect, an e-stop, or an explicit disarm
+fully disarms it.
 
 Architecture / how this slots UNDER existing RC authority
 ---------------------------------------------------------
@@ -40,11 +43,14 @@ file channel:
     handlers only mutate session state (last heartbeat, intent, seq). If the
     handler thread dies, the watchdog still runs and trips the deadman.
 
-Defense in depth on a deadman trip:
+Defense in depth on a deadman trip (500 ms) and on a full disarm:
   1. Belt: the watchdog writes NEUTRAL bytes to the override file immediately.
   2. Suspenders: it then stops writing, so the file goes stale and the main loop
      drops ``bt_override`` to ``None`` within 600 ms → RC regains authority.
-Both independently bring the robot to a stop.
+Both independently bring the robot to a stop. A transient gap (link hold)
+does the same neutral-then-quiet stop but keeps the session armed-paused so
+a fresh heartbeat plus an explicit neutral stick can resume. It never writes
+a drive command on a stale heartbeat.
 
 The core ``TeleopSession`` has **no Flask dependency** so it is unit-testable with
 a mock motor sink and an injected clock. The Flask/WebSocket layer below is a
@@ -78,7 +84,12 @@ DEFAULT_SPEED_LEVEL = "slow"
 # Outdoor Wi-Fi at the red gate (2026-12-13) delivered 100 ms heartbeats
 # 256-309 ms late; 250 ms tripped on that jitter. 500 ms absorbs a 310 ms
 # gap and still trips a 520 ms gap.
-DEADMAN_TIMEOUT_S = 0.50   # >500 ms without a heartbeat while armed -> trip
+DEADMAN_TIMEOUT_S = 0.50   # >500 ms without a heartbeat while armed -> neutral now
+# Outdoor Wi-Fi (Pixel, 2026-12-13) drops packets for well under a second.
+# Hold the session armed-but-neutral across those blips. A link that stays
+# dead this long is a real loss: full disarm, press-and-hold ARM to come back.
+DEADMAN_DISARM_TIMEOUT_S = 5.0
+STICK_NEUTRAL_EPS = 1e-6   # stick must be explicitly released, not "almost"
 STALE_COMMAND_S = 0.30     # drive commands older than this (by client clock) dropped
 ARM_HOLD_MIN_MS = 500      # UI press-and-hold floor before an arm message is honored
 WATCHDOG_HZ = 50.0         # watchdog tick rate (20 ms) — comfortably tighter than 500 ms
@@ -109,6 +120,7 @@ class TeleopSession:
         rc_state_provider: Optional[Callable[[], Optional[Tuple[bool, bool]]]] = None,
         now_fn: Callable[[], float] = time.monotonic,
         deadman_timeout_s: float = DEADMAN_TIMEOUT_S,
+        deadman_disarm_timeout_s: float = DEADMAN_DISARM_TIMEOUT_S,
         hb_gap_log_s: float = HB_GAP_LOG_S,
         stale_command_s: float = STALE_COMMAND_S,
         arm_hold_min_ms: int = ARM_HOLD_MIN_MS,
@@ -121,6 +133,7 @@ class TeleopSession:
         self._rc_state_provider = rc_state_provider
         self._now = now_fn
         self._deadman_s = float(deadman_timeout_s)
+        self._deadman_disarm_s = float(deadman_disarm_timeout_s)
         self._stale_s = float(stale_command_s)
         self._arm_hold_min_ms = int(arm_hold_min_ms)
         self._require_rc_arm = bool(require_rc_arm)
@@ -130,6 +143,10 @@ class TeleopSession:
         # ---- session state ----
         self.armed: bool = False
         self.estop_latched: bool = False
+        # Armed-paused after a short heartbeat gap: motors stay neutral until
+        # a fresh heartbeat AND an explicit (0, 0) stick. Not a full disarm.
+        self.link_hold: bool = False
+        self._link_hold_fresh: bool = False  # heartbeat arrived while held
         self.speed_level: str = DEFAULT_SPEED_LEVEL
         self.tripped_reason: Optional[str] = None
         self._last_hb: float = 0.0          # monotonic of last heartbeat/accepted drive
@@ -142,7 +159,8 @@ class TeleopSession:
         # Exactly one client may hold the session armed. The client that completes
         # the arm ceremony becomes the driver; arm/drive from any other client is
         # refused. e-stop is accepted from ANY client (never lock out a stop). The
-        # lock is released on driver disconnect, deadman trip, disarm, or e-stop.
+        # lock is released on driver disconnect, full deadman disarm, disarm,
+        # or e-stop. A transient link hold keeps the same driver.
         # A None driver id means "no one holds the lock" (bench/single-client).
         self._driver_id: Optional[str] = None
         # ---- e-stop physical re-arm gate (DEFECT-4) ----
@@ -200,7 +218,15 @@ class TeleopSession:
                 if rc is None or not rc[0] or rc[1]:
                     return False, "rc_not_armed"
             self.armed = True
-            self.tripped_reason = None
+            # Press-and-hold while only paused must not skip the neutral-stick
+            # gate (that would lurch). A real arm follows a full disarm, which
+            # has already cleared link_hold.
+            if self.link_hold:
+                self.tripped_reason = "link_hold"
+            else:
+                self.link_hold = False
+                self._link_hold_fresh = False
+                self.tripped_reason = None
             self._last_hb = now          # grace: first watchdog tick won't trip
             self._last_seq = -1
             self._max_client_ts = float("-inf")
@@ -212,11 +238,7 @@ class TeleopSession:
 
     def disarm(self, reason: str = "user", *, client_id: Optional[str] = None) -> None:
         with self._lock:
-            self.armed = False
-            self.tripped_reason = reason
-            self._intent = (0.0, 0.0)
-            self._driver_id = None      # release the single-driver lock
-            self._stop_motor_if_driving()
+            self._full_disarm(reason)
 
     # -- e-stop (latched) ---------------------------------------------------
 
@@ -230,15 +252,11 @@ class TeleopSession:
         """
         with self._lock:
             self.estop_latched = True
-            self.armed = False
-            self.tripped_reason = "estop"
-            self._intent = (0.0, 0.0)
-            self._driver_id = None      # release the single-driver lock
             # Reset the physical re-arm tracking: a clear now requires a fresh
             # RC ch3 cycle (False then True) observed AFTER this e-stop.
             self._rc_saw_disarm_since_estop = False
             self._rc_rearm_since_estop = False
-            self._stop_motor_if_driving()
+            self._full_disarm("estop")
 
     def clear_estop(self) -> Tuple[bool, str]:
         """Dismiss the latched e-stop. Does NOT re-arm — arm() must be called.
@@ -268,8 +286,10 @@ class TeleopSession:
                   now: Optional[float] = None) -> None:
         """Liveness ping. Refreshes the deadman only while armed.
 
-        After a trip the session is disarmed; heartbeats keep arriving but do
-        NOT re-arm — re-arm requires an explicit ``arm`` message.
+        After a full disarm, heartbeats keep arriving but do NOT re-arm —
+        re-arm requires an explicit ``arm`` message. During link hold a
+        heartbeat marks the link fresh again; it does not by itself allow
+        drive commands. The stick must also be seen at neutral.
 
         Driver lock (DEFECT-1): only the driver's heartbeat refreshes the
         deadman; a non-driver heartbeat must not keep someone else's armed
@@ -285,6 +305,8 @@ class TeleopSession:
                 return
             if self.armed and not self.estop_latched:
                 self._last_hb = now
+                if self.link_hold:
+                    self._link_hold_fresh = True
 
     def drive(self, *, left_f: float, right_f: float, seq: Optional[int] = None,
               client_ts: Optional[float] = None, client_id: Optional[str] = None,
@@ -295,7 +317,11 @@ class TeleopSession:
         the last accepted seq is dropped (out-of-order). A command whose
         ``client_ts`` is older than the newest seen client timestamp by more than
         ``stale_command_s`` is dropped (stale). Commands are ignored entirely
-        while e-stopped or not armed.
+        while e-stopped or not armed. During link hold a non-neutral stick is
+        refused (``ignored_link_hold``) and does not change the stored intent.
+        Resume takes a heartbeat that arrived while held, then a stick at
+        (0, 0). Either message refreshes the deadman so a live link with the
+        stick still over does not become a 5 s full disarm.
 
         Driver lock (DEFECT-1): a ``drive`` from a client that is not the current
         driver is refused with ``"not_driver"``.
@@ -328,16 +354,28 @@ class TeleopSession:
             if not self.armed:
                 return "ignored_disarmed"
 
-            # Accept: advance guards, refresh deadman, store intent.
+            # Accept the packet (it is fresh). Link hold may still refuse to
+            # store a non-neutral intent. Advance seq either way so a rejected
+            # forward command cannot replay after resume and lurch.
+            lf = max(-1.0, min(1.0, float(left_f)))
+            rf = max(-1.0, min(1.0, float(right_f)))
             if seq is not None:
                 self._last_seq = seq
             if client_ts is not None:
                 self._max_client_ts = max(self._max_client_ts, client_ts)
-            self._intent = (
-                max(-1.0, min(1.0, float(left_f))),
-                max(-1.0, min(1.0, float(right_f))),
-            )
             self._last_hb = now
+
+            if self.link_hold:
+                if self._link_hold_fresh and self._stick_is_neutral(lf, rf):
+                    self.link_hold = False
+                    self._link_hold_fresh = False
+                    if self.tripped_reason == "link_hold":
+                        self.tripped_reason = None
+                    self._intent = (lf, rf)
+                    return "accepted"
+                return "ignored_link_hold"
+
+            self._intent = (lf, rf)
             return "accepted"
 
     def set_speed(self, level: str) -> bool:
@@ -370,12 +408,10 @@ class TeleopSession:
         with self._lock:
             self._arrivals.pop(client_id, None)   # gap log: the connection is gone
             if client_id is not None and self._driver_id == client_id:
-                self._driver_id = None
-                if self.armed:
-                    self.armed = False
-                    self.tripped_reason = "driver_left"
-                    self._intent = (0.0, 0.0)
-                    self._stop_motor_if_driving()
+                if self.armed or self.link_hold:
+                    self._full_disarm("driver_left")
+                else:
+                    self._driver_id = None
 
     def notify_rc_state(self, rc_armed: bool, rc_estop: bool) -> None:
         """RC authority hook. If RC is not armed or RC e-stop is active, force the
@@ -387,11 +423,9 @@ class TeleopSession:
             # Track the ch3 re-arm cycle for the e-stop physical-clear gate.
             self._observe_rc_rearm_edge(rc_armed)
             if (not rc_armed) or rc_estop:
-                if self.armed:
-                    self.armed = False
-                    self.tripped_reason = "rc_override"
-                    self._intent = (0.0, 0.0)
-                    self._driver_id = None      # release the single-driver lock
+                if self.armed or self.link_hold:
+                    self._full_disarm("rc_override")
+                else:
                     self._stop_motor_if_driving()
 
     # -- the watchdog: server-side enforcement -----------------------------
@@ -403,8 +437,10 @@ class TeleopSession:
           1. RC override   — RC disarm / RC e-stop forces session disarm.
           2. Latched e-stop — UI big-red-button.
           3. Disarmed       — nothing to enforce; ensure a stop was emitted.
-          4. Deadman        — armed but heartbeat older than 500 ms → trip.
-          5. Driving        — armed + fresh → write the capped intent.
+          4. Dead link      — no heartbeat for >5 s → full disarm.
+          5. Link hold      — heartbeat older than 500 ms, or already paused
+                              → neutral only. Never drive on a stale heartbeat.
+          6. Driving        — armed + fresh + not held → write the capped intent.
 
         Returns a short status for logging/telemetry. The watchdog thread calls
         this ~50 Hz; tests call it directly with a controlled ``now``.
@@ -419,11 +455,10 @@ class TeleopSession:
                 # Track the ch3 re-arm cycle for the e-stop physical-clear gate.
                 self._observe_rc_rearm_edge(rc_armed)
                 if (not rc_armed) or rc_estop:
-                    if self.armed:
-                        self.armed = False
-                        self.tripped_reason = "rc_override"
-                        self._driver_id = None  # release the single-driver lock
-                    self._stop_motor_if_driving()
+                    if self.armed or self.link_hold:
+                        self._full_disarm("rc_override")
+                    else:
+                        self._stop_motor_if_driving()
                     return "rc_override"
 
             # 2. Latched e-stop.
@@ -437,23 +472,29 @@ class TeleopSession:
                 self._stop_motor_if_driving()
                 return "idle"
 
-            # 4. Deadman: armed but no fresh heartbeat.
-            if (now - self._last_hb) > self._deadman_s:
-                self.armed = False
-                self.tripped_reason = "deadman"
-                self._driver_id = None      # release the single-driver lock
-                self._stop_motor_if_driving()
+            # 4-5. Deadman. Strict 500 ms: neutral immediately, never drive on
+            # a stale heartbeat. A still-dead link past the disarm window is a
+            # full disarm (press-and-hold ARM). Shorter gaps pause in link hold.
+            age = now - self._last_hb
+            if age > self._deadman_disarm_s:
+                self._full_disarm("deadman")
                 # WARNING, not INFO: the app installs no logging handler, and a
                 # deadman trip is a safety event the operator sees as a
                 # mysterious lock (2026-09-19: a backgrounded phone tab).
                 logger.warning(
                     "teleop deadman tripped: %.0f ms since last heartbeat "
-                    "(timeout %.0f ms); session disarmed, press-and-hold ARM required",
-                    (now - self._last_hb) * 1000.0, self._deadman_s * 1000.0,
+                    "(timeout %.0f ms, disarm %.0f ms); session disarmed, "
+                    "press-and-hold ARM required",
+                    age * 1000.0, self._deadman_s * 1000.0,
+                    self._deadman_disarm_s * 1000.0,
                 )
                 return "deadman_trip"
 
-            # 5. Armed + fresh: drive the capped intent.
+            if self.link_hold or age > self._deadman_s:
+                self._enter_link_hold(age)
+                return "deadman_paused"
+
+            # 6. Armed + fresh + not held: drive the capped intent.
             cap = self._caps.get(self.speed_level, self._caps[DEFAULT_SPEED_LEVEL])
             lf, rf = self._intent
             left_byte, right_byte = floats_to_bytes(lf * cap, rf * cap)
@@ -471,8 +512,11 @@ class TeleopSession:
                 target=self._watchdog_loop, name="TeleopWatchdog", daemon=True
             )
             self._wd_thread.start()
-            logger.info("Teleop watchdog started (deadman=%dms, %.0f Hz)",
-                        int(self._deadman_s * 1000), WATCHDOG_HZ)
+            logger.info(
+                "Teleop watchdog started (deadman=%dms, disarm=%dms, %.0f Hz)",
+                int(self._deadman_s * 1000), int(self._deadman_disarm_s * 1000),
+                WATCHDOG_HZ,
+            )
 
     def stop_watchdog(self) -> None:
         self._wd_stop.set()
@@ -511,7 +555,9 @@ class TeleopSession:
                 "speed_level": self.speed_level,
                 "speed_cap": self._caps.get(self.speed_level),
                 "tripped_reason": self.tripped_reason,
+                "link_hold": self.link_hold,
                 "deadman_ms": int(self._deadman_s * 1000),
+                "deadman_disarm_ms": int(self._deadman_disarm_s * 1000),
                 "heartbeat_age_ms": hb_age_ms,
                 "rc_state": rc,
                 "echo_ts": self._last_echo_ts,
@@ -592,6 +638,47 @@ class TeleopSession:
         except Exception:
             self._gap_log_broken = True
             logger.exception("teleop heartbeat gap log failed; it is off until restart")
+
+    def _stick_is_neutral(self, left_f: float, right_f: float) -> bool:
+        """True only for an explicit release. Anything off (0, 0) is a command."""
+        return (abs(left_f) <= STICK_NEUTRAL_EPS
+                and abs(right_f) <= STICK_NEUTRAL_EPS)
+
+    def _enter_link_hold(self, age_s: float) -> None:
+        """Neutral now. Keep the driver. Forget the pre-stall stick.
+
+        Must run holding ``self._lock``. Logs once, on the transition.
+        """
+        first = not self.link_hold
+        self.link_hold = True
+        self._intent = (0.0, 0.0)
+        self.tripped_reason = "link_hold"
+        # A heartbeat only counts once the link is back. Clearing this on every
+        # still-stale tick drops a heartbeat that arrived before this gap.
+        if first or age_s > self._deadman_s:
+            self._link_hold_fresh = False
+        if first:
+            logger.warning(
+                "teleop link hold: %.0f ms since last heartbeat "
+                "(deadman %.0f ms); motors neutral, release stick to resume "
+                "(full disarm at %.0f ms)",
+                age_s * 1000.0, self._deadman_s * 1000.0,
+                self._deadman_disarm_s * 1000.0,
+            )
+        self._stop_motor_if_driving()
+
+    def _full_disarm(self, reason: str) -> None:
+        """Drop the armed session, including a link hold. Releases the driver.
+
+        Must run holding ``self._lock``.
+        """
+        self.armed = False
+        self.link_hold = False
+        self._link_hold_fresh = False
+        self.tripped_reason = reason
+        self._intent = (0.0, 0.0)
+        self._driver_id = None
+        self._stop_motor_if_driving()
 
     def _read_rc_state(self) -> Optional[Tuple[bool, bool]]:
         if self._rc_state_provider is None:
@@ -1106,9 +1193,10 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
             # Release the single-driver lock so the session does not stay armed
             # without an owner once this connection goes away (DEFECT-1). This
             # disarms via release_driver(); it does NOT replace the deadman — the
-            # watchdog still trips within 500 ms if heartbeats merely stop while a
-            # connection somehow lingers. We do not rely on this path to stop the
-            # robot; it only clears ownership.
+            # watchdog still neutrals within 500 ms if heartbeats merely stop
+            # while a connection somehow lingers, and fully disarms a link that
+            # stays dead. We do not rely on this path to stop the robot; it only
+            # clears ownership. A closed socket is a full disarm, not a link hold.
             try:
                 session.release_driver(client_id)
             except Exception:
@@ -1441,8 +1529,9 @@ button{cursor:pointer;font-family:inherit;}
 }
 .dot.live{background:var(--green);box-shadow:0 0 0 3px var(--green-lo);animation:hbp 1.2s ease-in-out infinite;}
 .dot.dead{background:var(--red);box-shadow:0 0 0 3px var(--red-lo);}
+.dot.warn{background:var(--amber);box-shadow:0 0 0 3px rgba(245,166,35,.25);}
 .lnk{font-size:10px;letter-spacing:.12em;color:var(--t2);transition:color .3s;}
-.lnk.live{color:var(--green);}.lnk.dead{color:var(--red);}
+.lnk.live{color:var(--green);}.lnk.dead{color:var(--red);}.lnk.warn{color:var(--amber);}
 /* CAM toggle lives in the HUD header (right side) */
 .cam-btn{
   border:1px solid var(--bd);border-radius:var(--r-chip);
@@ -1918,7 +2007,7 @@ function setGauge(el, v) {
   el.style.height = (mag * 50).toFixed(1) + '%';
 }
 function paintGauges() {
-  var live = !!lastSt.armed && !lastSt.estop_latched && connected;
+  var live = !!lastSt.armed && !lastSt.link_hold && !lastSt.estop_latched && connected;
   setGauge(gfillL, live ? leftV  : 0);
   setGauge(gfillR, live ? rightV : 0);
 }
@@ -1970,7 +2059,9 @@ function sendNeutral() {
 /* ---- drive loops — identical timing to tranche-1 minimal UI ---- */
 /* heartbeat 10 Hz */
 setInterval(function() { send({type:'hb', t: performance.now()}); }, 100);
-/* drive 15 Hz, only when session is armed */
+/* drive 15 Hz while armed, including link hold. The server drops a
+   non-neutral stick until a fresh heartbeat and an explicit (0, 0), so
+   releasing the stick is what resumes — the loop has to stay running. */
 function driveTick() {
   if (lastSt.armed) send({type:'drive', seq: seq++, t: performance.now(), left: leftV, right: rightV});
 }
@@ -2010,6 +2101,7 @@ function showOverlay(reason) {
   var subs   = {
     disconnected: 'Robot stopped · reconnecting…',
     deadman:      'Deadman tripped: the page was hidden or the connection paused. Press and hold ARM to resume.',
+    link_hold:    'LINK STALLED — release stick to resume',
     unauthorized: 'Bad or missing token — clear it and reload to re-enter',
   };
   document.getElementById('ov-title').textContent = titles[reason] || 'STOPPED';
@@ -2157,7 +2249,12 @@ function renderArm() {
   /* DEFECT-1: another client holds the single-driver lock. We are a spectator —
      arm/drive will be rejected server-side; reflect that and block the hold. */
   var lockedOut = (lastSt.has_driver && lastSt.is_driver === false);
-  if (lastSt.armed) {
+  if (lastSt.link_hold) {
+    armPending = false;
+    armEl.classList.add('armed');
+    armEl.textContent = lockedOut ? 'ANOTHER DRIVER ACTIVE' : 'LINK STALLED · TAP TO DISARM';
+    armEl.disabled = !!lockedOut;
+  } else if (lastSt.armed) {
     armPending = false;
     armEl.textContent = lockedOut ? 'ANOTHER DRIVER ACTIVE' : 'ARMED · TAP TO DISARM';
     armEl.disabled = !!lockedOut;
@@ -2271,9 +2368,11 @@ function renderAll() {
   rttEl.textContent = rtt != null ? 'RTT ' + rtt + ' ms' : 'RTT —';
   rttEl.className   = 'chip' + (rtt != null && rtt > 120 ? ' warn' : '');
 
-  /* arm badge */
+  /* arm badge — link hold is still armed, but the robot is not driving */
   var ac = document.getElementById('c-arm');
-  if (s.armed) {
+  if (s.link_hold) {
+    ac.textContent = 'LINK STALLED'; ac.className = 'chip warn';
+  } else if (s.armed) {
     ac.textContent = 'ARMED'; ac.className = 'chip ok';
   } else if (s.tripped_reason) {
     ac.textContent = s.tripped_reason.replace(/_/g,' ').toUpperCase();
@@ -2282,10 +2381,33 @@ function renderAll() {
     ac.textContent = 'DISARMED'; ac.className = 'chip';
   }
 
-  /* deadman copy next to the press-and-hold ARM control (not a full-screen lock) */
+  /* Link label: stall (amber) is not a socket drop (red) and not full disarm. */
+  if (connected) {
+    var dot = document.getElementById('dot');
+    var lnk = document.getElementById('lnklbl');
+    if (s.link_hold) {
+      dot.className = 'dot warn';
+      lnk.className = 'lnk warn';
+      lnk.textContent = 'LINK STALLED';
+    } else {
+      dot.className = 'dot live';
+      lnk.className = 'lnk live';
+      lnk.textContent = 'LINK UP';
+    }
+  }
+
+  /* Banner: transient stall vs full deadman disarm (press-and-hold ARM). */
   var dmBanner = document.getElementById('dm-banner');
   if (dmBanner) {
-    dmBanner.classList.toggle('hidden', !(!s.armed && s.tripped_reason === 'deadman'));
+    if (s.link_hold) {
+      dmBanner.textContent = 'LINK STALLED — release stick to resume';
+      dmBanner.classList.remove('hidden');
+    } else if (!s.armed && s.tripped_reason === 'deadman') {
+      dmBanner.textContent = 'Deadman tripped: the page was hidden or the connection paused. Press and hold ARM to resume.';
+      dmBanner.classList.remove('hidden');
+    } else {
+      dmBanner.classList.add('hidden');
+    }
   }
 
   /* battery */
@@ -2645,7 +2767,7 @@ connect();
     if (!g) return ['NO STATUS', 'warn'];
     var s = g.state, w = g.clear_width_m;
     if (g.warming) return ['STARTING', 'warn'];
-    if (s === 'ALIGNING' || s === 'COMMITTING') return [s, 'bad'];
+    if (s === 'SURVEY' || s === 'AIM' || s === 'COMMITTING') return [s, 'bad'];
     if (s === 'COMPLETE' || (s === 'IDLE' && g.last_result === 'COMPLETE')) return ['COMPLETE', 'ok'];
     if (s === 'ABORTED' || (s === 'IDLE' && g.last_result === 'ABORTED')) return ['ABORTED:' + (g.exit_reason || '?'), 'warn'];
     if (s === 'WATCHING_CLOSED' || s === 'WATCHING_OPEN' || s === 'CONFIRM_OPEN') {

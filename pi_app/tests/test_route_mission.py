@@ -172,7 +172,7 @@ class Rig:
             self.wp_completed = False
         elif action == ACTION_SEND_GATE_GO:
             if self.gate == "CONFIRM_OPEN":
-                self.gate = "ALIGNING"
+                self.gate = "SURVEY"
         elif action == ACTION_HOLD_AUTONOMOUS:
             # Stay autonomous with zero drive; never a hop to MANUAL.
             if self.mode == "MANUAL":
@@ -192,8 +192,8 @@ class Rig:
                 self.wp_completed = True
         nxt = {
             "WATCHING_CLOSED": "WATCHING_OPEN",
-            "WATCHING_OPEN": "ALIGNING",
-            "ALIGNING": "COMMITTING",
+            "WATCHING_OPEN": "SURVEY",
+            "SURVEY": "COMMITTING",
             "COMMITTING": "COMPLETE",
         }.get(self.gate)
         if nxt is not None:

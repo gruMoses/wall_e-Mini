@@ -825,7 +825,9 @@ def run() -> int:
                 try:
                     _gp_req = controller.gate_pass_reader_request()
                     if _gp_req[0] or _gp_reader_active:
-                        oak_reader.set_gate_pass_request(*_gp_req)
+                        oak_reader.set_gate_pass_request(
+                            *_gp_req, rail_lane=controller.gate_pass_rail_lane() if _gp_req[0] else None,
+                        )
                         _gp_reader_active = bool(_gp_req[0])
                 except Exception:
                     pass

@@ -90,11 +90,11 @@ def test_streaming_parser_all_sections(tmp_path):
     recs.append({"type": "event", "event": "torque_guard_shadow", "kind": "stall", "ts": t})
     recs.append({"type": "event", "event": "gate_pass", "from": "IDLE", "to": "WATCHING_CLOSED",
                  "exit_reason": None, "analysis": None, "ts": t})
-    recs.append({"type": "event", "event": "gate_pass", "from": "CONFIRM_OPEN", "to": "ALIGNING",
+    recs.append({"type": "event", "event": "gate_pass", "from": "CONFIRM_OPEN", "to": "SURVEY",
                  "exit_reason": None, "analysis": {"clear_width_m": 1.6}, "ts": t})
     recs.append({"type": "event", "event": "gate_pass", "from": "COMMITTING", "to": "ABORTED",
                  "exit_reason": "person", "analysis": {"clear_width_m": 1.3}, "ts": t})
-    recs.append(_tick(t, gate_pass={"state": "ALIGNING", "clear_width_m": 1.45, "exit_reason": None}))
+    recs.append(_tick(t, gate_pass={"state": "SURVEY", "clear_width_m": 1.45, "exit_reason": None}))
     p = _write(tmp_path / "arm_20261212_150000.log", recs, trailing='{"ts": 1, "truncated')
 
     r = dr.analyze_drive_log(p)

@@ -378,8 +378,7 @@ class Scenario:
 
 def scenarios() -> list[Scenario]:
     jog = gate_world(0.0, 1.8, z=3.0) + angled_leaf(0.9, 3.05, -0.1, 4.0) + angled_leaf(-2.5, 4.4, -0.3, 4.9)
-    tight = {"side_margin_m": 0.05, "min_clear_width_m": 1.05,
-             "handoff_max_offset_m": 0.02, "heading_abort_deg": 0.5}
+    tight = {"side_margin_m": 0.05, "min_clear_width_m": 1.05, "heading_abort_deg": 0.5}
     return [
         Scenario("straight", "1: straight open gate 1.8 m, centred, 3.0 m",
                  gate_world(0.0, 1.8, z=3.0), ("STRAIGHT_OK",), rollout=True, expect_rollout="cleared"),

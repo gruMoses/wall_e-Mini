@@ -370,8 +370,9 @@ def test_recheck_passes_on_the_clean_scene_and_blocks_on_an_obstacle():
 # Opt-in wiring: flag off is v1, flag on is report-only
 
 
-def _analysis(status: GateVerdict, center=0.0, gate_z=3.0) -> GateAnalysis:
+def _analysis(status: GateVerdict, center=0.0, gate_z=3.0, width=1.5) -> GateAnalysis:
     open_ = status is GateVerdict.OPEN
+    h = 0.5 * width
     return GateAnalysis(
         status=status,
         blocked_reason="ok" if open_ else "closed",
@@ -379,12 +380,12 @@ def _analysis(status: GateVerdict, center=0.0, gate_z=3.0) -> GateAnalysis:
         barrier_score=80,
         barrier_x_min_m=-2.0,
         barrier_x_max_m=2.0,
-        clear_width_m=1.5 if open_ else 0.0,
-        x_left_m=center - 0.75 if open_ else None,
-        x_right_m=center + 0.75 if open_ else None,
+        clear_width_m=width if open_ else 0.0,
+        x_left_m=center - h if open_ else None,
+        x_right_m=center + h if open_ else None,
         center_x_m=center if open_ else None,
         bearing_deg=math.degrees(math.atan2(center, gate_z)) if open_ else None,
-        free_runs=((center - 0.75, center + 0.75),) if open_ else (),
+        free_runs=((center - h, center + h),) if open_ else (),
         look_ahead_z_m=gate_z + 2.0,
         lane_valid_frac=1.0 if open_ else 0.0,
         column_free=np.ones(120, dtype=bool),
@@ -413,8 +414,8 @@ def _input(now: float, rng: np.random.RandomState, reposition) -> GatePassInput:
 
 
 def _scripted(cfg: GatePassConfig, plan) -> list:
-    """ALREADY_OPEN -> GO -> ALIGNING -> COMMITTING -> COMPLETE, closed loop
-    on the gate distance."""
+    """ALREADY_OPEN -> GO -> SURVEY (parked) -> COMMITTING -> COMPLETE,
+    closed loop on the gate distance."""
     ctl = GatePassController(cfg)
     rng = np.random.RandomState(3)
     outs = []
@@ -425,16 +426,16 @@ def _scripted(cfg: GatePassConfig, plan) -> list:
             req = GatePassRequest.ALREADY_OPEN
         elif i == 40:
             req = GatePassRequest.GO
-        driving = ctl.state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+        driving = ctl.state is GatePassState.COMMITTING
         inp = replace(
             _input(t, rng, plan),
             request=req, armed=True, sticks_neutral=True, phone_estop=False, vision_fresh=True,
             heading_deg=0.0, yaw_rate_dps=0.0,
             left_mps=0.39 if driving else 0.0, right_mps=0.39 if driving else 0.0,
-            analysis=_analysis(GateVerdict.OPEN, center=0.0, gate_z=max(0.4, gate_z)),
+            analysis=_analysis(GateVerdict.OPEN, center=0.0, gate_z=max(0.4, gate_z), width=2.6),
         )
         outs.append(ctl.update(inp))
-        if ctl.state in (GatePassState.ALIGNING, GatePassState.COMMITTING):
+        if ctl.state is GatePassState.COMMITTING:
             gate_z -= 0.39 * 0.067
         t += 0.067
     return outs
@@ -463,7 +464,7 @@ def test_flag_off_is_v1_exactly():
     a = _run(base, with_plan=False)
     b = _run(base, with_plan=True)
     states = {o.state for o in a}
-    for st in (GatePassState.ALIGNING, GatePassState.COMMITTING, GatePassState.COMPLETE,
+    for st in (GatePassState.SURVEY, GatePassState.COMMITTING, GatePassState.COMPLETE,
                GatePassState.WATCHING_CLOSED, GatePassState.ABORTED):
         assert st in states, st
     for oa, ob in zip(a, b):
@@ -490,7 +491,11 @@ def test_v1_status_keys_unchanged():
           "lane_valid_frac", "exit_reason", "seen_closed", "open_and_clear"}
     # 2026-12-13: refusal in words and the RGB rail count (test_gate_pass_rails).
     reasons = {"refused_detail", "go_block", "rail_count"}
-    assert set(out.status) == v1 | reasons | {"reposition_verdict", "reposition_reason", "reposition_lateral_m"}
+    # SURVEY -> AIM -> COMMIT (2026-12-13).
+    survey = {"exit_detail", "survey_frames", "resurveys", "survey_width_m", "survey_gate_z_m",
+              "survey_bearing_deg", "survey_side_margin_m"}
+    assert set(out.status) == v1 | reasons | survey | {"reposition_verdict", "reposition_reason",
+                                                        "reposition_lateral_m"}
 
 
 # --------------------------------------------------------------------------
@@ -502,7 +507,8 @@ def test_app_config_matches_module_reposition_defaults():
     for name in REPOSITION_FIELDS:
         assert getattr(app_config.gate_pass, name) == getattr(mod, name), name
     assert app_config.gate_pass.reposition_enabled is False
-    assert gate_pass_config_from(app_config.gate_pass) == mod
+    # Only require_rgb_in_survey differs (True live, False module default).
+    assert gate_pass_config_from(app_config.gate_pass) == replace(mod, require_rgb_in_survey=True)
     names = {f.name for f in fields(GatePassConfig)}
     assert set(REPOSITION_FIELDS) <= names
 

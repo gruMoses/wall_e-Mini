@@ -2052,9 +2052,17 @@ class GatePassConfig:
     # Robot width 33.375 in = 0.848 m. Gate pass only:
     # ObstacleAvoidanceConfig.robot_width_m (corridor) stays 0.82.
     robot_width_m: float = 0.85
-    # Heading abort in COMMITTING. 2.5 deg keeps the lateral drift (0.186 m)
-    # inside the 0.200 m half-clearance of a 1.25 m lane; 3.0 does not.
+    # Heading abort in COMMITTING. With the 3.0 deg aim deadband it sets the
+    # drift budget the parked survey checks the lane width against.
     heading_abort_deg: float = 2.5
+    # The parked SURVEY fails closed without an RGB frame for the cross-gap
+    # rail check (Grok Build review, 2026-12-13). The module default is
+    # False so depth-only unit tests run; live it is True.
+    require_rgb_in_survey: bool = True
+    # Record every gate pass from WATCH / ALREADY OPEN until 5 s after it
+    # ends (logs/gate_recordings/*_auto_gate_pass). Read-only taps; skipped
+    # while a manual recording runs or below 1 GB free.
+    auto_record: bool = True
     # Local ground-plane pose: False uses the chassis-parallel camera frame
     # (0, 1, 0), which stays aligned with sloped farm ground (2026-12-13: on
     # the 1.87 deg sloped gate approach, horizontal gravity pose dropped

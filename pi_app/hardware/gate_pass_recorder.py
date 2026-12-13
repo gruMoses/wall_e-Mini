@@ -546,3 +546,129 @@ class GatePassRecorder:
         except Exception as e:
             self._last_error = f"meta.json write failed: {e}"
             logger.exception("Gate recorder: meta.json write failed")
+
+
+AUTO_LABEL = "auto_gate_pass"
+AUTO_TAIL_S = 5.0
+AUTO_POLL_HZ = 5.0
+
+
+class GatePassAutoRecorder:
+    """Records every gate pass with a ``GatePassRecorder``, hands off.
+
+    Starts a recording (label ``auto_gate_pass``) when the gate-pass status
+    leaves IDLE (a start warming up, WATCH or ALREADY OPEN) and stops it
+    ``tail_s`` after the pass is back to IDLE (COMPLETE / ABORTED included).
+    A pass that starts again inside the tail keeps the same recording.
+
+    Read-only: it calls ``status_fn`` (``Controller.get_gate_pass_status``)
+    and the recorder's start / stop / status, nothing else; no motor, mode,
+    arm or safety call. Its own daemon thread at ``poll_hz``, so the
+    recorder's disk check, git lookup and stop join never touch the control
+    loop. A manual recording already running is left alone (no start, no
+    stop). The recorder's low-disk guard refuses a start; that is logged
+    once per pass and the pass runs unrecorded.
+    """
+
+    def __init__(
+        self,
+        recorder: GatePassRecorder,
+        status_fn: Callable[[], Optional[dict]],
+        *,
+        label: str = AUTO_LABEL,
+        tail_s: float = AUTO_TAIL_S,
+        max_duration_s: float = MAX_DURATION_LIMIT_S,
+        poll_hz: float = AUTO_POLL_HZ,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._rec = recorder
+        self._status_fn = status_fn
+        self._label = label
+        self._tail_s = float(tail_s)
+        self._max_s = float(max_duration_s)
+        self._period = 1.0 / max(0.5, float(poll_hz))
+        self._clock = clock
+        self._owned_session: Optional[str] = None
+        self._idle_since: Optional[float] = None
+        self._was_active = False
+        self._start_failed = False
+        self._thread: Optional[threading.Thread] = None
+        self._stop_evt = threading.Event()
+        self.last_error: Optional[str] = None
+
+    @staticmethod
+    def pass_active(status: Optional[dict]) -> bool:
+        if not isinstance(status, dict):
+            return False
+        state = status.get("state")
+        return bool(status.get("warming")) or state not in (None, "IDLE")
+
+    @property
+    def owned_session(self) -> Optional[str]:
+        return self._owned_session
+
+    def _recording(self) -> bool:
+        try:
+            return bool(self._rec.get_status().get("recording"))
+        except Exception:
+            return False
+
+    def tick(self) -> None:
+        """One poll. Never raises."""
+        try:
+            status = self._status_fn()
+        except Exception:
+            status = None
+        active = self.pass_active(status)
+        now = self._clock()
+        if self._owned_session is not None and not self._recording():
+            # Ended on its own (max duration) or stopped elsewhere.
+            self._owned_session = None
+            self._idle_since = None
+        if active:
+            self._idle_since = None
+            if not self._was_active:
+                self._start_failed = False
+            if self._owned_session is None and not self._start_failed and not self._was_active:
+                if self._recording():
+                    logger.info("Gate auto-record: a manual recording is running; not starting")
+                else:
+                    ok, msg = self._rec.start(self._label, self._max_s)
+                    if ok:
+                        self._owned_session = msg
+                        logger.info("Gate auto-record: started %s", msg)
+                    else:
+                        self._start_failed = True
+                        self.last_error = msg
+                        logger.warning("Gate auto-record: not recording this pass (%s)", msg)
+        elif self._owned_session is not None:
+            if self._idle_since is None:
+                self._idle_since = now
+            elif now - self._idle_since >= self._tail_s:
+                session = self._owned_session
+                self._owned_session = None
+                self._idle_since = None
+                try:
+                    self._rec.stop()
+                except Exception as e:
+                    self.last_error = f"stop failed: {e}"
+                    logger.exception("Gate auto-record: stop failed")
+                logger.info("Gate auto-record: stopped %s", session)
+        self._was_active = active
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_evt = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="gate-auto-record", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_evt.set()
+        t = self._thread
+        if t is not None:
+            t.join(timeout=timeout)
+
+    def _run(self) -> None:
+        while not self._stop_evt.wait(self._period):
+            self.tick()

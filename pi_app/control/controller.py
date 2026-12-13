@@ -456,12 +456,17 @@ class Controller:
         # The state machine runs on the control thread only. The web thread
         # queues operator requests (_gate_pass_pending, under
         # _gate_pass_lock) and reads _gate_pass_status. Mode GATE_PASS is
-        # ALIGNING / COMMITTING only; the watch states stay MANUAL with the
-        # command held at neutral. Idle (IDLE, nothing queued) skips the
+        # SURVEY / AIM / COMMITTING only; the watch states stay MANUAL with
+        # the command held at neutral. Idle (IDLE, nothing queued) skips the
         # update entirely.
         _gp_app_cfg = getattr(config, "gate_pass", None)
         self._gate_pass_enabled = bool(getattr(_gp_app_cfg, "enabled", False))
-        self._gate_pass_cfg = gate_pass_config_from(_gp_app_cfg)
+        # The live survey needs RGB for the rail check (fails closed without
+        # it) unless the app config says otherwise in words.
+        self._gate_pass_cfg = dataclass_replace(
+            gate_pass_config_from(_gp_app_cfg),
+            require_rgb_in_survey=bool(getattr(_gp_app_cfg, "require_rgb_in_survey", True)),
+        )
         self._gate_pass = GatePassController(self._gate_pass_cfg)
         self._gate_pass_deadband = int(getattr(_gp_app_cfg, "motor_deadband_byte", 12))
         self._gate_pass_lock = threading.Lock()
@@ -1943,10 +1948,16 @@ class Controller:
             and self._route_request is RouteMissionRequest.START
         )
 
+    def gate_pass_rail_lane(self) -> Optional[tuple[float, float, float]]:
+        """The frozen surveyed lane for the COMMITTING rail check
+        (OakDepthReader.set_gate_pass_request rail_lane, main.py)."""
+        return self._gate_pass.commit_rail_lane
+
     def gate_pass_reader_request(self) -> tuple[bool, Optional[float], Optional[float]]:
         """(active, search_hint_m, committed_distance_m) for
         OakDepthReader.set_gate_pass_request, written every tick by main.py.
-        Active while a start warms up, a watch runs or the robot drives."""
+        Active while a start warms up, a watch runs or the pass owns the
+        motors (SURVEY, AIM, COMMITTING)."""
         gp = self._gate_pass
         active = (
             self._gate_pass_start_req is not None
@@ -2086,6 +2097,21 @@ class Controller:
             return None, float("inf"), False, None
         return heading, age, valid, yaw_rate
 
+    def _gate_pass_commanded_mps(self) -> float:
+        """Forward speed the slew limiter commanded last tick, in m/s at the
+        creep scale (creep_v_cmd bytes = commit_speed_mps). The COMMITTING
+        stall timer starts when this crosses stall_speed_mps."""
+        cfg = self._gate_pass_cfg
+        creep_l, creep_r = mix_to_bytes(
+            cfg.creep_v_cmd, 0.0, deadband_byte=self._gate_pass_deadband,
+            neutral=CENTER_OUTPUT_VALUE, half_range=127,
+        )
+        full = 0.5 * (creep_l + creep_r) - CENTER_OUTPUT_VALUE
+        if full <= 0:
+            return 0.0
+        cur = 0.5 * (int(self._slew_last_left) + int(self._slew_last_right)) - CENTER_OUTPUT_VALUE
+        return max(0.0, cfg.commit_speed_mps * cur / full)
+
     def _run_gate_pass(
         self,
         telemetry: dict,
@@ -2212,7 +2238,7 @@ class Controller:
             left_mps=left_mps,
             right_mps=right_mps,
             wheel_age_s=wheel_age,
-            commanded_mps=0.0,
+            commanded_mps=self._gate_pass_commanded_mps(),
             corridor_distance_m=corridor,
             in_calibration=bool(self._calibration_mode),
             # Report-only planner verdict (None unless reposition_enabled).
@@ -2238,7 +2264,7 @@ class Controller:
             if (self._slew_last_left == CENTER_OUTPUT_VALUE
                     and self._slew_last_right == CENTER_OUTPUT_VALUE):
                 self._hold_slew_at_neutral(mono_now)
-            _logger.warning("GATE_PASS started: lane %.2f m, centre %+.2f m, gate %.2f m",
+            _logger.warning("GATE_PASS survey started: lane %.2f m, centre %+.2f m, gate %.2f m",
                             float(out.status.get("clear_width_m") or 0.0),
                             float(out.status.get("center_x_m") or 0.0),
                             float(out.status.get("gate_z_m") or 0.0))
@@ -2261,7 +2287,8 @@ class Controller:
             if out.exit_reason != "complete":
                 self._hold_slew_at_neutral(mono_now)
             telemetry["gate_pass_exit_reason"] = out.exit_reason
-            _logger.warning("GATE_PASS ended: %s; the sticks have control", out.exit_reason)
+            _logger.warning("GATE_PASS ended: %s%s; the sticks have control", out.exit_reason,
+                            f" ({out.status.get('exit_detail')})" if out.status.get("exit_detail") else "")
         elif out.drive and self._mode != "GATE_PASS":
             # Unreachable (other_mode_requested aborts it); fail closed.
             gp.force_abort("mode_change")
@@ -2328,43 +2355,32 @@ class Controller:
         return out
 
     def _gate_pass_imu_correction(self, out: Optional[GatePassOutput], mono_now: float) -> Optional[float]:
-        """IMU heading hold for GATE_PASS: active during ALIGNING creep
-        (tracks smoothed gate bearing via ImuSteeringCompensator, avoiding
-        undamped deadband bang-bang) and COMMITTING (latched once at handoff,
-        integral cleared, never re-captured). Inactive during ALIGNING pivots
-        where target_heading_deg is None."""
+        """IMU heading hold for GATE_PASS: COMMITTING only, while it drives
+        forward (target latched once at the capture, integral cleared, never
+        re-captured). SURVEY (parked), AIM (raw in-place pivot), the capture
+        wait and a quality hold get no correction: target_heading_deg None."""
         imu = self._imu_compensator
         if (
             imu is None
             or out is None
-            or out.state not in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+            or out.state is not GatePassState.COMMITTING
             or out.target_heading_deg is None
         ):
             # Keep the IMU dt short so the next active tick is not a long-dt PID step.
             self._last_imu_update = mono_now
-            if out is None or out.state not in (GatePassState.ALIGNING, GatePassState.COMMITTING):
+            if out is None or out.state is not GatePassState.COMMITTING:
                 self._gate_pass_heading_target_set = None
                 self._gate_pass_heading_target_state = None
             return None
         target = float(out.target_heading_deg)
-        if out.state is GatePassState.COMMITTING:
-            if (
-                self._gate_pass_heading_target_state is not GatePassState.COMMITTING
-                or self._gate_pass_heading_target_set != target
-            ):
-                imu.set_target_heading(target, reset_integral_jump_deg=0.0)
-                self._gate_pass_heading_target_set = target
-                self._gate_pass_heading_target_state = GatePassState.COMMITTING
-                self._last_imu_update = mono_now - self._imu_update_interval
-        else:
-            if self._gate_pass_heading_target_state is not GatePassState.ALIGNING:
-                imu.set_target_heading(target, reset_integral_jump_deg=0.0)
-                self._gate_pass_heading_target_set = target
-                self._gate_pass_heading_target_state = GatePassState.ALIGNING
-                self._last_imu_update = mono_now - self._imu_update_interval
-            elif self._gate_pass_heading_target_set != target:
-                imu.set_target_heading(target, reset_integral_jump_deg=15.0)
-                self._gate_pass_heading_target_set = target
+        if (
+            self._gate_pass_heading_target_state is not GatePassState.COMMITTING
+            or self._gate_pass_heading_target_set != target
+        ):
+            imu.set_target_heading(target, reset_integral_jump_deg=0.0)
+            self._gate_pass_heading_target_set = target
+            self._gate_pass_heading_target_state = GatePassState.COMMITTING
+            self._last_imu_update = mono_now - self._imu_update_interval
         return self._apply_imu_compensation(0.0, mono_now)
 
     @staticmethod
@@ -4066,7 +4082,7 @@ class Controller:
             right = autonomy_cmd.right_byte
             steering_input = autonomy_cmd.steering_input
         elif self._mode == "GATE_PASS":
-            # ALIGNING / COMMITTING. Phone override bytes are ignored here
+            # SURVEY / AIM / COMMITTING. Phone override bytes are ignored here
             # (a non-neutral phone command ended the pass above: "stick").
             if gp_out is not None and gp_out.drive:
                 left, right = mix_to_bytes(

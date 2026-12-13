@@ -128,7 +128,7 @@ class FakeGate:
 
     @property
     def is_driving(self):
-        return self.state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+        return self.state in (GatePassState.SURVEY, GatePassState.AIM, GatePassState.COMMITTING)
 
     @property
     def committed_remaining_m(self):
@@ -152,8 +152,8 @@ class FakeGate:
         if self.state is GatePassState.IDLE and req is GatePassRequest.WATCH:
             self.state = GatePassState.WATCHING_CLOSED
         elif self.state is GatePassState.WATCHING_CLOSED:
-            self.state = GatePassState.ALIGNING
-        elif self.state is GatePassState.ALIGNING:
+            self.state = GatePassState.SURVEY
+        elif self.state is GatePassState.SURVEY:
             self.state = GatePassState.COMMITTING
         elif self.state is GatePassState.COMMITTING:
             self.state = GatePassState.COMPLETE
