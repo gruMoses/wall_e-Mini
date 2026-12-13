@@ -493,6 +493,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <button id="netting-btn" class="follow-btn activate" onclick="toggleNetting()">NETTING LOADED: MUTE CORRIDOR</button>
     <div id="netting-hint" class="fm-target-info">Tap with the netting already over the lens, armed, in MANUAL. Ignores the depth corridor while the mesh stays on the lens (reading under 0.55 m). Drops by itself the moment the corridor sees past it, on a person, dog, cat or livestock (not birds), on disarm, on leaving MANUAL, or after 15 min; tap again after any drop. The 0.8 m person/animal stop stays on.</div>
   </div>
+  <div id="gate-panel" class="fm-panel">
+    <h2>Gate Pass <span id="gate-badge" class="fm-badge">IDLE</span></h2>
+    <div class="charger-line" id="gate-line">&hellip;</div>
+    <div class="charger-btns">
+      <button type="button" class="charger-btn" id="gate-btn-watch" onclick="gatePost('/api/gate_pass/watch', {})">WATCH GATE</button>
+      <button type="button" class="charger-btn" id="gate-btn-open" onclick="gatePost('/api/gate_pass/confirm_open', {step: 'already_open'})">ALREADY OPEN</button>
+      <button type="button" class="charger-btn" id="gate-btn-go" disabled onclick="gatePost('/api/gate_pass/confirm_open', {step: 'go'})">ALREADY OPEN: GO</button>
+    </div>
+    <button type="button" class="charger-btn charger-clear" id="gate-btn-cancel" onclick="gatePost('/api/gate_pass/cancel', {})">STOP / CANCEL</button>
+    <div id="gate-hint" class="fm-target-info">Park 2-4 m in front of the gate, armed, sticks still, and stand BEHIND the robot. WATCH GATE waits for the gate to be seen closed, then open and clear, then drives through at a creep and stops on the far side in MANUAL. ALREADY OPEN then GO (enabled only when the gap reads OPEN) for a gate that is open now. Any stick, the E-STOP or STOP / CANCEL ends it.</div>
+  </div>
   <div id="charger-panel" class="fm-panel">
     <h2>Charger Plug <span id="charger-badge" class="fm-badge">&mdash;</span></h2>
     <div class="charger-line" id="charger-line">&hellip;</div>
@@ -567,6 +578,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 const sse = new EventSource('/api/telemetry');
 sse.addEventListener('message', (e) => {
   try { updateNettingBadge(JSON.parse(e.data)); } catch (err) {}
+  try { updateGatePass(JSON.parse(e.data).gate_pass); } catch (err) {}
 });
 const radarCanvas = document.getElementById('radar');
 const radarCtx = radarCanvas.getContext('2d');
@@ -935,6 +947,56 @@ function setChargerMode(mode) { chargerPost('/api/charger/mode', {mode: mode}); 
 function clearChargerFault() { chargerPost('/api/charger/clear_fault', {}); }
 pollChargerPanel();
 setInterval(pollChargerPanel, 5000);
+/* Gate pass (docs/gate_pass_design.md). Status from the SSE; the routes
+   queue the request and the robot re-checks every start gate. */
+function gateLabel(g) {
+  if (!g) { return ['NO STATUS', '#7f8c8d']; }
+  var s = g.state, w = g.clear_width_m;
+  if (g.warming) { return ['STARTING', '#d68910']; }
+  if (s === 'ALIGNING' || s === 'COMMITTING') { return [s, '#c0392b']; }
+  if (s === 'COMPLETE' || (s === 'IDLE' && g.last_result === 'COMPLETE')) { return ['COMPLETE', '#27ae60']; }
+  if (s === 'ABORTED' || (s === 'IDLE' && g.last_result === 'ABORTED')) {
+    return ['ABORTED:' + (g.exit_reason || '?'), '#d68910'];
+  }
+  if (s === 'WATCHING_CLOSED' || s === 'WATCHING_OPEN' || s === 'CONFIRM_OPEN') {
+    if (g.gap_status === 'OPEN' && w != null) { return ['OPEN (' + Number(w).toFixed(2) + ' m)', '#27ae60']; }
+    return [s === 'CONFIRM_OPEN' ? 'CONFIRM: NOT OPEN' : 'WATCHING', '#2e86c1'];
+  }
+  if (g.refused) { return ['REFUSED: ' + g.refused, '#d68910']; }
+  return ['IDLE', ''];
+}
+function updateGatePass(g) {
+  var badge = document.getElementById('gate-badge');
+  if (!badge) { return; }
+  var lab = gateLabel(g);
+  badge.textContent = lab[0];
+  badge.style.background = lab[1];
+  var line = [];
+  if (g) {
+    if (g.gap_status) { line.push('gap ' + g.gap_status); }
+    if (g.clear_width_m != null) { line.push(Number(g.clear_width_m).toFixed(2) + ' m'); }
+    if (g.center_x_m != null) { line.push('centre ' + Number(g.center_x_m).toFixed(2) + ' m'); }
+    if (g.gate_z_m != null) { line.push('gate at ' + Number(g.gate_z_m).toFixed(2) + ' m'); }
+    if (g.blocked_reason && g.blocked_reason !== 'ok') { line.push(g.blocked_reason); }
+    if (g.state === 'WATCHING_OPEN' && g.open_and_clear) { line.push('waiting for clear'); }
+    if (g.pose_source) { line.push('pose ' + g.pose_source); }
+    if (g.travel_m != null && g.commit_d_m != null) { line.push(Number(g.travel_m).toFixed(2) + ' / ' + Number(g.commit_d_m).toFixed(2) + ' m'); }
+    if (g.refused) { line.push('refused: ' + g.refused); }
+  }
+  document.getElementById('gate-line').textContent = line.length ? line.join(' · ') : '—';
+  var idle = !!g && g.state === 'IDLE' && !g.warming && g.enabled !== false && !!g.armed;
+  document.getElementById('gate-btn-watch').disabled = !idle;
+  document.getElementById('gate-btn-open').disabled = !idle;
+  document.getElementById('gate-btn-go').disabled = !(g && g.go_allowed && g.armed);
+}
+function gatePost(url, body) {
+  var hint = document.getElementById('gate-hint');
+  fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify(body || {})})
+    .then(function(r){ return r.json(); })
+    .then(function(d){ if (hint) { hint.textContent = (d.ok ? 'OK: ' : 'Refused: ') + (d.reason || d.error || ''); } })
+    .catch(function(e){ if (hint) { hint.textContent = 'Error: ' + e; } });
+}
 var nettingEngaged = false;
 function toggleNetting() {
   const btn = document.getElementById('netting-btn');
@@ -2589,6 +2651,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                 obj["speed_offset"] = _finite_or_none(getattr(t, "speed_offset", None), 1)
                 obj["steer_offset"] = _finite_or_none(getattr(t, "steer_offset", None), 1)
                 obj["netting_mute"] = getattr(t, "netting_mute", None)
+                obj["gate_pass"] = _gate_pass_status()
                 if oak_reader is not None:
                     try:
                         get_health = getattr(oak_reader, "get_health", None)
@@ -2774,6 +2837,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                 "target_x_m": _finite_or_none(t.follow_target_x_m, 2),
             },
             "netting_mute": getattr(t, "netting_mute", None),
+            "gate_pass": _gate_pass_status(),
             # Why FOLLOW_ME is not starting or not driving (2026-11-28).
             "follow_refused": _follow_refusal(),
             "stop_hold": _stop_hold_brief(),
@@ -2817,6 +2881,80 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
         body = {"ok": bool(ok), "reason": reason, "on": bool(payload["on"])}
         return Response(json.dumps(body), status=200 if ok else 409,
                         content_type="application/json")
+
+    # -- Gate pass (docs/gate_pass_design.md, Phase 2) -----------------------
+    # Requests are queued; the control loop applies them on its next tick and
+    # the gate-pass module checks every start gate there. The answer here is
+    # provisional. CANCEL is never refused.
+
+    def _gate_pass_status():
+        """Controller gate-pass status dict, or None. Never raises."""
+        fn = getattr(controller, "get_gate_pass_status", None) if controller is not None else None
+        if not callable(fn):
+            return None
+        try:
+            s = fn()
+        except Exception:
+            return None
+        return s if isinstance(s, dict) else None
+
+    def _gate_pass_post(method_name, refuse_on_estop=True):
+        fn = getattr(controller, method_name, None) if controller is not None else None
+        if not callable(fn):
+            return Response(json.dumps({"ok": False, "error": "gate pass unavailable"}),
+                            status=503, content_type="application/json")
+        if refuse_on_estop and _teleop_estopped():
+            return Response(json.dumps({"ok": False, "reason": "phone_estop"}),
+                            status=409, content_type="application/json")
+        try:
+            ok, reason = fn()
+        except Exception as exc:
+            return Response(json.dumps({"ok": False, "error": str(exc)}), status=500,
+                            content_type="application/json")
+        body = {"ok": bool(ok), "reason": reason, "gate_pass": _gate_pass_status()}
+        return Response(json.dumps(body), status=200 if ok else 409,
+                        content_type="application/json")
+
+    @app.route("/api/gate_pass", methods=["GET"])
+    @local_peer_required
+    def api_gate_pass():
+        """Gate pass status: state, gap, width, reasons, go_allowed."""
+        st = _gate_pass_status()
+        if st is None:
+            return Response(json.dumps({"available": False}), status=503,
+                            content_type="application/json")
+        body = dict(st)
+        body["available"] = True
+        body["phone_estop_latched"] = _teleop_estopped()
+        return Response(json.dumps(body), content_type="application/json")
+
+    @app.route("/api/gate_pass/watch", methods=["POST"])
+    @local_peer_required
+    def api_gate_pass_watch():
+        """WATCH GATE: watch the closed gate, start when it is seen open and clear."""
+        return _gate_pass_post("request_gate_pass_watch")
+
+    @app.route("/api/gate_pass/confirm_open", methods=["POST"])
+    @local_peer_required
+    def api_gate_pass_confirm_open():
+        """Two steps, each explicit: JSON {"step": "already_open"} enters
+        CONFIRM_OPEN (never drives); {"step": "go"} is GO, honoured only in
+        CONFIRM_OPEN with the gap OPEN and clear."""
+        payload = request.get_json(silent=True)
+        step = payload.get("step") if isinstance(payload, dict) else None
+        if step == "already_open":
+            return _gate_pass_post("request_gate_pass_already_open")
+        if step == "go":
+            return _gate_pass_post("request_gate_pass_confirm_open")
+        return Response(json.dumps({"ok": False,
+                                    "error": 'JSON body {"step": "already_open"|"go"} required'}),
+                        status=400, content_type="application/json")
+
+    @app.route("/api/gate_pass/cancel", methods=["POST"])
+    @local_peer_required
+    def api_gate_pass_cancel():
+        """STOP / CANCEL: ends a watch or a pass on the next tick. Never refused."""
+        return _gate_pass_post("request_gate_pass_cancel", refuse_on_estop=False)
 
     @app.route("/api/follow_me/reset_counter", methods=["POST"])
     def api_follow_me_reset_counter():

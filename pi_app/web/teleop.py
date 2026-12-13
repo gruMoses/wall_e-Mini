@@ -1761,6 +1761,17 @@ body.more-open .sticks,body.more-open .spd-seg{display:none;}
     <div class="mhint" id="m-fm-hint">Needs the robot armed and a person in view. The E-STOP below also ends follow-me and waypoint runs.</div>
   </div>
   <div class="mcard">
+    <h3>GATE PASS <span class="mb" id="m-gp-badge">&mdash;</span></h3>
+    <div class="mline" id="m-gp-line">&hellip;</div>
+    <div class="mbtns">
+      <button type="button" class="mbtn wide go" id="m-gp-watch">WATCH GATE</button>
+      <button type="button" class="mbtn" id="m-gp-open">ALREADY OPEN</button>
+      <button type="button" class="mbtn go" id="m-gp-go" disabled>ALREADY OPEN: GO</button>
+      <button type="button" class="mbtn wide stop" id="m-gp-cancel">STOP / CANCEL</button>
+    </div>
+    <div class="mhint" id="m-gp-hint">Park 2-4 m in front of the gate, armed, sticks still, and stand BEHIND the robot. WATCH GATE starts by itself once the gate is seen closed, then open and clear. ALREADY OPEN, then GO when it reads OPEN. Any stick, the E-STOP or STOP / CANCEL ends it.</div>
+  </div>
+  <div class="mcard">
     <h3>NETTING MUTE <span class="mb" id="m-net-badge">&mdash;</span></h3>
     <div class="mbtns">
       <button type="button" class="mbtn wide" id="m-net-btn">NETTING LOADED: MUTE CORRIDOR</button>
@@ -2485,6 +2496,8 @@ connect();
       chip.textContent = 'FOLLOW'; chip.className = 'chip warn';
     } else if (mode === 'WAYPOINT_NAV') {
       chip.textContent = 'NAV'; chip.className = 'chip warn';
+    } else if (mode === 'GATE_PASS') {
+      chip.textContent = 'GATE'; chip.className = 'chip warn';
     } else {
       chip.textContent = mode || 'MODE —'; chip.className = 'chip';
     }
@@ -2528,7 +2541,7 @@ connect();
     /* Stops are always safe to send (a stop for a mode that is not running is
        a no-op), so with no fresh status both stops show. */
     var start = $('m-fm-start'), stop = $('m-fm-stop'), navStop = $('m-nav-stop');
-    start.style.display = (mode === 'FOLLOW_ME' || mode === 'WAYPOINT_NAV') ? 'none' : '';
+    start.style.display = (mode === 'FOLLOW_ME' || mode === 'WAYPOINT_NAV' || mode === 'GATE_PASS') ? 'none' : '';
     stop.style.display = (stale || mode === 'FOLLOW_ME') ? '' : 'none';
     navStop.style.display = (stale || mode === 'WAYPOINT_NAV') ? '' : 'none';
     if (!fmHolding) {
@@ -2537,6 +2550,8 @@ connect();
       start.disabled = !!block;
       $('m-fm-start-l').textContent = block || 'HOLD TO START FOLLOW-ME';
     }
+
+    renderGate(stale ? null : robot && robot.gate_pass, stale);
 
     var nm = robot && robot.netting_mute;
     var on = !!(nm && (nm.engaged || nm.active));
@@ -2617,6 +2632,63 @@ connect();
       .catch(function (err) { $('m-fm-hint').textContent = 'Error: ' + err; })
       .then(pollRobot);
   });
+
+  /* ---- gate pass (docs/gate_pass_design.md): WATCH, two-step GO, CANCEL ---- */
+  function gateLabel(g) {
+    if (!g) return ['NO STATUS', 'warn'];
+    var s = g.state, w = g.clear_width_m;
+    if (g.warming) return ['STARTING', 'warn'];
+    if (s === 'ALIGNING' || s === 'COMMITTING') return [s, 'bad'];
+    if (s === 'COMPLETE' || (s === 'IDLE' && g.last_result === 'COMPLETE')) return ['COMPLETE', 'ok'];
+    if (s === 'ABORTED' || (s === 'IDLE' && g.last_result === 'ABORTED')) return ['ABORTED:' + (g.exit_reason || '?'), 'warn'];
+    if (s === 'WATCHING_CLOSED' || s === 'WATCHING_OPEN' || s === 'CONFIRM_OPEN') {
+      if (g.gap_status === 'OPEN' && w != null) return ['OPEN (' + num(w, 2) + ' m)', 'ok'];
+      return [s === 'CONFIRM_OPEN' ? 'CONFIRM: NOT OPEN' : 'WATCHING', ''];
+    }
+    if (g.refused) return ['REFUSED: ' + g.refused, 'warn'];
+    return ['IDLE', ''];
+  }
+  function renderGate(g, stale) {
+    var lab = gateLabel(g);
+    badge($('m-gp-badge'), lab[0], lab[1]);
+    var l = [];
+    if (g) {
+      if (g.gap_status) l.push('gap ' + g.gap_status);
+      if (g.clear_width_m != null) l.push(num(g.clear_width_m, 2) + ' m wide');
+      if (g.center_x_m != null) l.push('centre ' + num(g.center_x_m, 2) + ' m');
+      if (g.gate_z_m != null) l.push('gate ' + num(g.gate_z_m, 2) + ' m ahead');
+      if (g.blocked_reason && g.blocked_reason !== 'ok') l.push(g.blocked_reason);
+      if (g.state === 'WATCHING_OPEN' && g.open_and_clear) l.push('waiting for clear: stand behind the robot');
+      if (g.pose_source) l.push('pose ' + g.pose_source);
+      if (g.travel_m != null && g.commit_d_m != null) l.push(num(g.travel_m, 2) + ' / ' + num(g.commit_d_m, 2) + ' m');
+      if (g.refused) l.push('refused: ' + g.refused);
+    } else {
+      l.push(stale ? 'no status from the robot' : 'gate pass not available');
+    }
+    $('m-gp-line').textContent = l.join(' · ');
+    var idle = !!g && g.state === 'IDLE' && !g.warming && g.enabled !== false
+               && !!robot && !!robot.is_armed && !robot.phone_estop_latched;
+    $('m-gp-watch').disabled = !idle;
+    $('m-gp-open').disabled = !idle;
+    /* GO: only in CONFIRM_OPEN with the gap OPEN and clear, armed (the robot
+       re-checks it and refuses otherwise; abort beats GO). */
+    $('m-gp-go').disabled = !(g && g.go_allowed && g.armed && robot && !robot.phone_estop_latched);
+  }
+  function gatePost(url, body) {
+    post(url, body)
+      .then(function (d) { $('m-gp-hint').textContent = replyText(d); })
+      .catch(function (err) { $('m-gp-hint').textContent = 'Error: ' + err; })
+      .then(pollRobot);
+  }
+  $('m-gp-watch').addEventListener('click', function () { gatePost('/api/gate_pass/watch', {}); });
+  $('m-gp-open').addEventListener('click', function () { gatePost('/api/gate_pass/confirm_open', {step: 'already_open'}); });
+  $('m-gp-go').addEventListener('click', function () {
+    if ($('m-gp-go').disabled) return;
+    if (navigator.vibrate) navigator.vibrate([25, 15, 25]);
+    gatePost('/api/gate_pass/confirm_open', {step: 'go'});
+  });
+  /* CANCEL is never disabled. */
+  $('m-gp-cancel').addEventListener('click', function () { gatePost('/api/gate_pass/cancel', {}); });
 
   /* ---- netting mute (explicit on/off, never a blind toggle) ---- */
   $('m-net-btn').addEventListener('click', function () {

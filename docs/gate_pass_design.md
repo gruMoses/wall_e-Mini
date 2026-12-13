@@ -737,6 +737,19 @@ Do not touch `pi_app/control/controller.py`, `pi_app/hardware/oak_depth.py` or `
 8. First powered pass: the 12 ft gate of the snapshots, a spotter at the hinge post outside the swing, Kevin with the RC behind the robot, `max_commit_distance_m` 3.5. Then the full value.
 9. Grok safety review of the Phase 2 diff before each push that can move the robot. Tell Kevin before the push: it restarts `wall-e`.
 
+### 10.1 Phase 2 as built (branch `gate-pass-v1`, 2026-12-12, not pushed)
+
+Items 1-5 are built; 6-9 (stand test, log-only field run, first powered pass, Grok review of the diff) are still open. Where the build differs from the checklist above:
+
+- Web: four routes instead of one, all `@local_peer_required` (GET included): `GET /api/gate_pass`, `POST /api/gate_pass/watch`, `POST /api/gate_pass/confirm_open` with an explicit `{"step": "already_open"}` or `{"step": "go"}` (anything else is 400), `POST /api/gate_pass/cancel` (never refused, not even under the phone E-STOP latch; the starts are). The `/drive` MORE panel and the dashboard both show the badge (IDLE / WATCHING / OPEN (w m) / ALIGNING / COMMITTING / COMPLETE / ABORTED:reason) and WATCH GATE, ALREADY OPEN, ALREADY OPEN: GO (enabled only on `go_allowed`) and STOP / CANCEL. `gate_pass` is in the SSE and in `/api/drive/robot`.
+- Start warm-up: the BEV runs only while requested, so a WATCH / ALREADY_OPEN request reaches the module only once the reader has analysed a frame received after the request (1.5 s cap; then the module refuses it "depth_stale").
+- Exits: COMPLETE ramps to the sticks through the slew at the MANUAL rates. Every abort pins the slew at neutral (the phone E-STOP / pack-guard stop): a MANUAL target is neutral, so the 0.8 m hard stop would not see it, and a DECEL ramp ran the creep one more tick. A held stick then ramps up from neutral. The start ramps from neutral at 140 B/s (no `snap_first_command` step).
+- Pack guard: GATE_PASS ends on any block, the latch included (FOLLOW_ME / WAYPOINT_NAV keep ramping down on a latch).
+- A ch4 FOLLOW_ME edge or a FOLLOW_ME gesture during a pass ends it ("mode_change") and does not start FOLLOW_ME. Web FOLLOW_ME / waypoint starts and the bench twitch are refused while a pass or watch runs.
+- Pose: gravity from a still accelerometer mean (>= 0.5 s) in the first 2 s of each activation, else the level fallback; latched once. No factory calibration in the reader: no analysis (the pass sees stale depth).
+- Not built: the `.npz` frames at SEEN_CLOSED / start / handoff (item 5). Each state change is one JSON event with the status.
+- Grep test: `pi_app/tests/test_gate_pass_controller.py::TestAutonomousSetGuard` (AST): a set literal with FOLLOW_ME and WAYPOINT_NAV but not GATE_PASS fails, and a new single-mode check in `controller.py`, `main.py` or the web layer fails until it is reviewed and listed.
+
 ## 11. Open items for Kevin
 
 1. CLOSED (2026-12-12). Robot height with the GPS plate 1.378 m; `obstacle_max_height_m` 1.50. The 1.2 m line in the open snapshot blocks (OPEN 1.35 m). A planned handlebar mount that is taller needs a new measurement.
