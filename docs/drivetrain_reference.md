@@ -247,6 +247,8 @@ motor (7070, 10 mm shaft) -> belt 16T to 64T (4:1, HTD 5M) -> new short shaft in
 
 Chain-free layouts were weighed and dropped (Kevin, 2026-12-13): hub motors turn only about 90-120 rpm at 1.6 m/s and would need a very high-torque motor; belts all the way need a pulley of about 250-280 mm at each wheel. The chain stays at the wheel, where the torque and the dirt are.
 
+Gearbox options were weighed and dropped (Kevin, 2026-12-13; he kept the belt): a worm box (typical worm boxes are rated to about 2,800 rpm input, against about 4,600 rpm for the 7070 at 1.6 m/s; high ratios lose roughly a third of the power as heat; they self-lock, so no pushing or coasting); a wheelchair gearmotor (mostly 24 V against the 48 V pack, often brushed, a whole new drive); a helical 8:1 servo planetary in place of today's 6:1, keeping both chains (still a gear mesh, so quieter rather than quiet; near its maximum input speed at top speed; needs an adapter plate for the outrunner and a 14T sprocket bored to the gearbox shaft). The belt is the quiet option.
+
 Software after this change (section 11 applies): `motor_poles` stays 14; `drive_gear_ratio` 45.71; `max_erpm` about 32,600; every eRPM threshold times 1.33 (45.71 / 34.29) to mean the same speed; TorqueGuard amp thresholds times about 1.25 (torque per amp at the wheel drops to 0.80 of today), then recalibrate from new drives; `wheel_ground_scale` re-checked. Every byte becomes about 1.22 times faster in m/s, so this is a motion change with a safety review.
 
 ### 12.3 Chosen layout: 7070, one 5.6:1 belt, 10T onto today's 20T (Kevin, 2026-12-13)
