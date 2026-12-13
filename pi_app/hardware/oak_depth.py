@@ -1501,6 +1501,10 @@ class OakDepthReader:
         # Separate from _rgb_poll_enabled so the recorder toggling that flag
         # cannot starve Pose, and Pose cannot starve the recorder.
         self._pose_rgb_wanted = False
+        # Gate drive recorder (pi_app/hardware/gate_pass_recorder.py): its own
+        # flag, ORed in like Pose, so main.py's per-tick set_rgb_poll_enabled
+        # cannot clobber it.
+        self._gate_rec_rgb_wanted = False
         self._imu_poll_interval_s = 1.0 / max(1.0, float(imu_poll_hz))
         mode = str(imu_packet_mode or "latest").strip().lower()
         self._imu_packet_mode = mode if mode in ("latest", "bounded") else "latest"
@@ -2025,6 +2029,20 @@ class OakDepthReader:
         with self._lock:
             self._pose_rgb_wanted = bool(wanted)
 
+    def set_gate_recorder_rgb_wanted(self, wanted: bool) -> None:
+        """Keep the RGB preview polled while the gate drive recorder runs."""
+        with self._lock:
+            self._gate_rec_rgb_wanted = bool(wanted)
+
+    def get_latest_depth_frame_with_ts(self):
+        """(raw uint16 depth frame or None, monotonic receive ts). Thread-safe.
+
+        Same reference as ``get_latest_depth_frame``; the vision thread
+        assigns a new array each poll and never writes into it.
+        """
+        with self._lock:
+            return self._depth_state.raw_frame, float(self._last_depth_recv_ts or 0.0)
+
     def set_hand_poll_enabled(self, enabled: bool) -> None:
         """Enable/disable host-side MediaPipe Hands inference.
 
@@ -2291,6 +2309,7 @@ class OakDepthReader:
             imu_err = self._last_imu_error_msg
             rgb_expected = bool(
                 self._rgb_poll_enabled or self._rgb_always_poll or self._pose_rgb_wanted
+                or self._gate_rec_rgb_wanted
             )
             chip_temp_c = self._chip_temp_c
             chip_temp_css_c = self._chip_temp_css_c
@@ -3639,6 +3658,7 @@ class OakDepthReader:
                         self._rgb_poll_enabled
                         or self._rgb_always_poll
                         or self._pose_rgb_wanted
+                        or getattr(self, "_gate_rec_rgb_wanted", False)
                         or getattr(self, "_gate_pass_active", False)
                     )
                 if hand_queues is not None and not hand_enabled:

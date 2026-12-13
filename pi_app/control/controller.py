@@ -192,6 +192,9 @@ class Controller:
         self._rc_no_signal_monitor = RcNoSignalMonitor()
         # True while CH1 or CH2 has no signal and both tracks read neutral.
         self._rc_tracks_forced_neutral = False
+        # Last raw RC pulses (ch1..ch5, us) seen by process(); read-only tap
+        # for the gate drive recorder. One tuple assignment, no lock needed.
+        self._last_rc_us: Optional[tuple] = None
         # Was a fresh phone override present last tick (_ramp_after_phone_override_ends).
         self._bt_override_was_present = False
         # FOLLOW_ME was on at the last check (_track_follow_me_exit).
@@ -3227,6 +3230,7 @@ class Controller:
         # exit, then a dead track channel makes both tracks neutral for
         # everything below (the mixer would map the 0 us sentinel to full
         # reverse). update_safety handles ch3 / ch4 / ch5.
+        self._last_rc_us = (rc.ch1_us, rc.ch2_us, rc.ch3_us, rc.ch4_us, rc.ch5_us)
         rc_no_signal_events = self._log_rc_no_signal(rc, mono_now)
         rc, tracks_forced = self._rc_with_neutral_tracks(rc)
         self._ramp_after_track_signal_returns(tracks_forced, mono_now, bt_override_bytes)
@@ -4204,12 +4208,18 @@ class Controller:
         return max(MIN_OUTPUT, min(MAX_OUTPUT, corrected))
 
 
+    def get_last_rc_us(self) -> Optional[tuple]:
+        """Last raw RC pulses (ch1..ch5, us) or None. Read-only."""
+        return self._last_rc_us
+
     def get_vesc_telemetry(self) -> dict:
         """Return current VESC telemetry values for external consumers (e.g. debug CLI)."""
         return {
             "left_rpm": self._actual_left_rpm,
             "right_rpm": self._actual_right_rpm,
             "actual_speed_mps": self._actual_speed_mps,
+            "left_current_a": self._actual_left_current_a,
+            "right_current_a": self._actual_right_current_a,
         }
 
     def get_torque_guard_status(self) -> dict:

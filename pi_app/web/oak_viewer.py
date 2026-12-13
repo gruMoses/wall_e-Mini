@@ -357,6 +357,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <a href="/calibrate" class="nav-link">Calibrate</a>
     <a href="/debug" class="nav-link">Debug</a>
     <a href="/reports" class="nav-link">Reports</a>
+    <a href="/record" class="nav-link">Record</a>
     <span id="rec-badge" class="rec-badge rec-idle">IDLE</span>
   </div>
 </header>
@@ -3222,6 +3223,14 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
         register_drive_report_routes(app, logs_dir=Path(__file__).resolve().parents[2] / "logs")
     except Exception:
         logger.exception("Drive reports failed to load — skipping")
+
+    # -- Gate drive recorder (read-only taps, pi_app/web/gate_recorder_ui.py) --
+    try:
+        from pi_app.web.gate_recorder_ui import register_gate_recorder_routes
+        register_gate_recorder_routes(app, oak_reader=oak_reader, controller=controller,
+                                      logs_dir=Path(__file__).resolve().parents[2] / "logs")
+    except Exception:
+        logger.exception("Gate recorder failed to load — skipping")
 
     return app
 
