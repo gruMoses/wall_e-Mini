@@ -247,6 +247,34 @@ class TestWatchStates(_GateBase):
         cmd, _, _ = self.tick(_closed_a(), rc={"ch": 1800})
         self.assertGreater(cmd.left_byte, N)  # the stick drives again (ramped)
 
+    def test_single_frame_nano_pwm_dip_does_not_abort_watch(self):
+        # 2026-12-13 field finding: single-frame -48..-52 us Nano PWM dips
+        # must not falsely cancel Gate Pass while holding neutral output.
+        self.watch_until_closed()
+        cmd, _, tel = self.tick(_closed_a(), rc={"ch": 1448})
+        self.assertEqual(self.state, GatePassState.WATCHING_OPEN)
+        self.assertEqual((cmd.left_byte, cmd.right_byte), (N, N))
+        self.assertIsNone(tel["gate_pass"]["exit_reason"])
+        # Next tick returns to center; another isolated dip still does not abort.
+        self.tick(_closed_a(), rc={"ch": 1500})
+        self.tick(_closed_a(), rc={"ch": 1452})
+        self.assertEqual(self.state, GatePassState.WATCHING_OPEN)
+
+    def test_sustained_small_stick_deflection_aborts_after_debounce(self):
+        self.watch_until_closed()
+        # First tick starts debounce window (DT = 0.1 s); second tick crosses >= 0.10 s.
+        self.tick(_closed_a(), rc={"ch": 1450})
+        self.assertEqual(self.state, GatePassState.WATCHING_OPEN)
+        _, _, tel = self.tick(_closed_a(), rc={"ch": 1450})
+        self.assertEqual(self.state, GatePassState.ABORTED)
+        self.assertEqual(tel["gate_pass"]["exit_reason"], "stick")
+
+    def test_large_stick_deflection_aborts_immediately(self):
+        self.watch_until_closed()
+        _, _, tel = self.tick(_closed_a(), rc={"ch": 1650})
+        self.assertEqual(self.state, GatePassState.ABORTED)
+        self.assertEqual(tel["gate_pass"]["exit_reason"], "stick")
+
     def test_phone_command_ends_the_watch_and_neutral_heartbeat_does_not(self):
         self.watch_until_closed()
         self.tick(_closed_a(), bt=(N, N))

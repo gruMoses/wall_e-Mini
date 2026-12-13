@@ -446,6 +446,10 @@ class Controller:
         # failed read sets it True.
         self._person_stop_hold_active = False
         self._gate_pass_sticks_neutral_since: Optional[float] = None
+        # First monotonic timestamp of a small stick deflection (between the
+        # auto-disarm deadband and GATE_PASS_STICK_INSTANT_US), used to
+        # debounce single-frame Arduino Nano PWM interrupt dips (2026-12-13).
+        self._gate_pass_stick_deflect_since: Optional[float] = None
         # Heading target handed to the IMU hold in COMMITTING (set once).
         self._gate_pass_heading_target_set: Optional[float] = None
         self._gate_pass_last_state = GatePassState.IDLE
@@ -1343,6 +1347,15 @@ class Controller:
     )
     # A start request waits this long at most for the first analysis.
     GATE_PASS_WARMUP_S = 1.5
+    # RC stick override filtering for Gate Pass (2026-12-13 field finding:
+    # the Nano RC reader can dip all PWM channels by ~25-55 us for a single
+    # 20 ms frame when loop() snapshots pins during simultaneous rising edges).
+    # Deflections beyond GATE_PASS_STICK_INSTANT_US (or any non-neutral phone
+    # command) still abort immediately on tick 1; small deflections between
+    # auto_disarm_stick_deadband_us (25 us) and GATE_PASS_STICK_INSTANT_US
+    # must persist for GATE_PASS_STICK_DEBOUNCE_S before breaking neutral.
+    GATE_PASS_STICK_INSTANT_US = 100
+    GATE_PASS_STICK_DEBOUNCE_S = 0.10
 
     @staticmethod
     def _gate_pass_idle_status() -> dict:
@@ -1520,14 +1533,39 @@ class Controller:
                       last_result="ABORTED", go_allowed=False, warming=False)
         self._gate_pass_publish(status)
 
-    def _gate_pass_sticks_neutral(self, rc: RCInputs, bt_override_bytes) -> bool:
-        """RC sticks inside the auto-disarm deadband and no phone drive
-        command (a phone heartbeat at exact neutral is not a command)."""
-        if not self._sticks_within_auto_disarm_deadband(rc):
-            return False
+    def _gate_pass_sticks_neutral(
+        self,
+        rc: RCInputs,
+        bt_override_bytes,
+        mono_now: Optional[float] = None,
+    ) -> bool:
+        """RC sticks inside the neutral band and no phone drive command.
+
+        A non-neutral phone command or a deliberate RC deflection beyond
+        ``GATE_PASS_STICK_INSTANT_US`` breaks neutral immediately on tick 1.
+        Small RC deflections between ``auto_disarm_stick_deadband_us`` and
+        ``GATE_PASS_STICK_INSTANT_US`` must persist for
+        ``GATE_PASS_STICK_DEBOUNCE_S`` so a single-frame Nano PWM dip does not
+        abort Gate Pass.
+        """
         if bt_override_bytes is not None:
-            return tuple(int(b) for b in bt_override_bytes) == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
-        return True
+            if tuple(int(b) for b in bt_override_bytes) != (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE):
+                self._gate_pass_stick_deflect_since = None
+                return False
+        if self._sticks_within_auto_disarm_deadband(rc):
+            self._gate_pass_stick_deflect_since = None
+            return True
+        max_dev = max(
+            abs(int(rc.ch1_us) - CENTER_PULSE_WIDTH_US),
+            abs(int(rc.ch2_us) - CENTER_PULSE_WIDTH_US),
+        )
+        if max_dev > self.GATE_PASS_STICK_INSTANT_US or mono_now is None:
+            self._gate_pass_stick_deflect_since = None
+            return False
+        if self._gate_pass_stick_deflect_since is None:
+            self._gate_pass_stick_deflect_since = mono_now
+            return True
+        return (mono_now - self._gate_pass_stick_deflect_since) + 1e-9 < self.GATE_PASS_STICK_DEBOUNCE_S
 
     def _gate_pass_wheels(self, mono_now: float) -> tuple[Optional[float], Optional[float], float]:
         """(left_mps, right_mps, age_s) measured, wheel_ground_scale applied.
@@ -1588,7 +1626,7 @@ class Controller:
         before the command is computed. Sets the mode (GATE_PASS only while
         the module drives) and returns the module output, or None when idle.
         """
-        neutral = self._gate_pass_sticks_neutral(rc, bt_override_bytes)
+        neutral = self._gate_pass_sticks_neutral(rc, bt_override_bytes, mono_now)
         if neutral:
             if self._gate_pass_sticks_neutral_since is None:
                 self._gate_pass_sticks_neutral_since = mono_now
