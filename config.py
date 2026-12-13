@@ -1861,15 +1861,18 @@ class OakDetectionConfig:
     # Today's NeuralNetwork.setNumShavesPerInferenceThread value.
     nn_shaves_per_thread: int = 4
     # Hardware VPU stereo depth noise filters (2026-12-13, DepthAI 3.6.1):
-    # PresetMode.DENSITY leaves confidence loose (~245), lr_check=10 px, and
-    # speckle/spatial filters OFF, letting overcast sky and distant treelines
-    # hallucinate close obstacles. These on-chip VPU filters run at zero Pi CPU
-    # cost; set confidence_threshold=0 / lr_check_threshold=0 to keep preset default.
+    # confidence_threshold (150) and lr_check_threshold (5) run in dedicated
+    # stereo ASIC hardware with zero SHAVE cost. Keep VPU speckle/spatial
+    # filters OFF with the 5-shave YOLOv8n blob (enabling both stole VPU SHAVEs
+    # on 2026-12-13 09:30, dropping det_fps 15 -> 8 and det_latency_s 0.18 -> 0.52 s).
+    # Host-side RGB sky filter + BEV despeckle + corridor speckle filter run on Pi 5.
     stereo_confidence_threshold: int = 150
     stereo_lr_check_threshold: int = 5
-    stereo_speckle_filter_enabled: bool = True
-    stereo_speckle_range: int = 50
-    stereo_spatial_filter_enabled: bool = True
+    stereo_speckle_filter_enabled: bool = False
+    stereo_speckle_range: int = 28
+    stereo_spatial_filter_enabled: bool = False
+    # Stream RAW8 stereo.confidenceMap over USB 3 (3.7 MB/s, 0 VPU SHAVEs).
+    stereo_confidence_map_enabled: bool = True
     # 2026-09-25 17:43: CAM_A (the YOLO input and the preview) stalled after
     # 23 h. Mono and depth kept running at 15 fps. get_person_detections()
     # kept returning one frozen person (x -0.8 m, z 2.52 m, track 453) for

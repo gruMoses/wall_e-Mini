@@ -124,6 +124,9 @@ class GatePassConfig:
     # pixels, preserving all real posts, bars, wires, and standalone thin poles.
     bev_despeckle_enabled: bool = True
     bev_despeckle_keep_px: int = 5
+    # Optional per-pixel DepthAI stereo confidenceMap ceiling (0=best, 255=worst).
+    # 255 disables host confidence masking (hardware VPU confidenceThreshold still active).
+    confidence_max: int = 255
     # Allow at most this many isolated PARTIAL speckle frames inside an OPEN
     # streak without resetting open_streak (CLOSED / UNKNOWN always reset).
     open_max_glitch_polls: int = 1
@@ -746,6 +749,7 @@ def build_bev(
     cfg: GatePassConfig,
     *,
     rgb_frame: Any = None,
+    confidence_map: Any = None,
 ) -> BevGrid:
     """Robot-frame three-state BEV from one depth frame. Does not modify inputs."""
     fx, fy, cx, cy = (float(intrinsics[0]), float(intrinsics[1]), float(intrinsics[2]), float(intrinsics[3]))
@@ -774,6 +778,10 @@ def build_bev(
     if e0 > 0:
         valid[:, :e0] = False
         valid[:, e1:] = False
+    if confidence_map is not None and int(cfg.confidence_max) < 255:
+        cm = np.asarray(confidence_map)
+        if cm.shape == (h_px, w_px):
+            valid &= (cm <= int(cfg.confidence_max))
     sky_total_px = 0
     if rgb_frame is not None and cfg.sky_filter_enabled:
         sky_mask = compute_textureless_sky_mask((h_px, w_px), rgb_frame, cfg)

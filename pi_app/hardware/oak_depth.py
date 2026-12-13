@@ -857,6 +857,8 @@ class _DepthState:
     timestamp: float = 0.0
     stats: DepthStats = field(default_factory=DepthStats)
     raw_frame: object = None  # numpy uint16 array or None
+    confidence_frame: object = None  # numpy uint8 RAW8 confidenceMap or None
+    confidence_ts: float = 0.0
 
 
 @dataclass
@@ -1917,6 +1919,8 @@ class OakDepthReader:
             _rgb_state = getattr(self, "_rgb_state", None)
             rgb_frame = getattr(_rgb_state, "frame", None) if _rgb_state is not None else None
             rgb_ts = float(getattr(_rgb_state, "timestamp", 0.0) or 0.0) if _rgb_state is not None else 0.0
+            conf_frame = getattr(self._depth_state, "confidence_frame", None)
+            conf_ts = float(getattr(self._depth_state, "confidence_ts", 0.0) or 0.0)
             hint = self._gate_pass_hint_m
             committed = self._gate_pass_committed_m
             session = self._gate_pass_session
@@ -1952,8 +1956,17 @@ class OakDepthReader:
                     if (rgb_frame is not None and rgb_ts > 0.0 and abs(frame_ts - rgb_ts) <= 0.5)
                     else None
                 )
+                conf_for_gp = (
+                    conf_frame
+                    if (conf_frame is not None and conf_ts > 0.0 and abs(frame_ts - conf_ts) <= 0.5)
+                    else None
+                )
                 t0 = time.perf_counter()
-                bev = build_bev(frame, intr, pose, cfg, rgb_frame=rgb_for_gp)
+                bev = build_bev(
+                    frame, intr, pose, cfg,
+                    rgb_frame=rgb_for_gp,
+                    confidence_map=conf_for_gp,
+                )
                 t1 = time.perf_counter()
                 analysis = analyze_gate_bev(
                     bev, cfg, committed_distance_m=committed, track_gate_z_m=hint,
@@ -3390,6 +3403,14 @@ class OakDepthReader:
 
             # Spatial ROI depth is also control-critical, so prefer newest sample.
             spatial_depth_q = spatial_calc.out.createOutputQueue(maxSize=1, blocking=False)
+            # USB 3 RAW8 stereo confidenceMap (0=highest confidence, 255=lowest).
+            conf_q = None
+            if bool(getattr(_det_cfg, "stereo_confidence_map_enabled", True)) and hasattr(stereo, "confidenceMap"):
+                try:
+                    conf_q = stereo.confidenceMap.createOutputQueue(maxSize=1, blocking=False)
+                except Exception as exc:
+                    logger.warning("OAK stereo confidenceMap queue unavailable: %s", exc)
+                    conf_q = None
 
             # Preview feed -- when hand tracking is active the preview queue
             # comes from _build_hand_tracking_nodes (shared camera output).
@@ -3594,6 +3615,8 @@ class OakDepthReader:
                 hand_s = 0.0
                 with self._lock:
                     self._last_pipeline_loop_ts = loop_start
+                if conf_q is not None:
+                    self._poll_confidence(conf_q)
                 self._poll_vision_queues(depth_q, spatial_depth_q, det_q, np)
                 # No detection queue means there are never NN packets.
                 if self._color_stall_after_poll(
@@ -3947,6 +3970,28 @@ class OakDepthReader:
             logger.warning("Hand poll error", exc_info=True)
 
     # -- Depth / detection / RGB / IMU polling --------------------------------
+
+    def get_latest_confidence_frame(self):
+        """Return (copy_of_uint8_conf_map, timestamp) or (None, 0.0)."""
+        with self._lock:
+            cf = getattr(self._depth_state, "confidence_frame", None)
+            ts = float(getattr(self._depth_state, "confidence_ts", 0.0) or 0.0)
+            return (cf.copy(), ts) if cf is not None else (None, 0.0)
+
+    def _poll_confidence(self, conf_q) -> None:
+        """Non-blocking drain of stereo.confidenceMap over USB 3."""
+        try:
+            pkt = conf_q.tryGet()
+            if pkt is None:
+                return
+            frame = pkt.getFrame()
+            if frame is not None:
+                now = time.monotonic()
+                with self._lock:
+                    self._depth_state.confidence_frame = frame
+                    self._depth_state.confidence_ts = now
+        except Exception:
+            pass
 
     def _poll_depth(self, depth_q, spatial_depth_q, np) -> None:
         """Extract minimum distance using trapezoidal corridor masking.

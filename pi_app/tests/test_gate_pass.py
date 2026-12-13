@@ -1942,3 +1942,23 @@ def test_gap_debouncer_tolerates_single_partial_glitch_resets_on_two_or_closed()
     t += 0.07
     d.update(_closed_a(), frame_ts=t, now=t)
     assert d.open_streak == 0
+
+
+def test_build_bev_confidence_map_filters_low_confidence_pixels():
+    pose = _level_pose()
+    depth = render_scene(open_gate(gap_m=1.8, z=2.9), pose=pose, cfg=_cfg())
+    # Inject a phantom obstacle band across the gate opening with poor VPU confidence (220).
+    depth_noisy = depth.copy()
+    depth_noisy[120:155, 160:480] = 2900
+    conf = np.full((H, W), 40, dtype=np.uint8)
+    conf[120:155, 160:480] = 220
+
+    # At default confidence_max=255, confidence_map is pass-through -> CLOSED.
+    an_pass = analyze_gate_bev(build_bev(depth_noisy, K, pose, _cfg(confidence_max=255), confidence_map=conf), _cfg())
+    assert an_pass.status is GateVerdict.CLOSED
+
+    # With confidence_max=160, the low-confidence phantom band is cleared -> OPEN.
+    cfg_strict = _cfg(confidence_max=160)
+    an_filt = analyze_gate_bev(build_bev(depth_noisy, K, pose, cfg_strict, confidence_map=conf), cfg_strict)
+    assert an_filt.status is GateVerdict.OPEN
+    assert an_filt.clear_width_m >= 1.5
