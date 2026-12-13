@@ -11,6 +11,7 @@ Older analyses: `docs/gearing_memo.md` (2026-04, old 15000 eRPM numbers) and `do
 - Top speed is 1.31 m/s on the ground at byte 254 (20000 eRPM). The motors are near full duty there (0.88 at 50 V), so the motor's voltage sets the ceiling, not only the software. A faster robot needs a lower reduction or a higher-KV motor.
 - Torque is plentiful. Cruising uses about 4 A of motor current per side; the highest peaks are 56-76 A, for a fraction of a second. The VESC motor limit is about 98 A.
 - There is no motor temperature sensor. Gearing up or a smaller motor makes this matter more.
+- Plan (Kevin, 2026-12-13): remove the 6:1 planetaries (they are loud), drive the first chain stage straight from a new low-KV motor through a new sprocket on its shaft, and raise the top speed. Nothing is broken. Section 12 has the numbers for that layout.
 - The sprocket tooth counts and the gearbox ratio are in one code comment only. They have never been counted. The wheel-speed math reads 23 % high against GPS, and a wrong tooth count is one of the explanations (section 8). Count the teeth when the drive is apart for the gear.
 
 ## 2. Drive line as recorded
@@ -185,7 +186,34 @@ VESC (each side, wheels off the ground):
 - Values in motor amps that move with torque per amp and gearing: `TorqueGuardConfig` `snag_current_a` 18, `impact_current_a` 24, `impact_delta_a` 16, `asym_diff_a` 12. Re-calibrate from new drives (`tools/analyze_torque_logs.py`).
 - `pursuit_wheelbase_m` once the track is measured.
 
-## 12. Sources
+## 12. No gearbox: motor straight to the chain (Kevin, 2026-12-13)
+
+Goal: quieter (the planetaries are the loud part) and faster. The new motor takes the place of motor plus gearbox and drives today's 20T through a new sprocket on its own shaft. That sprocket is the part to source; its tooth count (N) is a free choice.
+
+Constant for this layout (INFERRED): without the 6:1 gearbox, 2,181 / 6 = 364 motor rpm per m/s on the ground with N = 14. This holds whatever the sprocket counts and the tyre really are, because the 2,181 is measured; it only assumes the gearbox is 6:1 (check by hand, section 8 item 2). With another N: 364 x 14 / N.
+
+Minimum motor KV at the 44 V cutoff with 10 % load margin (KV >= rpm / 37.6):
+
+| Ground top speed | N = 14 | N = 12 | N = 11 | N = 10 | N = 9 |
+|---|---|---|---|---|---|
+| 1.31 m/s (today) | 12.7 | 14.8 | 16.1 | 17.7 | 19.7 |
+| 1.5 m/s | 14.5 | 16.9 | 18.4 | 20.3 | 22.5 |
+| 1.6 m/s | 15.5 | 18.0 | 19.7 | 21.6 | 24.0 |
+| 1.8 m/s | 17.4 | 20.3 | 22.1 | 24.3 | 27.1 |
+
+So the motor is a low-KV, high-torque motor, about 15-25 KV at 13S: hub-motor or large torque-motor class, not the usual 60-200 KV outrunner. Set `max_erpm` = top speed x 364 x 14 / N x pole pairs.
+
+Current cost of the speed (INFERRED): at the 10 % margin, today's drive is designed for about 1.14 m/s. For the same push, motor current goes up by 1.14 / target, offset by about 10 % less loss without the planetary. Today's 76 A peak becomes about 89 A at 1.5 m/s, 95 A at 1.6 m/s and 107 A at 1.8 m/s, against the VESC's 98 A limit. Above about 1.6 m/s the pivots get softer (the VESC limits the current) unless the VESC limit rises.
+
+What the motor needs, beyond section 9:
+
+- A shaft that carries a chain sprocket: keyed or D-flat, and bearings rated for the side pull of the chain. Today the gearbox output bearing takes that pull; a bare outrunner shaft may not. An outboard bearing or a short overhang fixes it.
+- Peak torque at the shaft of roughly 40-50 Nm (about 95 A at 0.46 Nm/A for an 18 KV motor). The first chain stage already carries about 50 Nm from the gearbox today, so its chain load stays in the same range (times 14 / N for a smaller sprocket); check it once the chain size is known.
+- Halls and a temperature sensor, as in section 9. The motor now turns about 6 times slower, so the hall-to-sensorless switch (`foc_sl_erpm`) and the `s_pid` gains need a fresh look on the stand.
+
+Noise: the first chain stage also turns 6 times slower, which quiets it. A smaller N (9-10T) is noisier and wears the chain faster than 12-14T. A toothed belt (HTD) in place of the first chain stage is the quiet alternative if the chain is still loud.
+
+## 13. Sources
 
 - `config.py` (`VescConfig`, `TorqueGuardConfig`, `FollowMeConfig`), `pi_app/hardware/vesc.py`, `pi_app/control/rpm_plausibility.py`.
 - `docs/gearing_memo.md`, `docs/wheel_speed_scale_2026-11-10.md`, `docs/can_vesc.md`, `docs/battery_settings.md`, `docs/fuse_plan_2026-11-15.md`, `docs/stand_test_2026-11-11.md`, `docs/gate_pass_design.md`.
