@@ -262,17 +262,19 @@ motor (7070 110 KV, 10 mm D shaft) -> HTD 5M belt, 20 mm wide, 16T to 90T (5.625
 - Front reduction 11.25:1 (5.625 x 20/10), against 8.57 today and 11.43 in 12.2. Overall 45.0:1.
 - Speed: motor ceiling 1.71 m/s at 46.8 V, 1.61 m/s at the 44 V cutoff. 1.6 m/s at byte 254 with `max_erpm` about 32,100.
 - Torque: today's pivot peak needs about 7.2 Nm and 97 A from the 7070 (100 A maximum). Same margin as 12.2.
-- Belt: 16T pitch diameter 25.5 mm, 90T 143.2 mm. Belt pull at the pivot peak about 570 N. Centre distance motor to short shaft at least about 155 mm so 6 teeth stay in mesh on the 16T (wrap 135 degrees); 180-200 mm is better. Belt length L = 2C + pi(D+d)/2 + (D-d)^2/(4C), rounded to a stock HTD 5M length; order it once the motor mount is laid out.
+- Belt: 16T pitch diameter 25.5 mm, 90T 143.2 mm. Belt pull at the pivot peak about 570 N. Centre distance motor to short shaft at least about 155 mm so 6 teeth stay in mesh on the 16T (wrap 135 degrees); 180-200 mm is better. Kevin: 200 mm or less fits. Belt 650-5M (130 teeth) gives C = 183 mm; slot the motor mount about +/-5 mm for tension. Other lengths: 640-5M 178 mm, 680-5M 199 mm. L = 2C + pi(D+d)/2 + (D-d)^2/(4C).
 - Short shaft: about 41 Nm peak. Chain pull at the 10T (#40, pitch diameter 41.1 mm) about 2,000 N, the same as today's first chain stage. The 10T runs a little rougher than the 14T (chordal action); the chain speed is unchanged.
 - 90T hub: 16 mm bore, 5 x 2.3 mm keyway, on a 15.875 mm shaft with a 3/16 in (4.76 mm) keyway. Mill a stepped key from 5 mm key stock (4.76 mm in the shaft, 5 mm in the hub); set screw over the key, threadlocker.
 - 16T on the 7070's 10 mm D shaft: set screw on the flat, threadlocker.
+- Chain: the 10T takes about 2 links less than today's 14T on the same loop, so the short shaft sits about 12 mm further from the jackshaft than today's gearbox output, or take 2 links out (one link plus a half link if needed).
 
-AliExpress cart (2026-12-13, not ordered; about 438 USD with shipping):
+AliExpress cart (2026-12-13, not ordered; about 461 USD with shipping):
 - Flipsky 7070 110 KV D shaft, 2-pack, FLIPSKY Official Store, item 3256809860713856.
 - 2x HTD 5M 16T steel, 10 mm bore, 21 mm (20 mm belt), MULGE Hardware Store, item 3256806993368122.
 - 2x HTD 5M 90T aluminium, 16 mm bore 5 x 2.3 mm keyway, 21 mm (20 mm belt), AJF Mechanical Transmission Parts Store, item 3256807682363846.
+- 3x HTD 5M belt 650-5M, 20 mm, rubber (one spare), Yinsheng store (Choice), item 3256806894900285.
 
-Not in the cart: 2x the jackshaft kit (Amazon; Claude in Chrome cannot open amazon.com), 2x HTD 5M 20 mm belts (length after layout), 5 mm key stock.
+Not in the cart: 2x the jackshaft kit (Amazon; Claude in Chrome cannot open amazon.com), 5 mm key stock.
 
 Software after this change (section 11 applies): `drive_gear_ratio` 45.0; `max_erpm` about 32,100; eRPM thresholds times 1.31 (45.0 / 34.29); TorqueGuard amp thresholds times about 1.27, then recalibrate from new drives; `wheel_ground_scale` re-checked. Motion change: safety review and Kevin's approval before it deploys.
 
