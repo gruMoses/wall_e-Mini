@@ -266,15 +266,16 @@ motor (7070 110 KV, 10 mm D shaft) -> HTD 5M belt, 20 mm wide, 16T to 90T (5.625
 - Short shaft: about 41 Nm peak. Chain pull at the 10T (#40, pitch diameter 41.1 mm) about 2,000 N, the same as today's first chain stage. The 10T runs a little rougher than the 14T (chordal action); the chain speed is unchanged.
 - 90T hub: 16 mm bore, 5 x 2.3 mm keyway, on a 15.875 mm shaft with a 3/16 in (4.76 mm) keyway. Mill a stepped key from 5 mm key stock (4.76 mm in the shaft, 5 mm in the hub); set screw over the key, threadlocker.
 - 16T on the 7070's 10 mm D shaft: set screw on the flat, threadlocker.
-- Mounting: the 7070 is an outrunner, so the whole can turns and only the shaft-end face is fixed. It bolts face-on to a plate (6 mm aluminium) with a clearance hole for the shaft; the 16T sits outboard of the plate. Flipsky publishes no bolt pattern: measure it on arrival. Keep 3 mm or more clear around the can, route the phase and hall leads away from it, and guard it from grass and grit.
+- Mounting: the 7070 is an outrunner, so the whole can turns and only the shaft-end cap is fixed. Flipsky's photos show 4 tapped holes in that cap close around the bearing (roughly a 40-45 mm circle); Flipsky publishes no drawing, so measure on arrival. No stock bracket fits: stepper/servo L-brackets have a centre hole (73 mm for NEMA 34) that swallows the pattern, and esk8 mounts clamp to skateboard trucks. Bracket (Kevin, 2026-12-13): 6061 angle, 10 mm thick, 100 mm legs, 50 mm and 45 mm wide pieces (AliExpress, one per shopper). Mill per bracket: a shaft/bearing-boss clearance hole, 4 motor holes with the motor turned so they sit diagonally (about 32 mm span across the width), and slots in the base along the belt line. Motor axis at least about 48 mm above the base's inner face so the 70 mm can clears it by 3 mm. Route the phase and hall leads away from the can and guard it from grass and grit.
 - Tension order: the plate bolts to the frame through slots parallel to the belt (about +/-5 mm, a jack screw helps). Set the chain first by sliding the short shaft in the pillow-block slots, then the belt by sliding the motor plate. Line up the 16T and 90T faces with a straightedge.
 - Chain: the 10T takes about 2 links less than today's 14T on the same loop, so the short shaft sits about 12 mm further from the jackshaft than today's gearbox output, or take 2 links out (one link plus a half link if needed).
 
-AliExpress cart (2026-12-13, not ordered; about 461 USD with shipping):
+AliExpress cart (2026-12-13, not ordered; about 493 USD with shipping):
 - Flipsky 7070 110 KV D shaft, 2-pack, FLIPSKY Official Store, item 3256809860713856.
 - 2x HTD 5M 16T steel, 10 mm bore, 21 mm (20 mm belt), MULGE Hardware Store, item 3256806993368122.
 - 2x HTD 5M 90T aluminium, 16 mm bore 5 x 2.3 mm keyway, 21 mm (20 mm belt), AJF Mechanical Transmission Parts Store, item 3256807682363846.
 - 3x HTD 5M belt 650-5M, 20 mm, rubber (one spare), Yinsheng store (Choice), item 3256806894900285.
+- 2x 6061 aluminium angle 10 x 100 mm, 50 mm and 45 mm wide (motor bracket blanks), JiangHe Store (Choice), item 3256809451539017.
 
 Not in the cart: 2x the jackshaft kit (Amazon; Claude in Chrome cannot open amazon.com), 5 mm key stock.
 
