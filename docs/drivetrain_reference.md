@@ -230,7 +230,7 @@ Flipsky hobby motors (checked 2026-12-13, flipsky.net "hobby motors for esk8, eb
 
 Option A gives the noise and speed goals without new motors. B is the route if new motors are wanted anyway. The tooth counts and the chain size (section 8) are still needed for either.
 
-### 12.2 Chosen direction: Flipsky 7070 110 KV, one belt, a bigger first-stage sprocket (Kevin, 2026-12-13)
+### 12.2 First plan: Flipsky 7070 110 KV, one belt, a bigger first-stage sprocket (Kevin, 2026-12-13; replaced by 12.3 the same day)
 
 Kevin: change the chain gearing so one belt is enough. Per side:
 
@@ -247,9 +247,34 @@ motor (7070, 10 mm shaft) -> belt 16T to 64T (4:1, HTD 5M) -> new short shaft in
 
 Chain-free layouts were weighed and dropped (Kevin, 2026-12-13): hub motors turn only about 90-120 rpm at 1.6 m/s and would need a very high-torque motor; belts all the way need a pulley of about 250-280 mm at each wheel. The chain stays at the wheel, where the torque and the dirt are.
 
-Pulleys (2026-12-13): eBay listing 166856313778 (HomeDIYer, ships from China, about 8 USD each), HTD 5M AF-type for a 20 mm belt, round bore with set screws, sizes 10T-100T but no 64T. Use 15T to 60T (also 4:1): 15T with a 10 mm bore on the motor, 60T with the bore of the new short shaft. The same seller lists a keyway-bore version (15T-100T, for 15/20 mm belts) for the 60T on a keyed shaft. Belt: HTD 5M, 20 mm wide, length from the centre distance.
-
 Software after this change (section 11 applies): `motor_poles` stays 14; `drive_gear_ratio` 45.71; `max_erpm` about 32,600; every eRPM threshold times 1.33 (45.71 / 34.29) to mean the same speed; TorqueGuard amp thresholds times about 1.25 (torque per amp at the wheel drops to 0.80 of today), then recalibrate from new drives; `wheel_ground_scale` re-checked. Every byte becomes about 1.22 times faster in m/s, so this is a motion change with a safety review.
+
+### 12.3 Chosen layout: 7070, one 5.6:1 belt, 10T onto today's 20T (Kevin, 2026-12-13)
+
+Shaft and chain (Kevin's screenshot, 2026-12-13): the jackshaft is from a "Jackshaft Kit 5/8 in x 12 in, 40/41/420 chain" (Amazon, pinkhatcat, bought 2025-06-30): 5/8 in keyed shaft (3/16 in key), two 5/8 in pillow blocks, #40 chain. The tooth counts in `config.py` (6:1, 14T to 20T, 10T to 40T) stand (Kevin).
+
+Why 12.2 changed: a #40 40T sprocket with a 5/8 in keyed bore is not a stock part (stock 40BS40 bores start at 3/4 in), and it is about 170 mm across on the jackshaft. Taking the extra reduction in the belt leaves the jackshaft, its 20T and today's chain untouched.
+
+Per side:
+
+motor (7070 110 KV, 10 mm D shaft) -> HTD 5M belt, 20 mm wide, 16T to 90T (5.625:1) -> new short shaft (a second copy of the same jackshaft kit: 5/8 in keyed shaft cut to length, two 5/8 in pillow blocks) carrying the 90T and the kit's 10T -> #40 chain 10T to today's 20T on the jackshaft -> 10T to 40T as today -> wheel.
+
+- Front reduction 11.25:1 (5.625 x 20/10), against 8.57 today and 11.43 in 12.2. Overall 45.0:1.
+- Speed: motor ceiling 1.71 m/s at 46.8 V, 1.61 m/s at the 44 V cutoff. 1.6 m/s at byte 254 with `max_erpm` about 32,100.
+- Torque: today's pivot peak needs about 7.2 Nm and 97 A from the 7070 (100 A maximum). Same margin as 12.2.
+- Belt: 16T pitch diameter 25.5 mm, 90T 143.2 mm. Belt pull at the pivot peak about 570 N. Centre distance motor to short shaft at least about 155 mm so 6 teeth stay in mesh on the 16T (wrap 135 degrees); 180-200 mm is better. Belt length L = 2C + pi(D+d)/2 + (D-d)^2/(4C), rounded to a stock HTD 5M length; order it once the motor mount is laid out.
+- Short shaft: about 41 Nm peak. Chain pull at the 10T (#40, pitch diameter 41.1 mm) about 2,000 N, the same as today's first chain stage. The 10T runs a little rougher than the 14T (chordal action); the chain speed is unchanged.
+- 90T hub: 16 mm bore, 5 x 2.3 mm keyway, on a 15.875 mm shaft with a 3/16 in (4.76 mm) keyway. Mill a stepped key from 5 mm key stock (4.76 mm in the shaft, 5 mm in the hub); set screw over the key, threadlocker.
+- 16T on the 7070's 10 mm D shaft: set screw on the flat, threadlocker.
+
+AliExpress cart (2026-12-13, not ordered; about 438 USD with shipping):
+- Flipsky 7070 110 KV D shaft, 2-pack, FLIPSKY Official Store, item 3256809860713856.
+- 2x HTD 5M 16T steel, 10 mm bore, 21 mm (20 mm belt), MULGE Hardware Store, item 3256806993368122.
+- 2x HTD 5M 90T aluminium, 16 mm bore 5 x 2.3 mm keyway, 21 mm (20 mm belt), AJF Mechanical Transmission Parts Store, item 3256807682363846.
+
+Not in the cart: 2x the jackshaft kit (Amazon; Claude in Chrome cannot open amazon.com), 2x HTD 5M 20 mm belts (length after layout), 5 mm key stock.
+
+Software after this change (section 11 applies): `drive_gear_ratio` 45.0; `max_erpm` about 32,100; eRPM thresholds times 1.31 (45.0 / 34.29); TorqueGuard amp thresholds times about 1.27, then recalibrate from new drives; `wheel_ground_scale` re-checked. Motion change: safety review and Kevin's approval before it deploys.
 
 ## 13. Sources
 
