@@ -1951,6 +1951,16 @@ class OakDepthReader:
                     bev, cfg, committed_distance_m=committed, track_gate_z_m=hint,
                 )
                 t2 = time.perf_counter()
+                if getattr(cfg, "reposition_enabled", False) and hint is None and committed is None:
+                    # Phase 3, report-only: watch / confirm states only. Its
+                    # failure never touches the v1 analysis.
+                    try:
+                        from pi_app.control.gate_reposition import plan_from_analysis
+                        result["reposition"] = plan_from_analysis(bev, analysis, cfg)
+                        result["reposition_ms"] = round((time.perf_counter() - t2) * 1000.0, 2)
+                    except Exception:
+                        logger.exception("Gate pass reposition planner failed (report-only)")
+                        result["reposition"] = None
                 result.update(
                     analysis=analysis,
                     pose_source=pose.source,

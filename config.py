@@ -1994,6 +1994,24 @@ class GatePassConfig:
     # One journal line with the BEV latency every this many seconds while
     # the analysis runs.
     latency_log_s: float = 60.0
+    # Phase 3 S-curve alignment planner (pi_app/control/gate_reposition.py),
+    # report-only: the verdict shows in the gate_pass status; nothing drives
+    # the planned path. False = v1 exactly. Same defaults as the module
+    # (gate_pass.REPOSITION_FIELDS; test_gate_reposition pins them).
+    reposition_enabled: bool = False
+    side_margin_m: float = 0.20
+    align_x_tol_m: float = 0.08
+    align_heading_tol_deg: float = 3.0
+    stage_standoff_m: float = 1.30
+    min_stage_z_m: float = 0.50
+    straight_x_tol_m: float = 0.08
+    max_curvature_inv_m: float = 1.25
+    max_path_heading_deg: float = 35.0
+    max_unknown_frac: float = 0.02
+    max_unobserved_swing_m: float = 0.30
+    reposition_speed_mps: float = 0.20
+    reposition_max_yaw_rate_dps: float = 15.0
+    reposition_max_cross_track_m: float = 0.15
 
 
 @dataclass(frozen=True)

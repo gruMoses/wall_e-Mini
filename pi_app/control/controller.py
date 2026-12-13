@@ -1353,6 +1353,9 @@ class Controller:
             "bev_ms": None,
             "travel_m": None,
             "commit_d_m": None,
+            "reposition_verdict": None,
+            "reposition_reason": None,
+            "reposition_lateral_m": None,
         }
 
     def _gate_pass_start_refusal(self) -> Optional[str]:
@@ -1675,6 +1678,8 @@ class Controller:
             commanded_mps=0.0,
             corridor_distance_m=corridor,
             in_calibration=bool(self._calibration_mode),
+            # Report-only planner verdict (None unless reposition_enabled).
+            reposition=res.get("reposition") if analysis is not None else None,
         )
         out = gp.update(inp)
 

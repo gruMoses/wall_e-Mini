@@ -750,6 +750,14 @@ Items 1-5 are built; 6-9 (stand test, log-only field run, first powered pass, Gr
 - Not built: the `.npz` frames at SEEN_CLOSED / start / handoff (item 5). Each state change is one JSON event with the status.
 - Grep test: `pi_app/tests/test_gate_pass_controller.py::TestAutonomousSetGuard` (AST): a set literal with FOLLOW_ME and WAYPOINT_NAV but not GATE_PASS fails, and a new single-mode check in `controller.py`, `main.py` or the web layer fails until it is reviewed and listed.
 
+### 10.2 Phase 3: S-curve alignment planner (2026-12-12, report-only, not pushed)
+
+`pi_app/control/gate_reposition.py` plans on the same BEV (no new projection): STRAIGHT_OK, REPOSITION_PLAN (quintic or dual-arc S-curve to a staging point on the gate centreline, `stage_standoff_m` 1.30 before the gate) or NO_GO with a reason. The whole swept footprint (width + 2 x `side_margin_m` 0.20, rear overhang 1.13 m) must miss every OCCUPIED cell, keep in-view UNKNOWN cells up to the gate plane under `max_unknown_frac` (0.02), and keep the swing over never-seen ground under `max_unobserved_swing_m` (0.30). A cell out of view now still counts as seen if the camera has it in view 0.30 m of travel before the body reaches it (the per-frame `recheck_plan` covers it).
+
+- `GatePassConfig.reposition_enabled` is False. Off: v1 exactly (test pinned). On: the reader plans in the watch states and the status shows `reposition_verdict`, `reposition_reason`, `reposition_lateral_m`; no state drives the plan. A driving REPOSITIONING state needs Kevin's word and a Grok review.
+- Finding: the rear 1.2 m ends beside the start pose, on ground no forward camera pose sees, so the blind swing equals the lateral shift. At 0.30 m the planner accepts about 0.30 m of offset; the +0.65 m gate of the sim is NO_GO `unobserved_swing` (it plans and clears only with the limit raised to 0.70, sim only).
+- Sim and replay: `tools/sim_gate_pass.py` (rendered depth -> real BEV -> planner -> tracker, re-check every frame). Real snapshots: open and partial NO_GO `excess_offset` (gap centre -1.05 / -1.23 m), closed NO_GO.
+
 ## 11. Open items for Kevin
 
 1. CLOSED (2026-12-12). Robot height with the GPS plate 1.378 m; `obstacle_max_height_m` 1.50. The 1.2 m line in the open snapshot blocks (OPEN 1.35 m). A planned handlebar mount that is taller needs a new measurement.

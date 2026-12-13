@@ -180,6 +180,65 @@ class GatePassConfig:
     moved_distance_m: float = 0.05
     moved_heading_deg: float = 2.0
     sticks_neutral_required_s: float = 0.5
+    # Phase 3 S-curve alignment planner (pi_app/control/gate_reposition.py).
+    # Off: GatePassController behaves exactly as v1 and reports None for the
+    # reposition_* status fields. On: the planner verdict is reported only;
+    # no state drives the planned path.
+    reposition_enabled: bool = False
+    # Footprint: robot_width_m + 2 * side_margin_m wide (0.20 = the v1
+    # per-side clearance of a 1.25 m lane), camera_to_rear_m behind the
+    # camera, plus reposition_end_margin_m at both ends.
+    side_margin_m: float = 0.20
+    reposition_end_margin_m: float = 0.10
+    # The staging point: on the gate centreline within align_x_tol_m and
+    # align_heading_tol_deg (the v1 handoff gate), at least stage_standoff_m
+    # (the v1 handoff_z_m) before the gate plane and min_stage_z_m ahead.
+    align_x_tol_m: float = 0.08
+    align_heading_tol_deg: float = 3.0
+    stage_standoff_m: float = 1.30
+    min_stage_z_m: float = 0.50
+    # Straight shot when the gap centre is within this of the centreline.
+    straight_x_tol_m: float = 0.08
+    max_curvature_inv_m: float = 1.25
+    max_path_heading_deg: float = 35.0
+    # UNKNOWN cells in view, swept up to the gate plane / in-view swept cells.
+    max_unknown_frac: float = 0.02
+    # Swept area beyond the straight start envelope in cells no camera saw
+    # (rear corner swing). The v1 pivot at a 20 deg bearing swings ~0.45 m.
+    max_unobserved_swing_m: float = 0.30
+    # A swept cell out of view now counts as seen when the camera has it in
+    # view at least this much path travel before the footprint reaches it
+    # (the per-frame re-check then sees it in time).
+    reposition_see_ahead_m: float = 0.30
+    reposition_gate_band_m: float = 0.20
+    reposition_sample_m: float = 0.025
+    reposition_max_lead_m: float = 1.0
+    reposition_lead_step_m: float = 0.25
+    reposition_min_shift_m: float = 0.8
+    reposition_shift_step_m: float = 0.2
+    reposition_bend_weight: float = 0.5
+    reposition_clearance_weight: float = 2.0
+    reposition_clearance_cap_m: float = 0.5
+    reposition_swing_weight: float = 2.0
+    # Dual-arc family: radii as multiples of 1 / max_curvature_inv_m, and
+    # the diagonal heading in steps up to max_path_heading_deg.
+    reposition_arc_radius_mults: tuple = (1.0, 1.5, 2.5)
+    reposition_arc_phi_step_deg: float = 5.0
+    # Bounded search: sweep at most this many candidates (cheapest geometry
+    # first) and stop after this many pass.
+    reposition_max_evals: int = 16
+    reposition_enough_passing: int = 4
+    # Tracker (compute_reposition_command). Speed is capped at 0.25 m/s.
+    reposition_speed_mps: float = 0.20
+    reposition_max_yaw_rate_dps: float = 15.0
+    reposition_lookahead_m: float = 0.5
+    reposition_max_cross_track_m: float = 0.15
+    reposition_max_heading_error_deg: float = 20.0
+    # turn_norm 1.0 in deg/s: the 0.70 deg/s per byte plant (follow-me
+    # round 3) times 127 bytes.
+    reposition_yaw_dps_per_norm: float = 89.0
+    reposition_stage_tol_m: float = 0.05
+    reposition_stage_overrun_m: float = 0.30
 
     def __post_init__(self) -> None:
         if self.cell_m <= 0.0:
@@ -222,6 +281,45 @@ class GatePassConfig:
         ):
             if getattr(self, name) < 0.0:
                 raise ValueError(f"{name} must be >= 0")
+        if not (0.0 < self.reposition_speed_mps <= 0.25):
+            raise ValueError("reposition_speed_mps must be in (0, 0.25]")
+        if not (0.0 <= self.max_unknown_frac <= 1.0):
+            raise ValueError("max_unknown_frac must be in [0, 1]")
+        if not (0.0 < self.reposition_sample_m <= self.cell_m):
+            raise ValueError("reposition_sample_m must be in (0, cell_m]")
+        if not (0.0 < self.max_path_heading_deg < 80.0):
+            raise ValueError("max_path_heading_deg must be in (0, 80)")
+        for name in (
+            "side_margin_m",
+            "reposition_end_margin_m",
+            "min_stage_z_m",
+            "stage_standoff_m",
+            "max_unobserved_swing_m",
+            "reposition_see_ahead_m",
+            "reposition_max_lead_m",
+            "reposition_gate_band_m",
+            "straight_x_tol_m",
+        ):
+            if getattr(self, name) < 0.0:
+                raise ValueError(f"{name} must be >= 0")
+        for name in (
+            "align_x_tol_m",
+            "align_heading_tol_deg",
+            "max_curvature_inv_m",
+            "reposition_lead_step_m",
+            "reposition_arc_phi_step_deg",
+            "reposition_max_evals",
+            "reposition_enough_passing",
+            "reposition_min_shift_m",
+            "reposition_shift_step_m",
+            "reposition_max_yaw_rate_dps",
+            "reposition_lookahead_m",
+            "reposition_max_cross_track_m",
+            "reposition_max_heading_error_deg",
+            "reposition_yaw_dps_per_norm",
+        ):
+            if getattr(self, name) <= 0.0:
+                raise ValueError(f"{name} must be > 0")
         half_clear = (self.min_clear_width_m - self.robot_width_m) / 2.0
         if half_clear <= 0.0:
             raise ValueError("min_clear_width_m must exceed robot_width_m")
@@ -258,17 +356,40 @@ MEASURED_FIELDS = (
 )
 
 
+# Phase 3 planner settings config.GatePassConfig also carries (same defaults).
+REPOSITION_FIELDS = (
+    "reposition_enabled",
+    "side_margin_m",
+    "align_x_tol_m",
+    "align_heading_tol_deg",
+    "stage_standoff_m",
+    "min_stage_z_m",
+    "straight_x_tol_m",
+    "max_curvature_inv_m",
+    "max_path_heading_deg",
+    "max_unknown_frac",
+    "max_unobserved_swing_m",
+    "reposition_speed_mps",
+    "reposition_max_yaw_rate_dps",
+    "reposition_max_cross_track_m",
+)
+
+
 def gate_pass_config_from(app_cfg: Any) -> GatePassConfig:
     """Module config with the app config's measured geometry applied.
 
     A missing attribute keeps the module default. __post_init__ still checks
     the result (a bad override raises).
     """
-    kw = {}
+    kw: dict[str, Any] = {}
     for name in MEASURED_FIELDS:
         value = getattr(app_cfg, name, None)
         if value is not None:
             kw[name] = float(value)
+    for name in REPOSITION_FIELDS:
+        value = getattr(app_cfg, name, None)
+        if value is not None:
+            kw[name] = bool(value) if name == "reposition_enabled" else float(value)
     return GatePassConfig(**kw)
 
 
@@ -1154,6 +1275,9 @@ class GatePassInput:
     commanded_mps: float
     corridor_distance_m: Optional[float]
     in_calibration: bool
+    # Phase 3: the latest gate_reposition.RepositionPlan for this frame, or
+    # None. Read only when cfg.reposition_enabled; report-only either way.
+    reposition: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -1227,6 +1351,7 @@ class GatePassController:
         self._stall_since: Optional[float] = None
         self._prev_mean_mps: Optional[float] = None
         self._last_frame_ts: Optional[float] = None
+        self._reposition: Optional[Any] = None
 
     @property
     def state(self) -> GatePassState:
@@ -1344,6 +1469,7 @@ class GatePassController:
             "seen_closed": self._debouncer.seen_closed,
             "open_and_clear": self._debouncer.open_and_clear,
         }
+        status.update(self._reposition_status())
         return GatePassOutput(
             state=self._state,
             drive=bool(drive),
@@ -1356,6 +1482,17 @@ class GatePassController:
             refused=self._refused,
             status=status,
         )
+
+    def _reposition_status(self) -> dict:
+        """Phase 3 planner verdict, report-only. None when reposition_enabled
+        is False or no plan came with the frame. Never read by a transition."""
+        rep = self._reposition if self._cfg.reposition_enabled else None
+        verdict = getattr(rep, "verdict", None)
+        return {
+            "reposition_verdict": None if verdict is None else _json_safe(verdict),
+            "reposition_reason": None if rep is None else _json_safe(getattr(rep, "reason", None)),
+            "reposition_lateral_m": None if rep is None else _json_safe(getattr(rep, "lateral_m", None)),
+        }
 
     def _abort(self, reason: str, inp: GatePassInput, was_driving: bool) -> GatePassOutput:
         self._state = GatePassState.ABORTED
@@ -1597,6 +1734,7 @@ class GatePassController:
     def update(self, inp: GatePassInput) -> GatePassOutput:
         self._refused = None
         self._exit_reason = None if self._state is not GatePassState.ABORTED else self._exit_reason
+        self._reposition = getattr(inp, "reposition", None) if self._cfg.reposition_enabled else None
         req = _coerce_request(inp.request)
 
         if self._state in (GatePassState.COMPLETE, GatePassState.ABORTED):
