@@ -584,22 +584,24 @@ class TestSafetyLayersStayLive(_GateBase):
 
 
 class TestHeadingHold(_GateBase):
-    def test_aligning_has_no_imu_hold_and_committing_sets_the_target_once(self):
+    def test_aligning_uses_imu_hold_and_committing_sets_the_target_once(self):
         self.watch_to_aligning()
         self.imu.updates.clear()
         self.imu.targets.clear()
         self.imu.heading = 1.0
         self.align_to_committing()
-        # ALIGNING: no PID tick (the camera bearing steers); at most the
-        # handoff tick's own COMMITTING update.
-        self.assertLessEqual(len(self.imu.updates), 1)
-        self.assertEqual(len(self.imu.targets), 1)
-        self.assertEqual(self.imu.targets[0], (1.0, 0.0))  # handoff heading, integral cleared
+        # ALIGNING creep actively drives ImuSteeringCompensator (damped PID
+        # instead of undamped deadband bang-bang), and COMMITTING hands over
+        # the latched heading ONCE with integral cleared.
+        self.assertGreater(len(self.imu.updates), 1)
+        self.assertGreaterEqual(len(self.imu.targets), 1)
+        self.assertEqual(self.imu.targets[-1], (1.0, 0.0))  # handoff heading, integral cleared
+        n_targets_at_handoff = len(self.imu.targets)
         for _ in range(10):
             self.imu.heading = 1.0 + 0.1  # drifts a little; never re-captured
             self.tick(_open_a(gate_z=1.2, width=1.35))
         self.assertEqual(self.state, GatePassState.COMMITTING)
-        self.assertEqual(len(self.imu.targets), 1)
+        self.assertEqual(len(self.imu.targets), n_targets_at_handoff)
         self.assertTrue(self.imu.updates)
         self.assertTrue(all(s == 0.0 and d is False for s, d in self.imu.updates))
 

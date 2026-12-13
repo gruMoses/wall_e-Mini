@@ -1699,6 +1699,7 @@ class GatePassController:
         self._track_gate_z: Optional[float] = None
         self._last_fresh_ts: Optional[float] = None
         self._handoff_streak: int = 0
+        self._align_target_heading: Optional[float] = None
         self._target_heading: Optional[float] = None
         self._commit_d: float = 0.0
         self._travel_m: float = 0.0
@@ -1781,6 +1782,7 @@ class GatePassController:
         self._track_gate_z = None
         self._last_fresh_ts = None
         self._handoff_streak = 0
+        self._align_target_heading = None
         self._target_heading = None
         self._commit_d = 0.0
         self._travel_m = 0.0
@@ -1809,7 +1811,12 @@ class GatePassController:
             v_cmd = 0.0
         if not math.isfinite(yaw_cmd):
             yaw_cmd = 0.0
-        target = self._target_heading if self._state is GatePassState.COMMITTING else None
+        if self._state is GatePassState.COMMITTING:
+            target = self._target_heading
+        elif self._state is GatePassState.ALIGNING and yaw_cmd == 0.0:
+            target = self._align_target_heading
+        else:
+            target = None
         gap_status = None
         if analysis is not None:
             st = analysis.status
@@ -1854,6 +1861,7 @@ class GatePassController:
     def _abort(self, reason: str, inp: GatePassInput, was_driving: bool) -> GatePassOutput:
         self._state = GatePassState.ABORTED
         self._exit_reason = reason
+        self._align_target_heading = None
         self._target_heading = None
         return self._output(
             drive=False, v_cmd=0.0, yaw_cmd=0.0, exit_to_manual=was_driving, analysis=inp.analysis
@@ -2023,9 +2031,32 @@ class GatePassController:
         self._align_travel_m = 0.0
         self._gate_ref_travel_m = 0.0
         self._track_gate_z = analysis.gate_z_m
+        self._align_target_heading = None
+        self._update_align_target_heading(inp, analysis)
         self._last_now = inp.now
         v_cmd, yaw_cmd = self._align_commands(analysis)
         return self._output(drive=True, v_cmd=v_cmd, yaw_cmd=yaw_cmd, enter=True, analysis=analysis)
+
+    def _update_align_target_heading(self, inp: GatePassInput, analysis: GateAnalysis) -> None:
+        if (
+            analysis.status is not GateVerdict.OPEN
+            or analysis.bearing_deg is None
+            or inp.heading_deg is None
+            or not _finite(analysis.bearing_deg)
+            or not _finite(inp.heading_deg)
+        ):
+            return
+        bearing = float(analysis.bearing_deg)
+        if abs(bearing) > self._cfg.align_pivot_deg:
+            self._align_target_heading = None
+            return
+        raw_target = (float(inp.heading_deg) + bearing) % 360.0
+        if self._align_target_heading is None:
+            self._align_target_heading = raw_target
+            return
+        delta = _heading_delta_deg(raw_target, self._align_target_heading)
+        if abs(delta) >= 1.0:
+            self._align_target_heading = (self._align_target_heading + 0.25 * delta) % 360.0
 
     def _align_commands(self, analysis: GateAnalysis) -> tuple[float, float]:
         bearing = float(analysis.bearing_deg or 0.0)
@@ -2036,8 +2067,9 @@ class GatePassController:
             ) * min(1.0, abs(bearing) / span)
             yaw = math.copysign(mag, bearing)
             return 0.0, float(yaw)
-        yaw = _clamp(self._cfg.k_bearing * bearing, -self._cfg.creep_yaw_max, self._cfg.creep_yaw_max)
-        return self._cfg.creep_v_cmd, float(yaw)
+        # Creep straight with yaw_cmd=0.0; ImuSteeringCompensator tracks
+        # target_heading_deg smoothly without motor_deadband_byte bang-bang.
+        return self._cfg.creep_v_cmd, 0.0
 
     def _handoff_ready(self, inp: GatePassInput, analysis: GateAnalysis) -> bool:
         if analysis.status is not GateVerdict.OPEN:
@@ -2301,6 +2333,7 @@ class GatePassController:
                         self._last_open_center = analysis.center_x_m
                     if analysis.x_left_m is not None and analysis.x_right_m is not None:
                         self._last_open_run = (float(analysis.x_left_m), float(analysis.x_right_m))
+                    self._update_align_target_heading(inp, analysis)
                     if analysis.gate_z_m is not None and analysis.gate_z_m < self._cfg.handoff_min_z_m:
                         if not self._handoff_ready(inp, analysis):
                             self._last_now = inp.now

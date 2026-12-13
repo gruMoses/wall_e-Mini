@@ -455,6 +455,7 @@ class Controller:
         self._gate_pass_stick_deflect_since: Optional[float] = None
         # Heading target handed to the IMU hold in COMMITTING (set once).
         self._gate_pass_heading_target_set: Optional[float] = None
+        self._gate_pass_heading_target_state: Optional[GatePassState] = None
         self._gate_pass_last_state = GatePassState.IDLE
         self._gate_pass_refused: Optional[str] = None
         self._gate_pass_status: dict = self._gate_pass_idle_status()
@@ -1743,6 +1744,7 @@ class Controller:
         if out.enter_gate_pass_mode and out.drive:
             self._mode = "GATE_PASS"
             self._gate_pass_heading_target_set = None
+            self._gate_pass_heading_target_state = None
             self._gate_pass_refused = None
             # The start ramps at the GATE_PASS rates from neutral (never a
             # snap_first_command step); the watch kept the output neutral.
@@ -1764,6 +1766,7 @@ class Controller:
             if self._mode == "GATE_PASS":
                 self._mode = "MANUAL"
             self._gate_pass_heading_target_set = None
+            self._gate_pass_heading_target_state = None
             if out.exit_reason != "complete":
                 self._hold_slew_at_neutral(mono_now)
             telemetry["gate_pass_exit_reason"] = out.exit_reason
@@ -1832,26 +1835,43 @@ class Controller:
         return out
 
     def _gate_pass_imu_correction(self, out: Optional[GatePassOutput], mono_now: float) -> Optional[float]:
-        """IMU heading hold for GATE_PASS: none in ALIGNING (the camera
-        bearing steers, as WAYPOINT_NAV ALIGN), and in COMMITTING the hold on
-        the heading latched at the handoff. The target is handed over ONCE
-        (integral cleared); it is never re-captured from the live heading."""
+        """IMU heading hold for GATE_PASS: active during ALIGNING creep
+        (tracks smoothed gate bearing via ImuSteeringCompensator, avoiding
+        undamped deadband bang-bang) and COMMITTING (latched once at handoff,
+        integral cleared, never re-captured). Inactive during ALIGNING pivots
+        where target_heading_deg is None."""
         imu = self._imu_compensator
         if (
             imu is None
             or out is None
-            or out.state is not GatePassState.COMMITTING
+            or out.state not in (GatePassState.ALIGNING, GatePassState.COMMITTING)
             or out.target_heading_deg is None
         ):
-            # Keep the IMU dt short so the first COMMITTING tick is not a
-            # long-dt PID step.
+            # Keep the IMU dt short so the next active tick is not a long-dt PID step.
             self._last_imu_update = mono_now
+            if out is None or out.state not in (GatePassState.ALIGNING, GatePassState.COMMITTING):
+                self._gate_pass_heading_target_set = None
+                self._gate_pass_heading_target_state = None
             return None
         target = float(out.target_heading_deg)
-        if self._gate_pass_heading_target_set != target:
-            imu.set_target_heading(target, reset_integral_jump_deg=0.0)
-            self._gate_pass_heading_target_set = target
-            self._last_imu_update = mono_now - self._imu_update_interval
+        if out.state is GatePassState.COMMITTING:
+            if (
+                self._gate_pass_heading_target_state is not GatePassState.COMMITTING
+                or self._gate_pass_heading_target_set != target
+            ):
+                imu.set_target_heading(target, reset_integral_jump_deg=0.0)
+                self._gate_pass_heading_target_set = target
+                self._gate_pass_heading_target_state = GatePassState.COMMITTING
+                self._last_imu_update = mono_now - self._imu_update_interval
+        else:
+            if self._gate_pass_heading_target_state is not GatePassState.ALIGNING:
+                imu.set_target_heading(target, reset_integral_jump_deg=0.0)
+                self._gate_pass_heading_target_set = target
+                self._gate_pass_heading_target_state = GatePassState.ALIGNING
+                self._last_imu_update = mono_now - self._imu_update_interval
+            elif self._gate_pass_heading_target_set != target:
+                imu.set_target_heading(target, reset_integral_jump_deg=15.0)
+                self._gate_pass_heading_target_set = target
         return self._apply_imu_compensation(0.0, mono_now)
 
     @staticmethod

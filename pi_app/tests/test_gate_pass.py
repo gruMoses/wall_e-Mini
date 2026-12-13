@@ -2160,3 +2160,32 @@ def test_wide_handoff_refuses_off_center_and_monitors_swept_commit_corridor():
         d_obs = render_scene([(x0, x1, 0.95, 1.15, 0.0, 0.8)], pose=pose_nom, cfg=cfg)
         an_obs = analyze_gate_bev(build_bev(d_obs, K, pose_nom, cfg), cfg, committed_distance_m=rem)
         assert ctl._commit_lane_blocked(an_obs), (x0, x1, rem)
+
+
+def test_aligning_creep_uses_imu_target_heading_and_pivot_stays_raw():
+    cfg = _cfg()
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    # Creep (|bearing| <= align_pivot_deg): yaw_cmd == 0.0, smooth target_heading_deg.
+    out1 = ctl.update(
+        _inp(now=t, analysis=_open_a(center=0.20, gate_z=2.8), frame_ts=t - 0.02, heading_deg=100.0)
+    )
+    assert out1.state is GatePassState.ALIGNING
+    assert out1.v_cmd == pytest.approx(cfg.creep_v_cmd)
+    assert out1.yaw_cmd == 0.0
+    assert out1.target_heading_deg is not None
+    # Smoothly pulls toward new raw target (~100 + 8.1 = 108.1) with alpha=0.25.
+    t += 0.07
+    out2 = ctl.update(
+        _inp(now=t, analysis=_open_a(center=0.40, gate_z=2.78), frame_ts=t - 0.02, heading_deg=100.0)
+    )
+    assert out2.yaw_cmd == 0.0
+    assert out2.target_heading_deg > out1.target_heading_deg
+    assert out2.target_heading_deg < 108.2
+    # Pivot (|bearing| > align_pivot_deg): v_cmd == 0.0, raw yaw_cmd != 0, target_heading_deg is None.
+    t += 0.07
+    out_piv = ctl.update(
+        _inp(now=t, analysis=_open_a(center=0.60, gate_z=2.76), frame_ts=t - 0.02, heading_deg=100.0)
+    )
+    assert out_piv.v_cmd == 0.0
+    assert out_piv.yaw_cmd > 0.0
+    assert out_piv.target_heading_deg is None
