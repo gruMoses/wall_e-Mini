@@ -57,14 +57,14 @@ def arm(s, now=0.0):
 # A. Deadman
 # --------------------------------------------------------------------------
 
-def test_deadman_trips_to_neutral_and_disarm_past_250ms():
+def test_deadman_trips_to_neutral_and_disarm_past_500ms():
     s, motor = make_session()
     arm(s, now=0.0)
     s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
     assert s.tick(now=0.0) == "driving"
     assert motor.last != NEUTRAL  # actually driving
-    # Heartbeats stop. Next tick once we're past the 250 ms window.
-    assert s.tick(now=0.251) == "deadman_trip"
+    # Heartbeats stop. Next tick once we're past the 500 ms window.
+    assert s.tick(now=0.501) == "deadman_trip"
     assert s.armed is False
     assert s.tripped_reason == "deadman"
     assert motor.last == NEUTRAL
@@ -77,20 +77,39 @@ def test_deadman_no_trip_with_continuous_heartbeats():
     for _ in range(20):
         s.drive(left_f=0.5, right_f=0.5, seq=int(t * 1000) + 1, now=t)
         assert s.tick(now=t) == "driving"
-        t += 0.1  # 10 Hz heartbeats — always inside the 250 ms window
+        t += 0.1  # 10 Hz heartbeats — always inside the 500 ms window
     assert s.armed is True
     assert motor.last != NEUTRAL
 
 
-def test_deadman_boundary_249_no_trip_251_trip():
+def test_deadman_boundary_499_no_trip_501_trip():
     s, _ = make_session()
     arm(s, now=0.0)
     s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
     s.tick(now=0.0)
-    assert s.tick(now=0.249) == "driving"   # 249 ms gap: no trip
+    assert s.tick(now=0.499) == "driving"   # 499 ms gap: no trip
     assert s.armed is True
-    assert s.tick(now=0.251) == "deadman_trip"  # 251 ms gap: trip
+    assert s.tick(now=0.501) == "deadman_trip"  # 501 ms gap: trip
     assert s.armed is False
+
+
+def test_deadman_310ms_outdoor_jitter_does_not_trip_520ms_does():
+    """Red-gate Wi-Fi (2026-12-13): 256-309 ms late on a 100 ms heartbeat.
+
+    310 ms stays inside the 500 ms deadman. 520 ms still trips, and 500 ms
+    stays under the controller's 600 ms phone-override window.
+    """
+    s, motor = make_session()
+    arm(s, now=0.0)
+    s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
+    assert s.tick(now=0.0) == "driving"
+    assert s.tick(now=0.310) == "driving"
+    assert s.armed is True
+    assert motor.last != NEUTRAL
+    assert s.tick(now=0.520) == "deadman_trip"
+    assert s.armed is False
+    assert s.tripped_reason == "deadman"
+    assert motor.last == NEUTRAL
 
 
 def test_pure_heartbeat_keeps_session_alive():
@@ -113,17 +132,17 @@ def test_reconnect_heartbeats_do_not_rearm_after_trip():
     arm(s, now=0.0)
     s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
     s.tick(now=0.0)
-    s.tick(now=0.3)  # deadman trip
+    s.tick(now=0.6)  # deadman trip
     assert s.armed is False
     # "Reconnect": heartbeats and drives resume, but no explicit arm.
-    s.heartbeat(now=0.4)
-    assert s.drive(left_f=1.0, right_f=1.0, seq=2, now=0.4) == "ignored_disarmed"
-    assert s.tick(now=0.4) == "idle"
+    s.heartbeat(now=0.7)
+    assert s.drive(left_f=1.0, right_f=1.0, seq=2, now=0.7) == "ignored_disarmed"
+    assert s.tick(now=0.7) == "idle"
     assert s.armed is False
     # Explicit re-arm is what brings it back.
-    arm(s, now=0.5)
-    s.drive(left_f=1.0, right_f=1.0, seq=3, now=0.5)
-    assert s.tick(now=0.5) == "driving"
+    arm(s, now=0.8)
+    s.drive(left_f=1.0, right_f=1.0, seq=3, now=0.8)
+    assert s.tick(now=0.8) == "driving"
 
 
 def test_arm_requires_press_and_hold():
@@ -299,13 +318,13 @@ def test_driving_then_stop_emits_single_neutral_then_quiet():
     s.drive(left_f=1.0, right_f=1.0, seq=1, now=0.0)
     s.tick(now=0.0)             # driving -> writes
     n_before = len(motor.calls)
-    s.tick(now=0.3)             # deadman trip -> one neutral
+    s.tick(now=0.55)            # deadman trip -> one neutral
     assert motor.last == NEUTRAL
     n_after_trip = len(motor.calls)
     assert n_after_trip == n_before + 1
     # Subsequent idle ticks stay quiet (file allowed to go stale -> RC regains).
-    s.tick(now=0.32)
-    s.tick(now=0.34)
+    s.tick(now=0.57)
+    s.tick(now=0.59)
     assert len(motor.calls) == n_after_trip
 
 
@@ -463,11 +482,11 @@ def test_driver_lock_released_after_deadman_trip():
     s.drive(left_f=1.0, right_f=1.0, seq=1, client_id="A", now=0.0)
     s.tick(now=0.0)
     # Heartbeats stop -> deadman trip releases the lock.
-    assert s.tick(now=0.3) == "deadman_trip"
+    assert s.tick(now=0.6) == "deadman_trip"
     # A different client can now take over.
-    okB, reasonB = s.arm(hold_ms=600, client_id="B", now=0.4)
+    okB, reasonB = s.arm(hold_ms=600, client_id="B", now=0.7)
     assert okB, reasonB
-    assert s.drive(left_f=0.5, right_f=0.5, seq=2, client_id="B", now=0.4) == "accepted"
+    assert s.drive(left_f=0.5, right_f=0.5, seq=2, client_id="B", now=0.7) == "accepted"
 
 
 def test_driver_lock_released_on_disconnect():
@@ -502,7 +521,7 @@ def test_gap_log_link_delivered_late(caplog):
     s.heartbeat(client_ts=1200.0, now=0.52)
     lines = _gap_lines(caplog)
     assert len(lines) == 1
-    assert "320 ms at the robot (limit 250 ms)" in lines[0]
+    assert "320 ms at the robot (limit 500 ms)" in lines[0]
     assert "100 ms on the phone clock: the link delivered late" in lines[0]
 
 
@@ -525,7 +544,7 @@ def test_gap_log_shows_full_length_of_a_gap_that_tripped(caplog):
     arm(s, now=0.0)
     s.drive(left_f=1.0, right_f=1.0, seq=1, client_ts=1000.0, now=0.05)
     s.tick(now=0.05)
-    assert s.tick(now=0.32) == "deadman_trip"
+    assert s.tick(now=0.57) == "deadman_trip"
     assert motor.last == NEUTRAL
     # The message that ends the gap arrives after the trip: still logged, and
     # it does not re-arm.
@@ -609,11 +628,11 @@ def test_gap_log_rate_limit_keeps_gaps_over_the_limit(caplog):
         t += 0.2
         s.heartbeat(client_ts=1000.0 * t, now=t)
     assert len(_gap_lines(caplog)) == 30
-    t += 0.3                                  # over the limit: always logged
+    t += 0.52                                 # over the 500 ms limit: always logged
     s.heartbeat(client_ts=1000.0 * t, now=t)
     lines = _gap_lines(caplog)
     assert len(lines) == 31
-    assert "300 ms at the robot" in lines[-1]
+    assert "520 ms at the robot" in lines[-1]
     assert "10 shorter gaps not logged" in lines[-1]
 
 
@@ -683,8 +702,8 @@ def test_real_watchdog_thread_trips_deadman_and_disarms():
             s.drive(left_f=1.0, right_f=1.0, seq=int(time.monotonic() * 1e6))
             time.sleep(0.02)
         assert s.armed is True
-        # Stop sending heartbeats; the deadman (250 ms) must trip within ~0.4 s.
-        time.sleep(0.4)
+        # Stop sending heartbeats; the deadman (500 ms) must trip within ~0.8 s.
+        time.sleep(0.8)
         assert s.armed is False
         assert s.tripped_reason == "deadman"
         assert motor.last == NEUTRAL

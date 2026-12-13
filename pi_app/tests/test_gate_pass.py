@@ -980,7 +980,7 @@ def test_handoff_needs_three_polls_and_not_aligned():
 def test_commit_too_long_aborts_before_committing():
     cfg = _cfg(camera_to_rear_m=4.5, max_commit_distance_m=5.5, heading_abort_deg=1.0, handoff_max_offset_m=0.02)
     # 1 deg * travel may fail geometric budget. Build a config that passes budget
-    # but D = 1.20 + 4.5 + 0.5 = 6.2 > 5.5.
+    # but D = 1.20 + 4.5 + clear_past (4.9) = 10.6 > the explicit 5.5 cap.
     # travel = 1.30+4.5=5.8, tan(0.5deg)*5.8+0.02 must be <= 0.215.
     cfg = GatePassConfig(
         camera_to_rear_m=4.5,
@@ -1121,11 +1121,18 @@ def test_committing_stall_collision_heading_timeout_lane_blocked():
 
 def test_commit_timeout_jumps_ahead():
     ctl, t = _drive_to(GatePassState.COMMITTING)
+    cfg = ctl._cfg
+    timeout = min(
+        cfg.commit_timeout_max_s,
+        (ctl._commit_d / max(1e-6, cfg.commit_speed_mps)) * 1.5 + 2.0,
+    )
+    # _drive_to returns one step after commit_since.
+    jump = t + timeout + 1.0
     out = ctl.update(
         _inp(
-            now=t + 20.0,
+            now=jump,
             analysis=_open_a(center=0.0, gate_z=1.2),
-            frame_ts=t + 20.0 - 0.02,
+            frame_ts=jump - 0.02,
             left_mps=0.39,
             right_mps=0.39,
             heading_deg=0.0,
@@ -1705,6 +1712,173 @@ def test_wide_gate_fov_aware_handoff_completes_cleanly(gap):
     assert ctl._commit_d <= cfg.max_commit_distance_m
 
 
+def _ground_mismatch_a(gate_z=2.5) -> GateAnalysis:
+    return GateAnalysis(
+        status=GateVerdict.UNKNOWN,
+        blocked_reason="ground_mismatch",
+        gate_z_m=gate_z,
+        barrier_score=0,
+        barrier_x_min_m=None,
+        barrier_x_max_m=None,
+        clear_width_m=0.0,
+        x_left_m=None,
+        x_right_m=None,
+        center_x_m=None,
+        bearing_deg=None,
+        free_runs=(),
+        look_ahead_z_m=None,
+        lane_valid_frac=None,
+    )
+
+
+def test_wide_gate_16ft_rollout_commits_8_73_and_stops_for_corridor_obstacle():
+    """A 2.7 m red-gate handoff rolls to 2.7 + 1.13 + 4.9 = 8.73 m.
+
+    The live corridor check still aborts mid-rollout. Mast height stays 1.50 m.
+    """
+    cfg = GatePassConfig()
+    assert cfg.clear_past_m == pytest.approx(4.9)
+    assert cfg.max_commit_distance_m == pytest.approx(10.0)
+    assert cfg.obstacle_max_height_m == pytest.approx(1.50)
+    GatePassConfig(max_commit_distance_m=12.0)
+    with pytest.raises(ValueError, match="max_commit_distance_m"):
+        GatePassConfig(max_commit_distance_m=12.01)
+
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    a = _open_a(center=0.0, gate_z=2.7, width=2.7)
+    out = None
+    for _ in range(cfg.handoff_polls):
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=a,
+                frame_ts=t - 0.02,
+                yaw_rate_dps=0.0,
+                heading_deg=0.0,
+                left_mps=0.39,
+                right_mps=0.39,
+            )
+        )
+        t += 0.07
+    assert out.state is GatePassState.COMMITTING, (out.state, out.exit_reason)
+    assert ctl._commit_d == pytest.approx(2.7 + 1.13 + 4.9)
+    for _ in range(20):
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=a,
+                frame_ts=t - 0.02,
+                yaw_rate_dps=0.0,
+                heading_deg=0.0,
+                left_mps=0.39,
+                right_mps=0.39,
+                corridor_distance_m=4.0,
+            )
+        )
+        t += 0.07
+        assert out.state is GatePassState.COMMITTING
+    assert 0.0 < ctl._travel_m < ctl._commit_d
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=a,
+            frame_ts=t - 0.02,
+            yaw_rate_dps=0.0,
+            heading_deg=0.0,
+            left_mps=0.39,
+            right_mps=0.39,
+            corridor_distance_m=0.5,
+        )
+    )
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "corridor_obstacle"
+    assert not out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
+
+
+def test_aligning_ground_mismatch_holds_neutral_then_gap_lost():
+    """Two pasture-pitch frames do not abort. Half a second of them does.
+
+    COMMITTING still aborts on the first ground_mismatch frame.
+    """
+    cfg = GatePassConfig()
+    assert cfg.align_ground_mismatch_abort_s == pytest.approx(0.5)
+
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    for _ in range(2):
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=_ground_mismatch_a(),
+                frame_ts=t - 0.02,
+                left_mps=0.39,
+                right_mps=0.39,
+                heading_deg=0.0,
+            )
+        )
+        assert out.state is GatePassState.ALIGNING
+        assert out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
+        t += 0.1
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=_open_a(center=0.0, gate_z=2.5, width=1.5),
+            frame_ts=t - 0.02,
+            yaw_rate_dps=0.0,
+            heading_deg=0.0,
+            left_mps=0.39,
+            right_mps=0.39,
+        )
+    )
+    assert out.state is GatePassState.ALIGNING
+    assert out.exit_reason is None
+    assert out.v_cmd == pytest.approx(cfg.creep_v_cmd)
+    assert out.yaw_cmd == 0.0
+
+    ctl, t0 = _drive_to(GatePassState.ALIGNING)
+    t = t0
+    while (t - t0) < cfg.align_ground_mismatch_abort_s - 1e-9:
+        out = ctl.update(
+            _inp(
+                now=t,
+                analysis=_ground_mismatch_a(),
+                frame_ts=t - 0.02,
+                left_mps=0.39,
+                right_mps=0.39,
+                heading_deg=0.0,
+            )
+        )
+        assert out.state is GatePassState.ALIGNING, (t - t0, out.exit_reason)
+        assert out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
+        t += 0.1
+    out = ctl.update(
+        _inp(
+            now=t0 + cfg.align_ground_mismatch_abort_s,
+            analysis=_ground_mismatch_a(),
+            frame_ts=t0 + cfg.align_ground_mismatch_abort_s - 0.02,
+            left_mps=0.39,
+            right_mps=0.39,
+            heading_deg=0.0,
+        )
+    )
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "gap_lost"
+    assert not out.drive and out.v_cmd == 0.0 and out.yaw_cmd == 0.0
+
+    ctl, t = _drive_to(GatePassState.COMMITTING)
+    out = ctl.update(
+        _inp(
+            now=t,
+            analysis=_ground_mismatch_a(),
+            frame_ts=t - 0.02,
+            left_mps=0.39,
+            right_mps=0.39,
+            heading_deg=0.0,
+        )
+    )
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "gap_lost"
+
+
 def test_one_post_leaving_fov_never_widens_lane_past_view():
     """The right post drops out of view mid-approach: the lane stops at the FOV edge."""
     cfg = _cfg()
@@ -1751,9 +1925,20 @@ def test_obstacle_in_last_0_3_m_before_handoff_aborts(dark):
     assert out.state is GatePassState.ABORTED
     assert out.exit_reason == "gap_lost"
     assert not out.drive and out.v_cmd == 0.0 and out.exit_to_manual
-    # It ended within open_lost_polls of the object appearing.
+    # A dark hole is a lane loss: abort within open_lost_polls. A solid box
+    # that sits on the ground reads ground_mismatch; ALIGNING holds neutral
+    # and aborts once that has lasted align_ground_mismatch_abort_s.
     first = next(i for i, r in enumerate(trace[1:], start=1) if r[2] <= appear_at)
-    assert len(trace) - 1 - first <= cfg.open_lost_polls
+    held = trace[first:]
+    if all(r[5].blocked_reason == "ground_mismatch" for r in held):
+        assert (len(trace) - 1 - first) * 0.07 <= cfg.align_ground_mismatch_abort_s + 0.07
+        assert all(
+            r[3].v_cmd == 0.0 and r[3].yaw_cmd == 0.0
+            for r in held
+            if r[0] is GatePassState.ALIGNING
+        )
+    else:
+        assert len(trace) - 1 - first <= cfg.open_lost_polls
 
 
 def test_handoff_needs_three_consecutive_polls_on_rendered_frames():

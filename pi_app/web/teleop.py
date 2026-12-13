@@ -34,7 +34,7 @@ file channel:
     coordination — last-writer-wins let it fight ``/drive`` or drive
     unsupervised under a latched ``/drive`` e-stop. Use ``/drive`` or the REST
     mirror below instead.
-  * ``TeleopSession`` owns a 250 ms server-side deadman, an arming ceremony, a
+  * ``TeleopSession`` owns a 500 ms server-side deadman, an arming ceremony, a
     latched e-stop, a speed cap, and a stale-command guard.
   * The **watchdog thread is the sole writer** to the command sink. The WS / REST
     handlers only mutate session state (last heartbeat, intent, seq). If the
@@ -74,10 +74,14 @@ DEFAULT_SPEED_CAPS = {"slow": 0.3, "normal": 0.6, "fast": 1.0}
 DEFAULT_SPEED_LEVEL = "slow"
 
 # Fail-safe timing.
-DEADMAN_TIMEOUT_S = 0.25   # >250 ms without a heartbeat while armed -> trip
+# 500 ms: still strictly under the controller's 600 ms phone-override window.
+# Outdoor Wi-Fi at the red gate (2026-12-13) delivered 100 ms heartbeats
+# 256-309 ms late; 250 ms tripped on that jitter. 500 ms absorbs a 310 ms
+# gap and still trips a 520 ms gap.
+DEADMAN_TIMEOUT_S = 0.50   # >500 ms without a heartbeat while armed -> trip
 STALE_COMMAND_S = 0.30     # drive commands older than this (by client clock) dropped
 ARM_HOLD_MIN_MS = 500      # UI press-and-hold floor before an arm message is honored
-WATCHDOG_HZ = 50.0         # watchdog tick rate (20 ms) — comfortably tighter than 250 ms
+WATCHDOG_HZ = 50.0         # watchdog tick rate (20 ms) — comfortably tighter than 500 ms
 
 # Heartbeat gap log (diagnosis only, 2026-12-06; it never changes the deadman).
 HB_GAP_LOG_S = 0.15            # log a gap this long between two messages of the armed driver
@@ -399,7 +403,7 @@ class TeleopSession:
           1. RC override   — RC disarm / RC e-stop forces session disarm.
           2. Latched e-stop — UI big-red-button.
           3. Disarmed       — nothing to enforce; ensure a stop was emitted.
-          4. Deadman        — armed but heartbeat older than 250 ms → trip.
+          4. Deadman        — armed but heartbeat older than 500 ms → trip.
           5. Driving        — armed + fresh → write the capped intent.
 
         Returns a short status for logging/telemetry. The watchdog thread calls
@@ -1102,7 +1106,7 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
             # Release the single-driver lock so the session does not stay armed
             # without an owner once this connection goes away (DEFECT-1). This
             # disarms via release_driver(); it does NOT replace the deadman — the
-            # watchdog still trips within 250 ms if heartbeats merely stop while a
+            # watchdog still trips within 500 ms if heartbeats merely stop while a
             # connection somehow lingers. We do not rely on this path to stop the
             # robot; it only clears ownership.
             try:
@@ -1985,7 +1989,7 @@ document.addEventListener('visibilitychange', function() {
     sendNeutral();
     stopDriveLoop();
   } else if (lastSt.armed) {
-    /* Back before the 250 ms deadman tripped (rare): the session is still
+    /* Back before the 500 ms deadman tripped (rare): the session is still
        armed, so a stopped loop would leave the stick dead with the chip
        saying ARMED. Sticks were zeroed on hide, so nothing moves until the
        operator touches the stick again. */
@@ -2298,7 +2302,7 @@ function renderAll() {
   /* deadman age */
   var dc = document.getElementById('c-dm');
   if (s.armed && s.heartbeat_age_ms != null) {
-    var pct = s.heartbeat_age_ms / (s.deadman_ms || 250);
+    var pct = s.heartbeat_age_ms / (s.deadman_ms || 500);
     dc.textContent = 'HB ' + s.heartbeat_age_ms + ' ms';
     dc.className   = 'chip' + (pct > 0.7 ? ' warn' : '');
   } else {

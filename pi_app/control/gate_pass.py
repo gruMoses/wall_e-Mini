@@ -210,8 +210,12 @@ class GatePassConfig:
     # Measured 2026-12-12: camera to the rear of the chassis / mast, 44.5 in
     # = 1.130 m.
     camera_to_rear_m: float = 1.13
-    clear_past_m: float = 0.5
-    max_commit_distance_m: float = 5.5
+    # Rear bumper this far past the gate plane (~16 ft) so an outward-opening
+    # farm gate swings clear. Red-gate field test 2026-12-13. The live BEV
+    # commit corridor, the 0.8 m person/animal stop and obstacle_max_height_m
+    # stay in force for the whole rollout.
+    clear_past_m: float = 4.9
+    max_commit_distance_m: float = 10.0
     # 2.5 deg, not 3.0: with the measured width (0.85 m) and rear (1.13 m),
     # 3.0 drifts 0.207 m over the 2.43 m travel, past the 0.200 m
     # half-clearance of a 1.25 m lane; 2.5 drifts 0.186 m (__post_init__).
@@ -221,11 +225,19 @@ class GatePassConfig:
     commit_speed_mps: float = 0.39
     collision_moving_ratio: float = 0.50
     collision_drop_ratio: float = 0.20
-    commit_timeout_max_s: float = 16.0
+    # Caps the (distance / speed) * 1.5 + 2 s formula. 10 m at 0.39 m/s is
+    # 40.5 s, so the cap stays above every legal commit, including the 16 ft
+    # rollout. A 16 s cap aborted that rollout before the gate could swing.
+    commit_timeout_max_s: float = 42.0
     corridor_abort_m: float = 1.0
     odometry_max_age_s: float = 0.2
     depth_stale_s: float = 0.5
     align_fresh_frame_s: float = 0.3
+    # ALIGNING only. A chassis pitch over pasture grass reports UNKNOWN /
+    # ground_mismatch for a frame or two (~0.2 s). Hold neutral and abort
+    # gap_lost only after this long of continuous ground_mismatch. COMMITTING
+    # still aborts on the first such frame.
+    align_ground_mismatch_abort_s: float = 0.5
     heading_stale_s: float = 0.5
     moved_distance_m: float = 0.05
     moved_heading_deg: float = 2.0
@@ -303,8 +315,8 @@ class GatePassConfig:
             raise ValueError("handoff_z_m must be > handoff_min_z_m")
         if not (0.0 < self.creep_v_cmd <= 0.4):
             raise ValueError("creep_v_cmd must be in (0, 0.4]")
-        if self.max_commit_distance_m > 6.0:
-            raise ValueError("max_commit_distance_m must be <= 6.0")
+        if self.max_commit_distance_m > 12.0:
+            raise ValueError("max_commit_distance_m must be <= 12.0")
         if self.heading_abort_deg <= 0.0:
             raise ValueError("heading_abort_deg must be > 0")
         if self.robot_width_m <= 0.0:
@@ -337,6 +349,7 @@ class GatePassConfig:
             "odometry_max_age_s",
             "depth_stale_s",
             "align_fresh_frame_s",
+            "align_ground_mismatch_abort_s",
             "heading_stale_s",
             "fresh_frame_max_age_s",
             "sticks_neutral_required_s",
@@ -1699,6 +1712,7 @@ class GatePassController:
         self._track_gate_z: Optional[float] = None
         self._last_fresh_ts: Optional[float] = None
         self._handoff_streak: int = 0
+        self._ground_mismatch_since: Optional[float] = None
         self._align_target_heading: Optional[float] = None
         self._target_heading: Optional[float] = None
         self._commit_d: float = 0.0
@@ -1782,6 +1796,7 @@ class GatePassController:
         self._track_gate_z = None
         self._last_fresh_ts = None
         self._handoff_streak = 0
+        self._ground_mismatch_since = None
         self._align_target_heading = None
         self._target_heading = None
         self._commit_d = 0.0
@@ -2275,6 +2290,23 @@ class GatePassController:
             # Signed wheel travel since ALIGNING began (wheels are fresh: _driving_abort).
             dt = 0.0 if self._last_now is None else max(0.0, inp.now - self._last_now)
             self._align_travel_m += 0.5 * (float(inp.left_mps) + float(inp.right_mps)) * dt
+            # Brief chassis pitch over pasture grass. Neutral until the ground
+            # plane returns. A sustained mismatch aborts; one or two frames do
+            # not. COMMITTING does not use this hold (it aborts on the first
+            # ground_mismatch frame below).
+            if (
+                analysis.status is GateVerdict.UNKNOWN
+                and analysis.blocked_reason == "ground_mismatch"
+            ):
+                if self._ground_mismatch_since is None:
+                    self._ground_mismatch_since = inp.now
+                self._handoff_streak = 0
+                if (inp.now - self._ground_mismatch_since) >= self._cfg.align_ground_mismatch_abort_s:
+                    self._last_now = inp.now
+                    return self._abort("gap_lost", inp, True)
+                self._last_now = inp.now
+                return self._output(drive=True, v_cmd=0.0, yaw_cmd=0.0, analysis=analysis)
+            self._ground_mismatch_since = None
             if fresh:
                 if analysis.status is not GateVerdict.OPEN:
                     if self._debouncer.non_open_streak >= self._cfg.open_lost_polls:

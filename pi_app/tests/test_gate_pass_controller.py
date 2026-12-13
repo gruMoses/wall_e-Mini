@@ -631,7 +631,7 @@ class TestCommitToComplete(_GateBase):
         self.watch_to_aligning()
         self.align_to_committing()
         d = self.c._gate_pass.snapshot()["commit_d"]
-        self.assertAlmostEqual(d, 1.25 + 1.13 + 0.5, delta=0.1)
+        self.assertAlmostEqual(d, 1.25 + 1.13 + 4.9, delta=0.1)
         last_drive = None
         for _ in range(200):
             _, _, tel = self.tick(_open_a(gate_z=1.2, width=1.35))
