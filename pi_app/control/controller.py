@@ -33,6 +33,10 @@ from pi_app.control.gesture_control import (
 )
 from pi_app.control.arms_up import ArmsUpDetector, PoseSample
 from pi_app.control.waypoint_nav import WaypointNavController, NavState, mix_to_bytes
+from pi_app.control.gate_pass import (
+    GatePassController, GatePassInput, GatePassOutput, GatePassRequest,
+    GatePassState, StopTierDet, gate_pass_config_from,
+)
 from pi_app.control.gps_heading_align import GpsHeadingAligner
 from pi_app.control.rpm_plausibility import (
     RpmPlausibilityConfig,
@@ -233,7 +237,10 @@ class Controller:
         # manual run, then the offset is kept for the life of the process,
         # including disarm. A service restart or an IMU frame break clears it.
         self._gps_heading_aligner = gps_heading_aligner
-        self._mode = "MANUAL"  # "MANUAL", "FOLLOW_ME", or "WAYPOINT_NAV"
+        # "MANUAL", "FOLLOW_ME", "WAYPOINT_NAV" or "GATE_PASS". Every check
+        # of the autonomous set goes through _is_autonomous_mode()
+        # (test_gate_pass_controller pins it).
+        self._mode = "MANUAL"
         self._obstacle_distance_m: float | None = None
         self._obstacle_age_s: float | None = None
         # Netting mute (2026-10-08, pi_app/control/netting_mute.py): the
@@ -399,6 +406,48 @@ class Controller:
         self._vesc_right_status_age_s: Optional[float] = None
         self._vesc_rx_thread_alive: Optional[bool] = None
 
+        # Gate pass (docs/gate_pass_design.md, pi_app/control/gate_pass.py).
+        # The state machine runs on the control thread only. The web thread
+        # queues operator requests (_gate_pass_pending, under
+        # _gate_pass_lock) and reads _gate_pass_status. Mode GATE_PASS is
+        # ALIGNING / COMMITTING only; the watch states stay MANUAL with the
+        # command held at neutral. Idle (IDLE, nothing queued) skips the
+        # update entirely.
+        _gp_app_cfg = getattr(config, "gate_pass", None)
+        self._gate_pass_enabled = bool(getattr(_gp_app_cfg, "enabled", False))
+        self._gate_pass_cfg = gate_pass_config_from(_gp_app_cfg)
+        self._gate_pass = GatePassController(self._gate_pass_cfg)
+        self._gate_pass_deadband = int(getattr(_gp_app_cfg, "motor_deadband_byte", 12))
+        self._gate_pass_lock = threading.Lock()
+        self._gate_pass_pending: Optional[GatePassRequest] = None
+        # A start request waits (warming) until the reader has published an
+        # analysis of a frame received after the request: the BEV only runs
+        # while asked for, so the first tick would otherwise see no analysis.
+        self._gate_pass_start_req: Optional[GatePassRequest] = None
+        self._gate_pass_warming_since: Optional[float] = None
+        # Latest OakDepthReader.get_gate_pass_analysis() (set by main.py).
+        self._gate_pass_result: Optional[dict] = None
+        # Stop-tier detections (person / stop-tier animal) for person-clear.
+        self._stop_tier_dets: tuple = ()
+        # PersonStopHold active (main.py, from the reader). Fail closed: a
+        # failed read sets it True.
+        self._person_stop_hold_active = False
+        self._gate_pass_sticks_neutral_since: Optional[float] = None
+        # Heading target handed to the IMU hold in COMMITTING (set once).
+        self._gate_pass_heading_target_set: Optional[float] = None
+        self._gate_pass_last_state = GatePassState.IDLE
+        self._gate_pass_refused: Optional[str] = None
+        self._gate_pass_status: dict = self._gate_pass_idle_status()
+
+    def _is_autonomous_mode(self) -> bool:
+        """The modes in which no operator holds the sticks.
+
+        Every autonomous-set decision in this file goes through here, so a
+        new mode cannot be missed by one of them (gate pass review MUST-FIX
+        6). MANUAL (RC or phone) is the only operator mode.
+        """
+        return self._mode in ("FOLLOW_ME", "WAYPOINT_NAV", "GATE_PASS")
+
     def _reset_imu_timestamp(self, now: float) -> None:
         """Reset the monotonic timestamp used to throttle IMU updates.
 
@@ -503,7 +552,7 @@ class Controller:
         itself: the starts are refused until the latch is cleared, and the
         operator restarts the mode by hand.
         """
-        if self._mode not in ("FOLLOW_ME", "WAYPOINT_NAV"):
+        if not self._is_autonomous_mode():
             return
         if not self._operator_estop_latched():
             return
@@ -521,6 +570,8 @@ class Controller:
             if self._gesture is not None:
                 self._gesture.notify_external_deactivation()
             telemetry["follow_me_exit_reason"] = "phone_estop"
+        elif left_mode == "GATE_PASS":
+            self._gate_pass_force_abort("phone_estop", telemetry)
         else:
             self._wp_align_since = None
             self._wp_align_index = None
@@ -611,6 +662,9 @@ class Controller:
             return "emergency"
         if self._mode != "MANUAL":
             return "mode"
+        if self._gate_pass.state is not GatePassState.IDLE:
+            # A reverse pulse during a watch would move the parked robot.
+            return "gate_pass"
         if self._charger_inhibit:
             return "charger"
         if self._vesc_pack_low_latched:
@@ -768,7 +822,9 @@ class Controller:
             fresh = _vision_fail_closed()
         if fresh.get("session_seen") is not True:
             return "first_packet"
-        if self._mode == "MANUAL" and bool(fresh.get("stale", True)):
+        # GATE_PASS aborts "vision_stale" earlier in the tick; this caps its
+        # forward at the autonomous floor (0) too, should a tick get here.
+        if self._mode in ("MANUAL", "GATE_PASS") and bool(fresh.get("stale", True)):
             return "stale"
         return None
 
@@ -911,6 +967,10 @@ class Controller:
             if self._operator_estop_latched():
                 _logger.warning("FOLLOW_ME start refused: phone E-STOP latched")
                 return False
+            if self._mode == "GATE_PASS":
+                # Cancel the pass first (a watch is ended by the start instead).
+                _logger.warning("FOLLOW_ME start refused: gate pass driving")
+                return False
             block, _ = self._pack_guard_autonomy_block()
             if block is not None:
                 _logger.warning("FOLLOW_ME start refused: pack guard %s", block)
@@ -1047,6 +1107,8 @@ class Controller:
             return "waypoint_nav_unavailable"
         if self._operator_estop_latched():
             return "phone_estop"
+        if self._mode == "GATE_PASS" or self._gate_pass.state is not GatePassState.IDLE:
+            return "gate_pass_active"
         block, _ = self._pack_guard_autonomy_block()
         if block is not None:
             return "pack_guard"
@@ -1195,7 +1257,12 @@ class Controller:
         run log.
         """
         block = self._pack_guard_block
-        if block is None or block == "latched" or self._mode not in ("FOLLOW_ME", "WAYPOINT_NAV"):
+        if block is None or not self._is_autonomous_mode():
+            return
+        # A latch ramps FOLLOW_ME / WAYPOINT_NAV down through the pack limit
+        # (above). GATE_PASS ends on any block, the latch included: the
+        # module aborts "pack_guard" on its own input as well.
+        if block == "latched" and self._mode != "GATE_PASS":
             return
         left_mode = self._mode
         self._mode = "MANUAL"
@@ -1211,6 +1278,8 @@ class Controller:
             if self._gesture is not None:
                 self._gesture.notify_external_deactivation()
             telemetry["follow_me_exit_reason"] = "pack_guard"
+        elif left_mode == "GATE_PASS":
+            self._gate_pass_force_abort("pack_guard", telemetry)
         else:
             self._wp_align_since = None
             self._wp_align_index = None
@@ -1251,6 +1320,480 @@ class Controller:
         """Return to MANUAL mode from waypoint nav."""
         if self._mode == "WAYPOINT_NAV":
             self._mode = "MANUAL"
+
+    # -- Gate pass (docs/gate_pass_design.md) ---------------------------------
+
+    _GATE_PASS_WATCH_STATES = (
+        GatePassState.WATCHING_CLOSED,
+        GatePassState.WATCHING_OPEN,
+        GatePassState.CONFIRM_OPEN,
+    )
+    # A start request waits this long at most for the first analysis.
+    GATE_PASS_WARMUP_S = 1.5
+
+    @staticmethod
+    def _gate_pass_idle_status() -> dict:
+        return {
+            "state": GatePassState.IDLE.value,
+            "gap_status": None,
+            "clear_width_m": None,
+            "center_x_m": None,
+            "gate_z_m": None,
+            "blocked_reason": None,
+            "lane_valid_frac": None,
+            "exit_reason": None,
+            "seen_closed": False,
+            "open_and_clear": False,
+            "refused": None,
+            "last_result": None,
+            "go_allowed": False,
+            "warming": False,
+            "pose_source": None,
+            "pose_tilt_deg": None,
+            "bev_ms": None,
+            "travel_m": None,
+            "commit_d_m": None,
+        }
+
+    def _gate_pass_start_refusal(self) -> Optional[str]:
+        """Provisional start check on the web thread. The module re-checks
+        every start gate on the control tick that applies the request."""
+        if not self._gate_pass_enabled:
+            return "disabled"
+        if not self._safety_state.is_armed:
+            return "disarm"
+        if self._calibration_mode:
+            return "mode_change"
+        if self._mode != "MANUAL":
+            return "mode_change"
+        if self._operator_estop_latched():
+            return "phone_estop"
+        if self._gate_pass.state is not GatePassState.IDLE or self._gate_pass_start_req is not None:
+            return "busy"
+        return None
+
+    def _gate_pass_queue(self, req: GatePassRequest) -> tuple[bool, str]:
+        with self._gate_pass_lock:
+            # A queued CANCEL is never overwritten by a later request.
+            if self._gate_pass_pending is GatePassRequest.CANCEL and req is not GatePassRequest.CANCEL:
+                return False, "cancel_pending"
+            self._gate_pass_pending = req
+        return True, "queued"
+
+    def request_gate_pass_watch(self) -> tuple[bool, str]:
+        """WATCH GATE (watch-for-open, the default). Web thread; queued.
+
+        Returns a provisional (ok, reason): the control thread applies the
+        request on its next tick and the module checks every start gate.
+        """
+        reason = self._gate_pass_start_refusal()
+        if reason is not None:
+            return False, reason
+        return self._gate_pass_queue(GatePassRequest.WATCH)
+
+    def request_gate_pass_already_open(self) -> tuple[bool, str]:
+        """ALREADY OPEN, step 1 of 2: CONFIRM_OPEN. Never drives by itself."""
+        reason = self._gate_pass_start_refusal()
+        if reason is not None:
+            return False, reason
+        return self._gate_pass_queue(GatePassRequest.ALREADY_OPEN)
+
+    def request_gate_pass_confirm_open(self) -> tuple[bool, str]:
+        """GO, step 2 of 2: honoured only in CONFIRM_OPEN with the gap OPEN
+        and clear (the module refuses it otherwise, and a GO on the same
+        tick as any abort condition loses to the abort)."""
+        if not self._gate_pass_enabled:
+            return False, "disabled"
+        if not self._safety_state.is_armed:
+            return False, "disarm"
+        if self._gate_pass.state is not GatePassState.CONFIRM_OPEN:
+            return False, "not_confirm_open"
+        with self._gate_pass_lock:
+            open_now = bool(self._gate_pass_status.get("open_and_clear"))
+        if not open_now:
+            return False, "not_open"
+        return self._gate_pass_queue(GatePassRequest.GO)
+
+    def request_gate_pass_cancel(self) -> tuple[bool, str]:
+        """STOP / CANCEL. Always accepted; applied on the next tick."""
+        return self._gate_pass_queue(GatePassRequest.CANCEL)
+
+    def get_gate_pass_status(self) -> dict:
+        """JSON-safe status snapshot for the web thread and the SSE."""
+        with self._gate_pass_lock:
+            st = dict(self._gate_pass_status)
+        st["enabled"] = self._gate_pass_enabled
+        st["mode"] = self._mode
+        st["armed"] = bool(self._safety_state.is_armed)
+        return st
+
+    @property
+    def gate_pass_module_config(self):
+        """The module GatePassConfig (config.gate_pass geometry applied)."""
+        return self._gate_pass_cfg
+
+    @property
+    def gate_pass_engaged(self) -> bool:
+        """True while a request, a watch or a pass needs the vision inputs."""
+        return (
+            self._gate_pass.state is not GatePassState.IDLE
+            or self._gate_pass_start_req is not None
+            or self._gate_pass_pending is not None
+        )
+
+    def gate_pass_reader_request(self) -> tuple[bool, Optional[float], Optional[float]]:
+        """(active, search_hint_m, committed_distance_m) for
+        OakDepthReader.set_gate_pass_request, written every tick by main.py.
+        Active while a start warms up, a watch runs or the robot drives."""
+        gp = self._gate_pass
+        active = (
+            self._gate_pass_start_req is not None
+            or gp.state in self._GATE_PASS_WATCH_STATES
+            or gp.is_driving
+        )
+        if not active:
+            return False, None, None
+        return True, gp.gate_search_hint_m, gp.committed_remaining_m
+
+    def set_gate_pass_analysis(self, result: Optional[dict]) -> None:
+        """Latest OakDepthReader.get_gate_pass_analysis() (main.py, each tick)."""
+        self._gate_pass_result = result if isinstance(result, dict) else None
+
+    def set_stop_tier_detections(self, detections) -> None:
+        """Stop-tier detections (persons and stop-tier animals) for the gate
+        pass person-clear rule: objects with ``label_name``/``z_m`` (and
+        ``depth_status``). A range that is not a positive finite number, or
+        a depth status other than "ok", is unknown (blocks)."""
+        out = []
+        for d in detections or ():
+            z = getattr(d, "z_m", None)
+            try:
+                zf = float(z)
+            except (TypeError, ValueError):
+                zf = float("nan")
+            ok = math.isfinite(zf) and zf > 0.0 and getattr(d, "depth_status", "ok") == "ok"
+            out.append(StopTierDet(label=str(getattr(d, "label_name", "?")), range_m=zf if ok else None))
+        self._stop_tier_dets = tuple(out)
+
+    def set_person_stop_hold_active(self, active: bool) -> None:
+        """PersonStopHold active (main.py). The gate pass never writes it."""
+        self._person_stop_hold_active = bool(active)
+
+    def _gate_pass_publish(self, status: dict) -> None:
+        with self._gate_pass_lock:
+            self._gate_pass_status = status
+
+    def _gate_pass_force_abort(self, reason: str, telemetry: Optional[dict]) -> None:
+        """End a warming start, a watch or a pass from a controller-level
+        exit (phone E-STOP, pack guard, RC stale, calibration). Mode MANUAL;
+        the caller decides how the slew stops."""
+        had_start = self._gate_pass_start_req is not None
+        self._gate_pass_start_req = None
+        self._gate_pass_warming_since = None
+        ended = self._gate_pass.force_abort(reason)
+        if self._mode == "GATE_PASS":
+            self._mode = "MANUAL"
+        self._gate_pass_heading_target_set = None
+        if not (ended or had_start):
+            return
+        if telemetry is not None:
+            telemetry["gate_pass_exit_reason"] = reason
+        _logger.warning("GATE_PASS ended: %s; the sticks have control", reason)
+        status = dict(self._gate_pass_status)
+        status.update(state=GatePassState.ABORTED.value, exit_reason=reason,
+                      last_result="ABORTED", go_allowed=False, warming=False)
+        self._gate_pass_publish(status)
+
+    def _gate_pass_sticks_neutral(self, rc: RCInputs, bt_override_bytes) -> bool:
+        """RC sticks inside the auto-disarm deadband and no phone drive
+        command (a phone heartbeat at exact neutral is not a command)."""
+        if not self._sticks_within_auto_disarm_deadband(rc):
+            return False
+        if bt_override_bytes is not None:
+            return tuple(int(b) for b in bt_override_bytes) == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+        return True
+
+    def _gate_pass_wheels(self, mono_now: float) -> tuple[Optional[float], Optional[float], float]:
+        """(left_mps, right_mps, age_s) measured, wheel_ground_scale applied.
+
+        None when either side has no plausible eRPM (stale VESC frames and
+        the RPM plausibility gate null them). The age adds the per-motor
+        STATUS frame ages to the time since the last poll (fail late)."""
+        lr, rr = self._actual_left_rpm, self._actual_right_rpm
+        if lr is None or rr is None or self._telem_last_valid <= 0.0:
+            return None, None, float("inf")
+        vc = getattr(config, "vesc", None)
+        kw = dict(
+            motor_poles=int(getattr(vc, "motor_poles", 14)),
+            drive_gear_ratio=float(getattr(vc, "drive_gear_ratio", 1.0)),
+            wheel_radius_m=float(getattr(vc, "wheel_radius_m", 0.085)),
+            ground_speed_scale=float(getattr(vc, "wheel_ground_scale", 1.0)),
+        )
+        try:
+            left = erpm_to_wheel_mps(float(lr), **kw)
+            right = erpm_to_wheel_mps(float(rr), **kw)
+        except (TypeError, ValueError):
+            return None, None, float("inf")
+        age = max(0.0, mono_now - self._telem_last_valid)
+        status_ages = [a for a in (self._vesc_left_status_age_s, self._vesc_right_status_age_s)
+                       if isinstance(a, (int, float))]
+        if status_ages:
+            age += max(0.0, max(float(a) for a in status_ages))
+        return left, right, age
+
+    def _gate_pass_heading(self, mono_now: float) -> tuple[Optional[float], float, bool, Optional[float]]:
+        """(heading_deg raw IMU frame, age_s, valid, yaw_rate_dps)."""
+        imu = self._imu_compensator
+        if imu is None:
+            return None, float("inf"), False, None
+        try:
+            st = imu.get_status()
+            heading = float(st.heading_deg)
+            yaw_rate = float(st.yaw_rate_dps)
+            age = float(imu.heading_age_s(mono_now))
+            valid = (
+                not bool(getattr(st, "heading_stale", False))
+                and self._imu_heading_valid_for_odometry(True)
+            )
+        except Exception:
+            return None, float("inf"), False, None
+        return heading, age, valid, yaw_rate
+
+    def _run_gate_pass(
+        self,
+        telemetry: dict,
+        mono_now: float,
+        rc: RCInputs,
+        bt_override_bytes,
+        rc_live: bool,
+        mode_change: bool,
+    ) -> Optional[GatePassOutput]:
+        """One gate-pass tick, after every controller-level autonomy exit and
+        before the command is computed. Sets the mode (GATE_PASS only while
+        the module drives) and returns the module output, or None when idle.
+        """
+        neutral = self._gate_pass_sticks_neutral(rc, bt_override_bytes)
+        if neutral:
+            if self._gate_pass_sticks_neutral_since is None:
+                self._gate_pass_sticks_neutral_since = mono_now
+        else:
+            self._gate_pass_sticks_neutral_since = None
+
+        with self._gate_pass_lock:
+            req = self._gate_pass_pending
+            self._gate_pass_pending = None
+        gp = self._gate_pass
+
+        if req in (GatePassRequest.WATCH, GatePassRequest.ALREADY_OPEN):
+            if gp.state is GatePassState.IDLE and self._gate_pass_start_req is None:
+                # Start the BEV first; the request reaches the module with
+                # an analysis of a frame received after it (or after the
+                # warm-up, when the module refuses it as depth_stale).
+                self._gate_pass_start_req = req
+                self._gate_pass_warming_since = mono_now
+                self._gate_pass_refused = None
+            else:
+                self._gate_pass_refused = "busy"
+            req = None
+        elif req is GatePassRequest.CANCEL and self._gate_pass_start_req is not None:
+            self._gate_pass_start_req = None
+            self._gate_pass_warming_since = None
+            self._gate_pass_refused = None
+            status = dict(self._gate_pass_status)
+            status.update(warming=False, exit_reason="operator_cancel", last_result="ABORTED")
+            self._gate_pass_publish(status)
+
+        if self._gate_pass_start_req is not None and req is None:
+            res = self._gate_pass_result or {}
+            since = self._gate_pass_warming_since or mono_now
+            ts = res.get("frame_ts")
+            ready = isinstance(ts, (int, float)) and float(ts) > since
+            if ready or (mono_now - since) >= self.GATE_PASS_WARMUP_S:
+                req = self._gate_pass_start_req
+                self._gate_pass_start_req = None
+                self._gate_pass_warming_since = None
+            else:
+                status = dict(self._gate_pass_status)
+                status.update(warming=True, refused=None)
+                self._gate_pass_publish(status)
+
+        if gp.state is GatePassState.IDLE and req is None:
+            # Idle: no update, no BEV. GATE_PASS cannot outlive its module.
+            if self._mode == "GATE_PASS":
+                self._mode = "MANUAL"
+            return None
+
+        heading, heading_age, heading_valid, yaw_rate = self._gate_pass_heading(mono_now)
+        left_mps, right_mps, wheel_age = self._gate_pass_wheels(mono_now)
+        fresh = self._vision_freshness_now()
+        vision_fresh = (
+            isinstance(fresh, dict)
+            and not bool(fresh.get("stale", True))
+            and fresh.get("session_seen") is True
+        )
+        res = self._gate_pass_result or {}
+        analysis = res.get("analysis")
+        frame_ts = res.get("frame_ts") if analysis is not None else None
+        oa_stale_s = float(getattr(getattr(config, "obstacle_avoidance", None), "stale_timeout_s", 0.5))
+        depth_age = self._obstacle_age_s if self._obstacle_age_s is not None else float("inf")
+        corridor = self._obstacle_distance_m if depth_age <= oa_stale_s else None
+        with self._twitch_lock:
+            twitch_on = bool(self._twitch_test_latched or self._twitch_active)
+        other_mode = (
+            mode_change
+            or self._mode not in ("MANUAL", "GATE_PASS")
+            or bool(self._safety_state.emergency_active)
+            or (gp.is_driving and self._mode != "GATE_PASS")
+            or twitch_on
+        )
+        since = self._gate_pass_sticks_neutral_since
+        inp = GatePassInput(
+            now=mono_now,
+            request=req,
+            armed=bool(self._safety_state.is_armed),
+            rc_live=bool(rc_live),
+            sticks_neutral=neutral,
+            sticks_neutral_s=(mono_now - since) if since is not None else 0.0,
+            phone_estop=self._operator_estop_latched(),
+            other_mode_requested=other_mode,
+            charger_inhibit=bool(self._charger_inhibit),
+            pack_guard_block=self._pack_guard_block is not None,
+            depth_age_s=float(depth_age),
+            frame_ts=frame_ts,
+            analysis=analysis,
+            # The live flag: a stale stream never reads as "no one there".
+            vision_fresh=vision_fresh,
+            stop_tier=self._stop_tier_dets,
+            person_hold_active=bool(self._person_stop_hold_active),
+            heading_deg=heading,
+            heading_age_s=heading_age,
+            heading_valid=heading_valid,
+            yaw_rate_dps=yaw_rate,
+            left_mps=left_mps,
+            right_mps=right_mps,
+            wheel_age_s=wheel_age,
+            commanded_mps=0.0,
+            corridor_distance_m=corridor,
+            in_calibration=bool(self._calibration_mode),
+        )
+        out = gp.update(inp)
+
+        if out.refused is not None:
+            self._gate_pass_refused = out.refused
+            _logger.warning("GATE_PASS request refused: %s", out.refused)
+        if out.enter_gate_pass_mode and out.drive:
+            self._mode = "GATE_PASS"
+            self._gate_pass_heading_target_set = None
+            self._gate_pass_refused = None
+            # The start ramps at the GATE_PASS rates from neutral (never a
+            # snap_first_command step); the watch kept the output neutral.
+            if (self._slew_last_left == CENTER_OUTPUT_VALUE
+                    and self._slew_last_right == CENTER_OUTPUT_VALUE):
+                self._hold_slew_at_neutral(mono_now)
+            _logger.warning("GATE_PASS started: lane %.2f m, centre %+.2f m, gate %.2f m",
+                            float(out.status.get("clear_width_m") or 0.0),
+                            float(out.status.get("center_x_m") or 0.0),
+                            float(out.status.get("gate_z_m") or 0.0))
+        if out.exit_to_manual or (self._mode == "GATE_PASS" and not out.drive):
+            # MANUAL now; this tick's target is the sticks. COMPLETE ramps to
+            # them through the slew at the MANUAL rates. An abort stops at
+            # once like the phone E-STOP / pack-guard exits: the slew is
+            # pinned at neutral (never a jump to a held stick; the stick then
+            # ramps up from neutral). A DECEL ramp would run the creep one
+            # more tick, and the 0.8 m hard stop does not see a neutral
+            # (MANUAL) target (Grok 01a1ccd5).
+            if self._mode == "GATE_PASS":
+                self._mode = "MANUAL"
+            self._gate_pass_heading_target_set = None
+            if out.exit_reason != "complete":
+                self._hold_slew_at_neutral(mono_now)
+            telemetry["gate_pass_exit_reason"] = out.exit_reason
+            _logger.warning("GATE_PASS ended: %s; the sticks have control", out.exit_reason)
+        elif out.drive and self._mode != "GATE_PASS":
+            # Unreachable (other_mode_requested aborts it); fail closed.
+            gp.force_abort("mode_change")
+            telemetry["gate_pass_exit_reason"] = "mode_change"
+            out = None
+        if (out is not None and "gate_pass_exit_reason" not in telemetry
+                and gp.state in (GatePassState.ABORTED, GatePassState.COMPLETE)):
+            telemetry["gate_pass_exit_reason"] = out.exit_reason  # a watch that ended
+
+        state = gp.state
+        if state is not self._gate_pass_last_state:
+            telemetry["gate_pass_event"] = {
+                "from": self._gate_pass_last_state.value,
+                "to": state.value,
+                "exit_reason": out.exit_reason if out is not None else "mode_change",
+                "analysis": out.status if out is not None else None,
+            }
+            if state not in (GatePassState.IDLE,):
+                _logger.info("GATE_PASS state %s -> %s", self._gate_pass_last_state.value, state.value)
+            self._gate_pass_last_state = state
+
+        status = dict(out.status) if out is not None else self._gate_pass_idle_status()
+        snap = gp.snapshot()
+        prev = self._gate_pass_status
+        last_result = prev.get("last_result")
+        exit_reason = status.get("exit_reason") or prev.get("exit_reason")
+        if state is GatePassState.COMPLETE:
+            last_result = "COMPLETE"
+        elif state is GatePassState.ABORTED:
+            last_result = "ABORTED"
+        elif state in self._GATE_PASS_WATCH_STATES and req in (
+            GatePassRequest.WATCH, GatePassRequest.ALREADY_OPEN
+        ):
+            last_result, exit_reason = None, None  # a new run starts clean
+        build_ms = res.get("build_ms")
+        analyze_ms = res.get("analyze_ms")
+        bev_ms = (
+            round(float(build_ms) + float(analyze_ms), 2)
+            if isinstance(build_ms, (int, float)) and isinstance(analyze_ms, (int, float))
+            else None
+        )
+        status.update(
+            state=state.value,
+            exit_reason=exit_reason,
+            last_result=last_result,
+            refused=self._gate_pass_refused,
+            warming=self._gate_pass_start_req is not None,
+            go_allowed=bool(
+                state is GatePassState.CONFIRM_OPEN
+                and status.get("open_and_clear")
+                and status.get("gap_status") == "OPEN"
+                and self._safety_state.is_armed
+            ),
+            pose_source=res.get("pose_source"),
+            pose_tilt_deg=res.get("pose_tilt_deg"),
+            bev_ms=bev_ms,
+            travel_m=round(float(snap.get("travel_m") or 0.0), 3) if gp.is_driving else None,
+            commit_d_m=round(float(snap.get("commit_d") or 0.0), 3)
+            if state is GatePassState.COMMITTING else None,
+        )
+        self._gate_pass_publish(status)
+        return out
+
+    def _gate_pass_imu_correction(self, out: Optional[GatePassOutput], mono_now: float) -> Optional[float]:
+        """IMU heading hold for GATE_PASS: none in ALIGNING (the camera
+        bearing steers, as WAYPOINT_NAV ALIGN), and in COMMITTING the hold on
+        the heading latched at the handoff. The target is handed over ONCE
+        (integral cleared); it is never re-captured from the live heading."""
+        imu = self._imu_compensator
+        if (
+            imu is None
+            or out is None
+            or out.state is not GatePassState.COMMITTING
+            or out.target_heading_deg is None
+        ):
+            # Keep the IMU dt short so the first COMMITTING tick is not a
+            # long-dt PID step.
+            self._last_imu_update = mono_now
+            return None
+        target = float(out.target_heading_deg)
+        if self._gate_pass_heading_target_set != target:
+            imu.set_target_heading(target, reset_integral_jump_deg=0.0)
+            self._gate_pass_heading_target_set = target
+            self._last_imu_update = mono_now - self._imu_update_interval
+        return self._apply_imu_compensation(0.0, mono_now)
 
     @staticmethod
     def _scale_toward_neutral(byte_val: int, scale: float) -> int:
@@ -1646,7 +2189,8 @@ class Controller:
             return 1e9, 1e9
         if mode == "FOLLOW_ME":
             return float(slewc.follow_me_accel_bps), float(slewc.follow_me_decel_bps)
-        if mode == "WAYPOINT_NAV":
+        # GATE_PASS creeps at the WAYPOINT_NAV rates (design 5.7 item 5).
+        if mode in ("WAYPOINT_NAV", "GATE_PASS"):
             return float(slewc.waypoint_nav_accel_bps), float(slewc.waypoint_nav_decel_bps)
         return float(slewc.manual_accel_bps), float(slewc.manual_decel_bps)
 
@@ -2594,6 +3138,9 @@ class Controller:
                 "rc_stale": True,
                 "rc_age_s": rc_age if math.isfinite(rc_age) else None,
             }
+            # Ends a watch or a pass (the mode is MANUAL already, above).
+            self._gate_pass_force_abort("rc_stale", rc_telem)
+            rc_telem["gate_pass"] = self._gate_pass_status
             self._merge_vision_telemetry(rc_telem)
             self._stamp_auto_disarm_telemetry(rc_telem, mono_now)
             self._end_vision_tick()
@@ -2718,6 +3265,8 @@ class Controller:
                 "is_armed": self._safety_state.is_armed,
                 "emergency_active": self._safety_state.emergency_active,
             }
+            # The wizard owns the motors: no watch or pass survives it.
+            self._gate_pass_force_abort("mode_change", cal_telem)
             if midband_disarm is not None:
                 cal_telem["arm_midband_disarm"] = midband_disarm
             if rc_no_signal_events:
@@ -2735,9 +3284,20 @@ class Controller:
         self._pack_guard_block, self._pack_guard_block_status = self._pack_guard_autonomy_block()
 
         # React to mode transitions from safety events
+        gate_pass_mode_change = False
         for ev in events:
             if ev is SafetyEvent.FOLLOW_ME_ENTERED:
-                if self._pack_guard_block is not None:
+                if self._mode == "GATE_PASS":
+                    # A ch4 flip during a pass ends the pass (mode_change, to
+                    # MANUAL); it does not start FOLLOW_ME. A restart needs
+                    # ch4 low and a new edge, as after any refusal.
+                    self._safety_state.set_follow_me_active(False)
+                    self._mark_follow_me_ended()
+                    gate_pass_mode_change = True
+                    telemetry["follow_me_activation_blocked"] = "gate_pass"
+                    self._note_follow_me_refusal("gate_pass", mono_now)
+                    _logger.warning("FOLLOW_ME start refused: gate pass driving (the pass ends)")
+                elif self._pack_guard_block is not None:
                     self._mode = "MANUAL"
                     self._safety_state.set_follow_me_active(False)
                     # A refused start also ends FOLLOW_ME: a later start
@@ -2778,8 +3338,9 @@ class Controller:
                 self._mode = "MANUAL"
                 if self._gesture is not None:
                     self._gesture.notify_external_deactivation()
-        # Disarm exits waypoint nav
-        if not self._safety_state.is_armed and self._mode == "WAYPOINT_NAV":
+        # Disarm exits waypoint nav and gate pass (the module also aborts
+        # "disarm" on this tick, below).
+        if not self._safety_state.is_armed and self._mode in ("WAYPOINT_NAV", "GATE_PASS"):
             self._mode = "MANUAL"
 
         # Hand-gesture Follow Me activation/deactivation
@@ -2808,6 +3369,12 @@ class Controller:
                     gesture_event = None  # cannot activate
                     gesture_status["event"] = None
                     gesture_status["event_reason"] = "blocked_phone_estop"
+                elif self._mode == "GATE_PASS":
+                    # Not a FOLLOW_ME start; it ends the pass (mode_change).
+                    gesture_event = None
+                    gesture_status["event"] = None
+                    gesture_status["event_reason"] = "blocked_gate_pass"
+                    gate_pass_mode_change = True
                 else:
                     self._mode = "FOLLOW_ME"
                     self._safety_state.set_follow_me_active(True)
@@ -2843,6 +3410,17 @@ class Controller:
         self._leave_waypoint_nav_if_unsafe(telemetry, mono_now)
         # And both autonomous modes while the pack guard blocks them.
         self._leave_autonomy_if_pack_guarded(telemetry, mono_now)
+        # Gate pass: after every exit above, before the command. It sets the
+        # mode (GATE_PASS only while the module drives). Idle: one early
+        # return, no BEV, no allocation.
+        gp_out = self._run_gate_pass(
+            telemetry, mono_now, rc, bt_override_bytes,
+            rc_live=not tracks_forced, mode_change=gate_pass_mode_change,
+        )
+        gp_watching = (
+            self._mode == "MANUAL" and self._gate_pass.state in self._GATE_PASS_WATCH_STATES
+        )
+        telemetry["gate_pass"] = self._gate_pass_status
 
         # Command computation
         telemetry["mode"] = self._mode
@@ -2874,6 +3452,27 @@ class Controller:
             left = autonomy_cmd.left_byte
             right = autonomy_cmd.right_byte
             steering_input = autonomy_cmd.steering_input
+        elif self._mode == "GATE_PASS":
+            # ALIGNING / COMMITTING. Phone override bytes are ignored here
+            # (a non-neutral phone command ended the pass above: "stick").
+            if gp_out is not None and gp_out.drive:
+                left, right = mix_to_bytes(
+                    gp_out.v_cmd, gp_out.yaw_cmd,
+                    deadband_byte=self._gate_pass_deadband,
+                    neutral=CENTER_OUTPUT_VALUE, half_range=127,
+                )
+            else:
+                left = right = self.NEUTRAL
+            steering_input = 0.0
+            autonomy_cmd = AutonomyCommand(
+                source="GATE_PASS", left_byte=left, right_byte=right,
+                steering_input=0.0, nav_state=self._gate_pass.state.value,
+            )
+        elif gp_watching:
+            # WATCHING_* / CONFIRM_OPEN: parked. A stick or a phone command
+            # ended the watch above, so this holds only neutral sticks.
+            left = right = self.NEUTRAL
+            steering_input = 0.0
         elif bt_override_bytes is not None:
             left, right = bt_override_bytes
             steering_input = self._bytes_to_steering_input(left, right)
@@ -2917,6 +3516,8 @@ class Controller:
             imu_correction = None
             if self._imu_compensator is not None:
                 self._imu_compensator.reset_target_heading()
+        elif self._mode == "GATE_PASS":
+            imu_correction = self._gate_pass_imu_correction(gp_out, mono_now)
         else:
             imu_correction = self._apply_imu_compensation(steering_input, mono_now)
         if wp_in_align:
@@ -2951,7 +3552,7 @@ class Controller:
         # separate manual_rc_forward_intent flag below; corrected motor output
         # and equal reverse RC commands must never qualify it.
         manual_rc_forward_intent = False
-        if self._mode in ("FOLLOW_ME", "WAYPOINT_NAV"):
+        if self._is_autonomous_mode():
             left_diff = abs(left - CENTER_OUTPUT_VALUE)
             right_diff = abs(right - CENTER_OUTPUT_VALUE)
             moving_ok = max(left_diff, right_diff) >= 4
@@ -2971,7 +3572,7 @@ class Controller:
             manual_rc_forward_intent = d1 >= min_th and d2 >= min_th
 
         # Determine equal_ok based on input source
-        if self._mode in ("FOLLOW_ME", "WAYPOINT_NAV"):
+        if self._is_autonomous_mode():
             abs_diff = abs(left - right)
             equal_abs_ok = abs_diff <= 10
             max_abs = max(abs(left - CENTER_OUTPUT_VALUE), abs(right - CENTER_OUTPUT_VALUE), 1)

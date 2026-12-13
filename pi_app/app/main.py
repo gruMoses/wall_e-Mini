@@ -503,6 +503,15 @@ def run() -> int:
             charge_manager = None
     else:
         print("Charger plug manager disabled (config.charger_plug.enabled + host or mac, and the BMS)")
+    if oak_reader is not None and callable(getattr(oak_reader, "configure_gate_pass", None)):
+        # The controller's module config (config.gate_pass geometry) for the
+        # vision thread's BEV; nothing runs until a gate pass is requested.
+        _gp_app = getattr(config, "gate_pass", None)
+        oak_reader.configure_gate_pass(
+            module_cfg=controller.gate_pass_module_config,
+            gravity_pose_enabled=bool(getattr(_gp_app, "gravity_pose_enabled", True)),
+            latency_log_s=float(getattr(_gp_app, "latency_log_s", 60.0)),
+        )
     if oak_reader is not None:
         _fresh_fn = getattr(oak_reader, "get_detection_freshness", None)
         if callable(_fresh_fn):
@@ -621,6 +630,7 @@ def run() -> int:
             hold_s=float(getattr(config.obstacle_avoidance, "person_stop_hold_neutral_hold_s", 0.25)),
         )
         _person_hold_input_err_logged = False
+        _gp_reader_active = False  # last gate-pass BEV request sent to the reader
         last_imu_heading_deg = None
         last_imu_yaw_rate_dps = None
         # IMU stall events for the JSON log (2026-11-06: 38.8 h of a dead
@@ -777,7 +787,56 @@ def run() -> int:
                         if not _bms_cell_feed_err_logged:
                             _bms_cell_feed_err_logged = True
                             print(f"\nBMS cell feed to the VESC pack guard failed: {_cell_exc}")
+            # Gate pass inputs (docs/gate_pass_design.md): only while a
+            # request, a watch or a pass is on. The latest BEV analysis, the
+            # stop-tier detections (person-clear) and the person stop hold
+            # (a failed read counts as a hold: fail closed).
+            if oak_reader is not None and controller.gate_pass_engaged:
+                try:
+                    controller.set_gate_pass_analysis(oak_reader.get_gate_pass_analysis())
+                except Exception:
+                    controller.set_gate_pass_analysis(None)
+                try:
+                    controller.set_stop_tier_detections([
+                        d for d in oak_reader.get_all_detections()
+                        if getattr(d, "safety_tier", "") == "stop"
+                    ])
+                except Exception:
+                    # Unknown range: blocks the start and aborts a pass.
+                    from types import SimpleNamespace
+                    controller.set_stop_tier_detections(
+                        [SimpleNamespace(label_name="unreadable", z_m=None)]
+                    )
+                try:
+                    _gp_hold = oak_reader.get_person_stop_hold()
+                    controller.set_person_stop_hold_active(
+                        not isinstance(_gp_hold, dict) or bool(_gp_hold.get("active"))
+                    )
+                except Exception:
+                    controller.set_person_stop_hold_active(True)
             cmd, events, telem = controller.process(rc, bt_override_bytes=bt_override)
+            # Gate pass: tell the vision thread whether to run the BEV (a
+            # level each tick while on; one False write when it ends).
+            if oak_reader is not None:
+                try:
+                    _gp_req = controller.gate_pass_reader_request()
+                    if _gp_req[0] or _gp_reader_active:
+                        oak_reader.set_gate_pass_request(*_gp_req)
+                        _gp_reader_active = bool(_gp_req[0])
+                except Exception:
+                    pass
+            _gp_event = telem.get("gate_pass_event")
+            if isinstance(_gp_event, dict) and log_fh is not None:
+                try:
+                    log_fh.write(json.dumps({
+                        "type": "event",
+                        "event": "gate_pass",
+                        **_gp_event,
+                        "ts": round(time.time(), 3),
+                    }) + "\n")
+                    log_fh.flush()
+                except Exception:
+                    pass
             _nm = telem.get("netting_mute")
             if isinstance(_nm, dict) and _nm.get("event"):
                 if _nm["event"] == "dropped":
@@ -1499,6 +1558,12 @@ def run() -> int:
                         bms_link=bms_link,
                         gps_gsv=_gps_gsv_for_log,
                     )
+                    # Gate pass status while a request, watch or pass is on.
+                    _gp_status = telem.get("gate_pass")
+                    if isinstance(_gp_status, dict) and (
+                        _gp_status.get("state") not in (None, "IDLE") or _gp_status.get("warming")
+                    ):
+                        log_obj["gate_pass"] = _gp_status
                     line = json.dumps(log_obj)
                     # Do not print structured JSON to console; keep file logging only
                     if log_fh is not None:

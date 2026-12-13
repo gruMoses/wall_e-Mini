@@ -246,6 +246,32 @@ class GatePassConfig:
         return int(round((self.z_max_m - self.z_min_m) / self.cell_m))
 
 
+# Fields that config.GatePassConfig (the app config) overrides. The module
+# never imports config; the caller passes config.config.gate_pass.
+MEASURED_FIELDS = (
+    "obstacle_max_height_m",
+    "camera_to_rear_m",
+    "camera_x_offset_m",
+    "camera_height_m",
+    "robot_width_m",
+    "heading_abort_deg",
+)
+
+
+def gate_pass_config_from(app_cfg: Any) -> GatePassConfig:
+    """Module config with the app config's measured geometry applied.
+
+    A missing attribute keeps the module default. __post_init__ still checks
+    the result (a bad override raises).
+    """
+    kw = {}
+    for name in MEASURED_FIELDS:
+        value = getattr(app_cfg, name, None)
+        if value is not None:
+            kw[name] = float(value)
+    return GatePassConfig(**kw)
+
+
 @dataclass(frozen=True)
 class CameraPose:
     height_m: float
@@ -1216,6 +1242,34 @@ class GatePassController:
         if self._state is not GatePassState.ALIGNING:
             return None
         return self._track_gate_z
+
+    @property
+    def committed_remaining_m(self) -> Optional[float]:
+        """Remaining commit travel for analyze_gate_bev(committed_distance_m=...).
+
+        None outside COMMITTING. Never below one cell, so the look-ahead
+        keeps covering the nose until COMPLETE.
+        """
+        if self._state is not GatePassState.COMMITTING:
+            return None
+        return max(self._cfg.cell_m, self._commit_d - self._travel_m)
+
+    @property
+    def is_driving(self) -> bool:
+        return self._state in (GatePassState.ALIGNING, GatePassState.COMMITTING)
+
+    def force_abort(self, reason: str) -> bool:
+        """End a running pass or watch now (the caller's own abort, e.g. a
+        controller-level exit that already left the mode). It can only stop:
+        it never starts, drives or releases anything. Returns True when a
+        pass or watch was ended. IDLE, COMPLETE and ABORTED are unchanged.
+        """
+        if self._state in (GatePassState.IDLE, GatePassState.COMPLETE, GatePassState.ABORTED):
+            return False
+        self._state = GatePassState.ABORTED
+        self._exit_reason = str(reason)
+        self._target_heading = None
+        return True
 
     def snapshot(self) -> dict:
         return {

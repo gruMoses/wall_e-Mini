@@ -1471,6 +1471,28 @@ class OakDepthReader:
         self._chip_temp_mss_c: float | None = None
         self._last_chip_temp_poll_t: float = 0.0
         self._depth_stats_counter = 0
+        # Gate pass (pi_app/control/gate_pass.py, docs/gate_pass_design.md):
+        # the BEV + gap analysis runs on the vision thread after each depth
+        # poll ONLY while the controller asks for it (set_gate_pass_request).
+        # Idle cost: one locked bool read per poll. Written by the control
+        # thread under _lock; the _gp_* scratch fields below are the vision
+        # thread's own.
+        self._gate_pass_active = False
+        self._gate_pass_hint_m: Optional[float] = None
+        self._gate_pass_committed_m: Optional[float] = None
+        self._gate_pass_result: Optional[dict] = None
+        self._gate_pass_module_cfg = None
+        self._gate_pass_gravity_enabled = True
+        self._gate_pass_latency_log_s = 60.0
+        self._gate_pass_session = 0  # bumped on each activation
+        self._gp_session_seen = -1
+        self._gp_last_frame_ts = 0.0
+        self._gp_pose = None
+        self._gp_pose_deadline = 0.0
+        self._gp_accel: list = []
+        self._gp_lat_ms: list = []
+        self._gp_lat_log_t = 0.0
+        self._gp_err_logged = False
         self._rgb_poll_enabled = False
         self._rgb_always_poll = False  # set True for YOLO (passthrough monitoring)
         # Pose worker needs the same 640x480 preview the hand/web path uses.
@@ -1787,6 +1809,176 @@ class OakDepthReader:
         """
         with self._lock:
             return list(self._all_dets_state.detections)
+
+    # -- Gate pass (opt-in BEV analysis) --------------------------------------
+
+    def configure_gate_pass(self, module_cfg=None, gravity_pose_enabled: bool = True,
+                            latency_log_s: float = 60.0) -> None:
+        """Set the gate-pass module config (pi_app.control.gate_pass.GatePassConfig).
+
+        None = built from config.gate_pass at the first activation.
+        """
+        with self._lock:
+            self._gate_pass_module_cfg = module_cfg
+            self._gate_pass_gravity_enabled = bool(gravity_pose_enabled)
+            self._gate_pass_latency_log_s = float(latency_log_s)
+
+    def set_gate_pass_request(self, active: bool, search_hint_m: Optional[float] = None,
+                              committed_distance_m: Optional[float] = None) -> None:
+        """Control-loop request, written every tick (a level, not an event).
+
+        ``active``: run build_bev + analyze_gate_bev on each new depth frame.
+        ``search_hint_m``: GatePassController.gate_search_hint_m (ALIGNING).
+        ``committed_distance_m``: remaining commit travel (COMMITTING).
+        False drops the last analysis, so a stale one is never served to the
+        next pass. A new activation re-latches the camera pose.
+        """
+        active = bool(active)
+        with self._lock:
+            if active and not self._gate_pass_active:
+                self._gate_pass_session += 1
+            if not active:
+                self._gate_pass_result = None
+            self._gate_pass_active = active
+            self._gate_pass_hint_m = search_hint_m if active else None
+            self._gate_pass_committed_m = committed_distance_m if active else None
+
+    def get_gate_pass_analysis(self) -> Optional[dict]:
+        """Latest gate-pass result or None. Thread-safe.
+
+        ``{"analysis": GateAnalysis | None, "frame_ts": monotonic depth
+        receive time, "pose_source", "pose_tilt_deg", "build_ms",
+        "analyze_ms", "reason"}``. ``analysis`` None with a ``reason`` means
+        the frame could not be analysed (no factory calibration, an error):
+        the controller treats it as stale depth.
+        """
+        with self._lock:
+            res = self._gate_pass_result
+            return dict(res) if res is not None else None
+
+    def _gate_pass_pose_for_frame(self, cfg, session: int, gravity_enabled: bool):
+        """Camera pose for this activation (vision thread only).
+
+        Gravity from the stationary accelerometer mean over >= 0.5 s, taken
+        in the first 2 s of the activation (the robot stands still while the
+        watch starts); latched once, never updated while the wheels turn.
+        No usable gravity by then: the level fallback pose, latched.
+        """
+        from pi_app.control.gate_pass import camera_pose_from_gravity
+
+        now = time.monotonic()
+        if session != self._gp_session_seen:
+            self._gp_session_seen = session
+            self._gp_pose = None
+            self._gp_accel = []
+            self._gp_pose_deadline = now + 2.0
+        if self._gp_pose is not None:
+            return self._gp_pose
+        fallback = camera_pose_from_gravity(None, cfg)
+        if not gravity_enabled:
+            self._gp_pose = fallback
+            return fallback
+        with self._lock:
+            ts = self._imu_state.timestamp
+            a = (self._imu_state.ax_mss, self._imu_state.ay_mss, self._imu_state.az_mss)
+            still = bool(self._imu_state.stationary)
+        if still and ts and (now - ts) <= 0.2:
+            if not self._gp_accel or self._gp_accel[-1][0] != ts:
+                self._gp_accel.append((ts, a))
+        else:
+            self._gp_accel = []  # the mean must come from one still stretch
+        if len(self._gp_accel) >= 5 and (self._gp_accel[-1][0] - self._gp_accel[0][0]) >= 0.5:
+            n = float(len(self._gp_accel))
+            mean = tuple(sum(s[1][i] for s in self._gp_accel) / n for i in range(3))
+            self._gp_pose = camera_pose_from_gravity(mean, cfg)
+            logger.info("Gate pass pose latched: %s, tilt %.2f deg",
+                        self._gp_pose.source, self._gp_pose.tilt_deg)
+            return self._gp_pose
+        if now >= self._gp_pose_deadline:
+            self._gp_pose = fallback
+            logger.info("Gate pass pose latched: fallback (no still gravity in 2 s)")
+            return fallback
+        return fallback
+
+    def _maybe_run_gate_pass(self) -> None:
+        """BEV + gap analysis on the newest depth frame while requested.
+
+        Runs on the vision thread after the corridor and detections of this
+        poll, so it never delays them. Returns at once when idle.
+        """
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return  # a reader built without __init__ (test doubles)
+        with lock:
+            if not getattr(self, "_gate_pass_active", False):
+                return
+            frame = self._depth_state.raw_frame
+            frame_ts = float(self._last_depth_recv_ts or 0.0)
+            hint = self._gate_pass_hint_m
+            committed = self._gate_pass_committed_m
+            session = self._gate_pass_session
+            cfg = self._gate_pass_module_cfg
+            gravity_enabled = self._gate_pass_gravity_enabled
+            latency_log_s = self._gate_pass_latency_log_s
+            calib_ok = self._calib is not None
+        if frame is None or frame_ts <= 0.0 or frame_ts == self._gp_last_frame_ts:
+            return
+        self._gp_last_frame_ts = frame_ts
+        result = {"analysis": None, "frame_ts": frame_ts, "pose_source": None,
+                  "pose_tilt_deg": None, "build_ms": None, "analyze_ms": None,
+                  "reason": None, "session": session}
+        try:
+            from pi_app.control.gate_pass import (
+                analyze_gate_bev, build_bev, gate_pass_config_from,
+            )
+            if cfg is None:
+                from config import config as _app_config
+                cfg = gate_pass_config_from(getattr(_app_config, "gate_pass", None))
+                with self._lock:
+                    self._gate_pass_module_cfg = cfg
+            if not calib_ok:
+                # The FOV fallback intrinsics are off by ~15 px in cx: no gate
+                # geometry from them (fail closed: the controller sees stale).
+                result["reason"] = "no_factory_calibration"
+            else:
+                pose = self._gate_pass_pose_for_frame(cfg, session, gravity_enabled)
+                h, w = frame.shape[:2]
+                intr = self._intrinsics_for(w, h)
+                t0 = time.perf_counter()
+                bev = build_bev(frame, intr, pose, cfg)
+                t1 = time.perf_counter()
+                analysis = analyze_gate_bev(
+                    bev, cfg, committed_distance_m=committed, track_gate_z_m=hint,
+                )
+                t2 = time.perf_counter()
+                result.update(
+                    analysis=analysis,
+                    pose_source=pose.source,
+                    pose_tilt_deg=round(float(pose.tilt_deg), 2),
+                    build_ms=round((t1 - t0) * 1000.0, 2),
+                    analyze_ms=round((t2 - t1) * 1000.0, 2),
+                )
+                self._gp_lat_ms.append((t2 - t0) * 1000.0)
+                now = time.monotonic()
+                if latency_log_s > 0 and now - self._gp_lat_log_t >= latency_log_s:
+                    lat = sorted(self._gp_lat_ms)
+                    logger.info(
+                        "Gate pass BEV latency: median %.1f ms, max %.1f ms over %d frames",
+                        lat[len(lat) // 2], lat[-1], len(lat),
+                    )
+                    self._gp_lat_ms = []
+                    self._gp_lat_log_t = now
+            self._gp_err_logged = False
+        except Exception:
+            if not self._gp_err_logged:
+                logger.exception("Gate pass analysis failed; the pass sees stale depth")
+                self._gp_err_logged = True
+            result["analysis"] = None
+            result["reason"] = "error"
+        with self._lock:
+            # A request dropped or restarted meanwhile: do not publish.
+            if self._gate_pass_active and self._gate_pass_session == session:
+                self._gate_pass_result = result
 
     def set_rgb_poll_enabled(self, enabled: bool) -> None:
         """Enable/disable host RGB preview polling to reduce host copy load."""
@@ -2617,6 +2809,9 @@ class OakDepthReader:
         else:
             self._poll_depth(depth_q, spatial_depth_q, np)
             self._poll_detections(det_q)
+        # Gate pass BEV: after both, so it never delays the corridor or the
+        # stop tier; a locked bool read when no pass is requested.
+        self._maybe_run_gate_pass()
 
     def _color_stall_after_poll(
         self,
