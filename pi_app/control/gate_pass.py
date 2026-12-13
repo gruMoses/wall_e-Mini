@@ -109,6 +109,16 @@ class GatePassConfig:
     max_tilt_deg: float = 5.0
     gravity_tolerance_mss: float = 0.5
     min_valid_frac: float = 0.40
+    # RGB textureless-sky filter for DepthAI PresetMode.DENSITY (2026-12-13):
+    # masks ONLY upper-half bright, low-saturation, zero-gradient sky pixels
+    # (luma >= sky_min_luma, sat <= sky_max_sat, 3x3 max grad <= sky_max_grad)
+    # when open sky is present at the top border, keeping full 1.50 m mast
+    # height protection intact while eliminating overcast-sky stereo noise.
+    sky_filter_enabled: bool = True
+    sky_min_luma: float = 200.0
+    sky_max_sat: float = 60.0
+    sky_max_grad: float = 4.0
+    sky_top_border_min_frac: float = 0.05
     min_ground_fit_frac: float = 0.70
     ground_band_m: float = 0.06
     column_min_free_frac: float = 1.0
@@ -637,11 +647,97 @@ class BevGrid:
         return self.z_min_m + (int(iz) + 0.5) * self.cell_m
 
 
+def compute_textureless_sky_mask(
+    depth_shape: tuple[int, int],
+    rgb_frame: Any,
+    cfg: GatePassConfig,
+) -> Optional[np.ndarray]:
+    """Identify bright, low-saturation, textureless overcast sky in the upper half.
+
+    Passive stereo in ``PresetMode.DENSITY`` hallucinates close depth (~2.5-3.5 m)
+    on featureless white/overcast sky, which projects into the upper mast height
+    band (1.2-1.5 m). Because passive stereo cannot match zero-gradient patches,
+    filtering pixels where the 3x3 neighbourhood is bright, low-saturation, and
+    textureless (and open sky appears along the top border) clears the phantom
+    ceiling while preserving real overhead bars, branches, wires, and posts at
+    the full ``obstacle_max_height_m`` (1.50 m) envelope.
+
+    Works identically on BGR or RGB uint8 frames; returns a boolean mask of shape
+    ``(dh // 2, dw)`` or ``None`` when no sky mask applies.
+    """
+    if not cfg.sky_filter_enabled or rgb_frame is None:
+        return None
+    arr = np.asarray(rgb_frame)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.size == 0:
+        return None
+    dh, dw = int(depth_shape[0]), int(depth_shape[1])
+    rh, rw = int(arr.shape[0]), int(arr.shape[1])
+    if dh < 8 or dw < 8 or rh < 8 or rw < 8:
+        return None
+
+    # Center-crop RGB to match depth aspect ratio (e.g. 640x480 -> 640x400).
+    target_aspect = dw / float(dh)
+    cur_aspect = rw / float(rh)
+    if cur_aspect < target_aspect - 1e-3:
+        crop_h = max(2, int(round(rw / target_aspect)))
+        y0 = max(0, (rh - crop_h) // 2)
+        cropped = arr[y0:y0 + crop_h, :, :3]
+    elif cur_aspect > target_aspect + 1e-3:
+        crop_w = max(2, int(round(rh * target_aspect)))
+        x0 = max(0, (rw - crop_w) // 2)
+        cropped = arr[:, x0:x0 + crop_w, :3]
+    else:
+        cropped = arr[:, :, :3]
+
+    top_dh = dh // 2
+    top_rh = cropped.shape[0] // 2
+    if top_dh < 4 or top_rh < 4:
+        return None
+    top_rgb = cropped[:top_rh, :, :]
+    if top_rgb.shape[0] != top_dh or top_rgb.shape[1] != dw:
+        yi = np.linspace(0, top_rgb.shape[0] - 1, top_dh).astype(np.intp)
+        xi = np.linspace(0, top_rgb.shape[1] - 1, dw).astype(np.intp)
+        top_rgb = top_rgb[np.ix_(yi, xi)]
+
+    f = top_rgb.astype(np.float32)
+    luma = (f[:, :, 0] + f[:, :, 1] + f[:, :, 2]) * np.float32(1.0 / 3.0)
+    sat = f.max(axis=2) - f.min(axis=2)
+    gx = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
+    gy = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
+    grad = gx + gy
+
+    # 3x3 max gradient + 5-point min luma: preserves a strict 1-2 px safety edge
+    # around real overhead bars, branches, wires, and gate posts.
+    pg = np.pad(grad, 1, mode="edge")
+    g3 = np.maximum.reduce([
+        pg[:-2, :-2], pg[:-2, 1:-1], pg[:-2, 2:],
+        pg[1:-1, :-2], pg[1:-1, 1:-1], pg[1:-1, 2:],
+        pg[2:, :-2], pg[2:, 1:-1], pg[2:, 2:],
+    ])
+    pl = np.pad(luma, 1, mode="edge")
+    l5 = np.minimum.reduce([
+        pl[:-2, 1:-1], pl[1:-1, :-2], pl[1:-1, 1:-1], pl[1:-1, 2:], pl[2:, 1:-1],
+    ])
+    sky = (
+        (l5 >= np.float32(cfg.sky_min_luma))
+        & (sat <= np.float32(cfg.sky_max_sat))
+        & (g3 <= np.float32(cfg.sky_max_grad))
+    )
+    top_rows = min(4, top_dh)
+    if float(np.count_nonzero(sky[:top_rows, :])) / float(top_rows * dw) < float(cfg.sky_top_border_min_frac):
+        return None
+    if not np.any(sky):
+        return None
+    return sky
+
+
 def build_bev(
     depth_mm: np.ndarray,
     intrinsics: Sequence[float],
     pose: CameraPose,
     cfg: GatePassConfig,
+    *,
+    rgb_frame: Any = None,
 ) -> BevGrid:
     """Robot-frame three-state BEV from one depth frame. Does not modify inputs."""
     fx, fy, cx, cy = (float(intrinsics[0]), float(intrinsics[1]), float(intrinsics[2]), float(intrinsics[3]))
@@ -670,8 +766,17 @@ def build_bev(
     if e0 > 0:
         valid[:, :e0] = False
         valid[:, e1:] = False
+    sky_total_px = 0
+    if rgb_frame is not None and cfg.sky_filter_enabled:
+        sky_mask = compute_textureless_sky_mask((h_px, w_px), rgb_frame, cfg)
+        if sky_mask is not None:
+            valid[:sky_mask.shape[0], :][sky_mask] = False
+            if e0 > 0:
+                sky_total_px = int(np.count_nonzero(sky_mask[:, e0:e1]))
+            else:
+                sky_total_px = int(np.count_nonzero(sky_mask))
     idx = np.flatnonzero(valid)
-    valid_frac = float(idx.size) / float(depth_u16.size)
+    valid_frac = float(idx.size) / float(max(1, depth_u16.size - sky_total_px))
     if idx.size == 0:
         return _empty_grid(cfg, pose, half_l, half_r)
 

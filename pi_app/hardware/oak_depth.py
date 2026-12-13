@@ -1914,6 +1914,9 @@ class OakDepthReader:
                 return
             frame = self._depth_state.raw_frame
             frame_ts = float(self._last_depth_recv_ts or 0.0)
+            _rgb_state = getattr(self, "_rgb_state", None)
+            rgb_frame = getattr(_rgb_state, "frame", None) if _rgb_state is not None else None
+            rgb_ts = float(getattr(_rgb_state, "timestamp", 0.0) or 0.0) if _rgb_state is not None else 0.0
             hint = self._gate_pass_hint_m
             committed = self._gate_pass_committed_m
             session = self._gate_pass_session
@@ -1944,8 +1947,13 @@ class OakDepthReader:
                 pose = self._gate_pass_pose_for_frame(cfg, session, gravity_enabled)
                 h, w = frame.shape[:2]
                 intr = self._intrinsics_for(w, h)
+                rgb_for_gp = (
+                    rgb_frame
+                    if (rgb_frame is not None and rgb_ts > 0.0 and abs(frame_ts - rgb_ts) <= 0.5)
+                    else None
+                )
                 t0 = time.perf_counter()
-                bev = build_bev(frame, intr, pose, cfg)
+                bev = build_bev(frame, intr, pose, cfg, rgb_frame=rgb_for_gp)
                 t1 = time.perf_counter()
                 analysis = analyze_gate_bev(
                     bev, cfg, committed_distance_m=committed, track_gate_z_m=hint,
@@ -3575,6 +3583,7 @@ class OakDepthReader:
                         self._rgb_poll_enabled
                         or self._rgb_always_poll
                         or self._pose_rgb_wanted
+                        or getattr(self, "_gate_pass_active", False)
                     )
                 if hand_queues is not None and not hand_enabled:
                     # The hand queue and the RGB preview queue are the same object

@@ -1792,3 +1792,84 @@ def test_gate_search_hint_only_in_aligning():
     assert ctl.gate_search_hint_m == pytest.approx(2.98)
     ctl, t = _drive_to(GatePassState.COMMITTING)
     assert ctl.gate_search_hint_m is None
+
+
+# ---------------------------------------------------------------------------
+# RGB textureless-sky filter (keeps full 1.50 m mast height intact)
+# ---------------------------------------------------------------------------
+
+
+def _make_overcast_rgb(height: int = 480, width: int = 640) -> np.ndarray:
+    """Synthetic 640x480 outdoor frame: flat white overcast sky above, dark ground below."""
+    rgb = np.full((height, width, 3), 70, dtype=np.uint8)
+    # Upper sky band in the center-cropped 400 px region (rows 40..135 in 480 px).
+    rgb[:135, :, :] = 246
+    return rgb
+
+
+def test_textureless_sky_filter_clears_phantom_sky_at_full_mast_height():
+    cfg = _cfg()
+    assert cfg.obstacle_max_height_m == pytest.approx(1.50)
+    pose = _level_pose(cfg)
+    depth = render_scene(open_gate(gap_m=1.8, z=2.9), pose=pose, cfg=cfg)
+    # Inject DepthAI PresetMode.DENSITY overcast-sky artifact: rows 25..65
+    # claiming z = 2.85 m -> y ~ 1.33..1.49 m (inside 1.50 m mast envelope!).
+    depth_with_sky = depth.copy()
+    depth_with_sky[25:65, 100:540] = 2850
+
+    # Without RGB filter, phantom sky falsely closes the open gate.
+    an_raw = analyze_gate_bev(build_bev(depth_with_sky, K, pose, cfg), cfg)
+    assert an_raw.status is GateVerdict.CLOSED
+
+    # With aligned 640x480 overcast RGB, full 1.50 m mast height sees OPEN cleanly.
+    rgb = _make_overcast_rgb(480, 640)
+    an_cln = analyze_gate_bev(build_bev(depth_with_sky, K, pose, cfg, rgb_frame=rgb), cfg)
+    assert an_cln.status is GateVerdict.OPEN
+    assert an_cln.clear_width_m >= 1.5
+
+
+def test_textureless_sky_filter_preserves_dark_overhead_bar_at_mast_height():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    depth = render_scene(open_gate(gap_m=1.8, z=2.9), pose=pose, cfg=cfg)
+    # Real overhead crossbar at z = 2.85 m, rows 42..56 (y ~ 1.38..1.46 m).
+    depth[42:56, 80:560] = 2850
+    rgb = _make_overcast_rgb(480, 640)
+    # Dark bar in the center-cropped region (row + 40 in 640x480).
+    rgb[82:96, 80:560, :] = 55
+
+    an = analyze_gate_bev(build_bev(depth, K, pose, cfg, rgb_frame=rgb), cfg)
+    assert an.status is GateVerdict.CLOSED
+
+
+def test_textureless_sky_filter_preserves_white_overhead_bar_edges():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    depth = render_scene(open_gate(gap_m=1.8, z=2.9), pose=pose, cfg=cfg)
+    # Pure white PVC pipe at z = 2.85 m (rows 42..56) with sharp shaded edges.
+    depth[42:56, 80:560] = 2850
+    rgb = _make_overcast_rgb(480, 640)
+    # Top/bottom dark outline edges (gradient >> 4) even with a white interior.
+    rgb[81:84, 80:560, :] = 120
+    rgb[84:93, 80:560, :] = 245
+    rgb[93:96, 80:560, :] = 110
+
+    an = analyze_gate_bev(build_bev(depth, K, pose, cfg, rgb_frame=rgb), cfg)
+    assert an.status is GateVerdict.CLOSED
+
+
+def test_textureless_sky_filter_disabled_or_no_sky_border_noop():
+    cfg_off = _cfg(sky_filter_enabled=False)
+    pose = _level_pose(cfg_off)
+    depth = render_scene(open_gate(gap_m=1.8, z=2.9), pose=pose, cfg=cfg_off)
+    depth[25:65, 100:540] = 2850
+    rgb = _make_overcast_rgb(480, 640)
+    an_off = analyze_gate_bev(build_bev(depth, K, pose, cfg_off, rgb_frame=rgb), cfg_off)
+    assert an_off.status is GateVerdict.CLOSED
+
+    # Indoor / dark-top scene (no sky at top border): bright white patch below is NOT masked.
+    cfg_on = _cfg()
+    rgb_indoor = np.full((480, 640, 3), 50, dtype=np.uint8)
+    rgb_indoor[65:105, 100:540, :] = 246
+    an_indoor = analyze_gate_bev(build_bev(depth, K, pose, cfg_on, rgb_frame=rgb_indoor), cfg_on)
+    assert an_indoor.status is GateVerdict.CLOSED
