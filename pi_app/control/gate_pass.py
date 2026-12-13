@@ -170,7 +170,11 @@ class GatePassConfig:
     k_bearing: float = 0.015
     creep_yaw_max: float = 0.15
     lane_jump_m: float = 0.25
-    gate_track_tolerance_m: float = 0.3
+    # Maximum center shift allowed when the new opening still overlaps the
+    # previous opening by at least min_clear_width_m (e.g. a side T-post
+    # entering/leaving view along one edge of a wide open gate).
+    lane_jump_overlap_max_m: float = 0.60
+    gate_track_tolerance_m: float = 0.45
     align_timeout_s: float = 20.0
     handoff_z_m: float = 1.30
     handoff_min_z_m: float = 1.00
@@ -1494,6 +1498,7 @@ class GatePassController:
         self._seen_heading: Optional[float] = None
         self._watch_dist_m: float = 0.0
         self._last_open_center: Optional[float] = None
+        self._last_open_run: Optional[tuple[float, float]] = None
         self._last_gate_z: Optional[float] = None
         self._last_gate_ts: Optional[float] = None
         self._gate_ref_travel_m: float = 0.0
@@ -1575,6 +1580,7 @@ class GatePassController:
         self._seen_heading = None
         self._watch_dist_m = 0.0
         self._last_open_center = None
+        self._last_open_run = None
         self._last_gate_z = None
         self._last_gate_ts = None
         self._gate_ref_travel_m = 0.0
@@ -1814,6 +1820,11 @@ class GatePassController:
         self._align_since = inp.now
         self._handoff_streak = 0
         self._last_open_center = analysis.center_x_m
+        self._last_open_run = (
+            (float(analysis.x_left_m), float(analysis.x_right_m))
+            if (analysis.x_left_m is not None and analysis.x_right_m is not None)
+            else None
+        )
         self._last_gate_z = None
         self._last_gate_ts = None
         self._align_travel_m = 0.0
@@ -2027,8 +2038,21 @@ class GatePassController:
                         and analysis.center_x_m is not None
                         and abs(analysis.center_x_m - self._last_open_center) > self._cfg.lane_jump_m
                     ):
-                        self._last_now = inp.now
-                        return self._abort("lane_jump", inp, True)
+                        dc = abs(analysis.center_x_m - self._last_open_center)
+                        same_opening = False
+                        if (
+                            dc <= self._cfg.lane_jump_overlap_max_m
+                            and self._last_open_run is not None
+                            and analysis.x_left_m is not None
+                            and analysis.x_right_m is not None
+                        ):
+                            overlap = min(float(analysis.x_right_m), self._last_open_run[1]) - max(
+                                float(analysis.x_left_m), self._last_open_run[0]
+                            )
+                            same_opening = overlap + 1e-9 >= self._cfg.min_clear_width_m
+                        if not same_opening:
+                            self._last_now = inp.now
+                            return self._abort("lane_jump", inp, True)
                     # gate_track: the gate must come nearer by the wheel travel
                     # (+/- tolerance), compared over references >= 0.5 s apart.
                     # The reference is kept until then; refreshing it on every
@@ -2053,6 +2077,8 @@ class GatePassController:
                         self._track_gate_z = analysis.gate_z_m
                     if analysis.center_x_m is not None:
                         self._last_open_center = analysis.center_x_m
+                    if analysis.x_left_m is not None and analysis.x_right_m is not None:
+                        self._last_open_run = (float(analysis.x_left_m), float(analysis.x_right_m))
                     if analysis.gate_z_m is not None and analysis.gate_z_m < self._cfg.handoff_min_z_m:
                         if not self._handoff_ready(inp, analysis):
                             self._last_now = inp.now

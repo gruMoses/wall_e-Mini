@@ -1987,3 +1987,26 @@ def test_gap_debouncer_wide_open_gate_common_corridor_tolerates_edge_flicker():
             now=i * 0.07,
         )
     assert d.open_and_clear
+
+
+def test_aligning_lane_jump_allows_same_wide_opening_rejects_disjoint_jump():
+    # Mirrors 2026-12-13 09:49:44 live pass: wide open gate [-1.55, +1.10]
+    # (w=2.65, cx=-0.225) narrows on left when side T-post enters view ->
+    # [-0.80, +1.05] (w=1.85, cx=+0.125). Overlap is 1.85 m >= 1.25 m -> stay ALIGNING.
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    out = ctl.update(
+        _inp(now=t, analysis=_open_a(width=2.65, center=-0.225, gate_z=2.92), frame_ts=t - 0.02, left_mps=0.2, right_mps=0.2)
+    )
+    assert out.state is GatePassState.ALIGNING
+    t += 0.07
+    out = ctl.update(
+        _inp(now=t, analysis=_open_a(width=1.85, center=+0.125, gate_z=2.90), frame_ts=t - 0.02, left_mps=0.2, right_mps=0.2)
+    )
+    assert out.state is GatePassState.ALIGNING
+    # A genuinely disjoint jump (overlap < 1.25 m) still aborts as lane_jump.
+    t += 0.07
+    out = ctl.update(
+        _inp(now=t, analysis=_open_a(width=1.30, center=+0.65, gate_z=2.88), frame_ts=t - 0.02, left_mps=0.2, right_mps=0.2)
+    )
+    assert out.state is GatePassState.ABORTED
+    assert out.exit_reason == "lane_jump"
