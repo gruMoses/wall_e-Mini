@@ -138,6 +138,9 @@ def register_route_teach_routes(
             msg = str(exc)
             code = 409 if msg == "already recording" else 400
             return _json({"ok": False, "error": msg}, code)
+        except OSError as exc:
+            logger.warning("Teach UI: start failed", exc_info=True)
+            return _json({"ok": False, "error": str(exc)}, 500)
         st = snapshot(record=False)
         st["ok"] = True
         return _json(st)
@@ -169,6 +172,9 @@ def register_route_teach_routes(
             msg = str(exc)
             code = 409 if msg == "not recording" else 400
             return _json({"ok": False, "error": msg}, code)
+        except OSError as exc:
+            logger.warning("Teach UI: marker write failed", exc_info=True)
+            return _json({"ok": False, "error": str(exc)}, 500)
         st = snapshot(record=False)
         return _json({"ok": True, "marker": marker, "status": st})
 
@@ -179,6 +185,9 @@ def register_route_teach_routes(
             summary = recorder.stop()
         except ValueError as exc:
             return _json({"ok": False, "error": str(exc)}, 409)
+        except OSError as exc:
+            logger.warning("Teach UI: stop failed", exc_info=True)
+            return _json({"ok": False, "error": str(exc)}, 500)
         st = snapshot(record=False)
         return _json({"ok": True, "summary": summary, "status": st})
 

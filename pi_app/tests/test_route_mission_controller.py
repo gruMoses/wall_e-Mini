@@ -286,10 +286,14 @@ def test_segment_params_reach_waypoint_nav():
     assert rig.nav._cfg.cruise_speed_byte == 33
     assert rig.nav._cfg.arrival_radius_m == pytest.approx(2.5)
     assert rig.ctrl._mode == "WAYPOINT_NAV"
-    from config import config
-    assert rig.nav._cfg.rtk_lost_timeout_s == pytest.approx(
-        float(getattr(config.waypoint_nav, "rtk_lost_timeout_s", 0.0))
+    # Config leaves both timeouts at 0 (standalone wait-forever). A route
+    # leg must not inherit that.
+    from pi_app.control.controller import (
+        ROUTE_LEG_BLOCKED_TIMEOUT_S,
+        ROUTE_LEG_RTK_LOST_TIMEOUT_S,
     )
+    assert rig.nav._cfg.rtk_lost_timeout_s == pytest.approx(ROUTE_LEG_RTK_LOST_TIMEOUT_S)
+    assert rig.nav._cfg.blocked_timeout_s == pytest.approx(ROUTE_LEG_BLOCKED_TIMEOUT_S)
 
 
 def test_timeout_and_manual_override_pause_then_resume_and_disarm_aborts():
@@ -488,3 +492,175 @@ def test_legacy_nav_start_rejects_a_route_v2_object():
     )
     assert resp.status_code == 400
     assert "route_v2" in resp.get_json()["error"]
+
+
+# ---------------------------------------------------------------- safety review
+
+
+def test_person_hold_during_drive_rtk_pauses_until_operator_resume():
+    """A PersonStopHold on a DRIVE_RTK leg pauses the route.
+
+    Clearing the hold does not drive again. The operator has to RESUME.
+    The gate is idle on this leg, so the feed must not depend on it.
+    """
+    rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+    assert rig.ctrl.route_mission_active is False
+    assert rig.ctrl.needs_person_stop_hold_feed() is False
+    assert rig.ctrl.start_route_mission(_route([_drive(lat=FAR[0], lon=FAR[1])]))[0]
+    assert rig.ctrl.gate_pass_engaged is False
+    assert rig.ctrl.needs_person_stop_hold_feed() is True
+
+    rig.tick()
+    assert rig.ctrl._mode == "WAYPOINT_NAV"
+    assert rig.ctrl.route_mission_active is True
+    assert rig.ctrl.gate_pass_engaged is False
+    assert rig.ctrl.needs_person_stop_hold_feed() is True
+
+    rig.ctrl.set_person_stop_hold_active(True)
+    assert rig.ctrl.resume_route_mission() == (False, "person_hold_active")
+    cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert telem["route_mission"]["pause_reason"] == "person_hold"
+    assert telem["mode"] != "MANUAL"
+    assert cmd.left_byte == CENTER_OUTPUT_VALUE
+    assert cmd.right_byte == CENTER_OUTPUT_VALUE
+
+    rig.ctrl.set_person_stop_hold_active(False)
+    cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert cmd.left_byte == CENTER_OUTPUT_VALUE
+    assert cmd.right_byte == CENTER_OUTPUT_VALUE
+    assert rig.motor.commands[-1] == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+
+    assert rig.ctrl.resume_route_mission() == (True, "queued")
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "RUNNING"
+    assert telem["mode"] == "WAYPOINT_NAV"
+
+
+def test_main_feeds_person_hold_for_a_route_not_only_a_gate():
+    """The control loop must refresh the hold while a route needs it."""
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[2] / "pi_app" / "app" / "main.py").read_text()
+    assert "needs_person_stop_hold_feed()" in src
+    # The hold read is not nested under the gate-pass-only analysis block.
+    hold_at = src.index("needs_person_stop_hold_feed()")
+    gate_at = src.index("controller.gate_pass_engaged:")
+    assert hold_at > gate_at
+
+
+def test_route_leg_uses_safe_timeouts_standalone_stays_zero():
+    from pi_app.control.controller import (
+        ROUTE_LEG_BLOCKED_TIMEOUT_S,
+        ROUTE_LEG_RTK_LOST_TIMEOUT_S,
+    )
+    rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+    assert rig.nav._cfg.rtk_lost_timeout_s == 0.0
+    assert rig.nav._cfg.blocked_timeout_s == 0.0
+    assert rig.ctrl.activate_waypoint_nav() is None
+    assert rig.nav._cfg.rtk_lost_timeout_s == 0.0
+    assert rig.nav._cfg.blocked_timeout_s == 0.0
+    rig.ctrl.deactivate_waypoint_nav()
+
+    assert rig.ctrl.start_route_mission(_route([_drive(lat=FAR[0], lon=FAR[1])]))[0]
+    rig.tick()
+    assert rig.ctrl._mode == "WAYPOINT_NAV"
+    assert rig.nav._cfg.rtk_lost_timeout_s == pytest.approx(ROUTE_LEG_RTK_LOST_TIMEOUT_S)
+    assert rig.nav._cfg.blocked_timeout_s == pytest.approx(ROUTE_LEG_BLOCKED_TIMEOUT_S)
+
+
+def test_route_leg_keeps_a_positive_configured_timeout():
+    from types import SimpleNamespace
+    from pi_app.control import controller as cmod
+
+    ns = SimpleNamespace(rtk_lost_timeout_s=7.0, blocked_timeout_s=0.0)
+    old = cmod.config.waypoint_nav
+    object.__setattr__(cmod.config, "waypoint_nav", ns)
+    try:
+        rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+        assert rig.ctrl.start_route_mission(_route([_drive(lat=FAR[0], lon=FAR[1])]))[0]
+        rig.tick()
+        assert rig.nav._cfg.rtk_lost_timeout_s == pytest.approx(7.0)
+        assert rig.nav._cfg.blocked_timeout_s == pytest.approx(cmod.ROUTE_LEG_BLOCKED_TIMEOUT_S)
+    finally:
+        object.__setattr__(cmod.config, "waypoint_nav", old)
+
+
+def test_route_supervisor_exception_pauses_and_writes_neutral():
+    rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+    assert rig.ctrl.start_route_mission(_route([_drive(lat=FAR[0], lon=FAR[1])]))[0]
+    rig.tick()
+    assert rig.ctrl._mode == "WAYPOINT_NAV"
+    mission = rig.ctrl._route_mission
+    real_tick = mission.tick
+
+    def boom(_inp):
+        raise RuntimeError("supervisor blew up")
+
+    mission.tick = boom
+    cmd, _events, telem = rig.tick()
+    assert cmd.left_byte == CENTER_OUTPUT_VALUE
+    assert cmd.right_byte == CENTER_OUTPUT_VALUE
+    assert rig.motor.commands[-1] == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert telem["route_mission"]["pause_reason"] == "supervisor_error"
+
+    mission.tick = real_tick
+    cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert cmd.left_byte == CENTER_OUTPUT_VALUE
+    assert cmd.right_byte == CENTER_OUTPUT_VALUE
+
+    assert rig.ctrl.resume_route_mission() == (True, "queued")
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "RUNNING"
+    assert telem["mode"] == "WAYPOINT_NAV"
+
+
+def test_route_start_waypoint_exception_does_not_escape_process():
+    rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+
+    def boom(_payload):
+        raise RuntimeError("nav blew up")
+
+    rig.ctrl._route_start_waypoint = boom
+    assert rig.ctrl.start_route_mission(_route([_drive(lat=FAR[0], lon=FAR[1])]))[0]
+    cmd, _events, telem = rig.tick()
+    assert cmd.left_byte == CENTER_OUTPUT_VALUE
+    assert cmd.right_byte == CENTER_OUTPUT_VALUE
+    assert rig.motor.commands[-1] == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert telem["route_mission"]["pause_reason"] == "supervisor_error"
+    cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert cmd.left_byte == CENTER_OUTPUT_VALUE
+
+
+def test_start_route_mission_refuses_a_live_route():
+    rig = Rig(waypoints=[Waypoint(lat=FAR[0], lon=FAR[1], name="far")])
+    first = _route([_drive(lat=FAR[0], lon=FAR[1])], name="first_route")
+    second = _route([_drive(lat=FAR[0], lon=FAR[1])], name="second_route")
+    assert rig.ctrl.start_route_mission(first) == (True, "queued")
+    rig.tick()
+    assert rig.ctrl.get_route_mission_status()["state"] == "RUNNING"
+    assert rig.ctrl.get_route_mission_status()["route"] == "first_route"
+
+    ok, reason = rig.ctrl.start_route_mission(second)
+    assert ok is False and reason == "route_already_active"
+    assert rig.ctrl.get_route_mission_status()["route"] == "first_route"
+    assert rig.ctrl._route_mission.state.value == "RUNNING"
+
+    assert rig.ctrl.pause_route_mission() == (True, "queued")
+    rig.tick()
+    assert rig.ctrl.get_route_mission_status()["state"] == "PAUSED"
+    ok, reason = rig.ctrl.start_route_mission(second)
+    assert ok is False and reason == "route_already_active"
+    assert rig.ctrl.get_route_mission_status()["route"] == "first_route"
+
+    assert rig.ctrl.stop_route_mission() == (True, "queued")
+    rig.tick()
+    assert rig.ctrl.get_route_mission_status()["state"] == "ABORTED"
+    assert rig.ctrl.start_route_mission(second) == (True, "queued")
+    rig.tick()
+    assert rig.ctrl.get_route_mission_status()["route"] == "second_route"
+    assert rig.ctrl.get_route_mission_status()["state"] == "RUNNING"

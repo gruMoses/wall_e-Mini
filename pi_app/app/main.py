@@ -788,9 +788,8 @@ def run() -> int:
                             _bms_cell_feed_err_logged = True
                             print(f"\nBMS cell feed to the VESC pack guard failed: {_cell_exc}")
             # Gate pass inputs (docs/gate_pass_design.md): only while a
-            # request, a watch or a pass is on. The latest BEV analysis, the
-            # stop-tier detections (person-clear) and the person stop hold
-            # (a failed read counts as a hold: fail closed).
+            # request, a watch or a pass is on. The latest BEV analysis and
+            # the stop-tier detections (person-clear).
             if oak_reader is not None and controller.gate_pass_engaged:
                 try:
                     controller.set_gate_pass_analysis(oak_reader.get_gate_pass_analysis())
@@ -807,6 +806,11 @@ def run() -> int:
                     controller.set_stop_tier_detections(
                         [SimpleNamespace(label_name="unreadable", z_m=None)]
                     )
+            # Person stop hold. Gate pass needs it, and so does a route:
+            # DRIVE_RTK is WAYPOINT_NAV with the gate idle, so gating this
+            # on gate_pass_engaged left the flag stale and the leg drove
+            # on when the hold cleared. A failed read counts as a hold.
+            if oak_reader is not None and controller.needs_person_stop_hold_feed():
                 try:
                     _gp_hold = oak_reader.get_person_stop_hold()
                     controller.set_person_stop_hold_active(

@@ -405,6 +405,107 @@ def test_api_start_bad_body(client):
     assert rec.status()["recording"] is False
 
 
+class _BoomFile:
+    def __init__(self, when):
+        self.when = when
+        self.closed = False
+
+    def write(self, _line):
+        if self.when == "write":
+            raise OSError("disk full")
+
+    def flush(self):
+        if self.when == "flush":
+            raise OSError("disk full")
+
+    def close(self):
+        self.closed = True
+
+    def fileno(self):
+        raise OSError("closed")
+
+
+def test_write_oserror_closes_and_stops_recording(tmp_path):
+    rec = _rec(tmp_path)
+    rec.start("route")
+    boom = _BoomFile("write")
+    rec._fh = boom
+    with pytest.raises(OSError, match="disk full"):
+        rec.record_sample(_pt(2.0, 1.0))
+    assert boom.closed is True
+    assert rec._fh is None
+    assert rec.status()["recording"] is False
+    assert rec.status()["sample_count"] == 0
+    # A later start is allowed. The recorder is not stuck.
+    assert rec.start("again")["recording"] is True
+
+
+def test_marker_write_oserror_closes_and_stops_recording(tmp_path):
+    rec = _rec(tmp_path)
+    rec.start("route")
+    boom = _BoomFile("flush")
+    rec._fh = boom
+    with pytest.raises(OSError, match="disk full"):
+        rec.add_marker("STOP", sample=_pt(2.0, 1.0))
+    assert boom.closed is True
+    assert rec.status()["recording"] is False
+    assert rec.status()["marker_count"] == 0
+    assert rec.start("again")["recording"] is True
+
+
+def test_stop_oserror_does_not_stick_recording(tmp_path):
+    rec = _rec(tmp_path)
+    rec.start("route")
+    boom = _BoomFile("flush")
+    rec._fh = boom
+    with pytest.raises(OSError, match="disk full"):
+        rec.stop()
+    assert boom.closed is True
+    assert rec.status()["recording"] is False
+    assert rec.start("again")["recording"] is True
+
+
+def test_api_oserror_returns_json_500(client, monkeypatch):
+    c, rec = client
+
+    def boom_start(_name="route"):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rec, "start", boom_start)
+    r = c.post("/api/teach/start", json={"name": "yard"}, environ_base=LOCAL)
+    assert r.status_code == 500
+    assert r.content_type.startswith("application/json")
+    body = r.get_json()
+    assert body["ok"] is False
+    assert "disk full" in body["error"]
+    assert rec.status()["recording"] is False
+
+    monkeypatch.undo()
+    assert c.post("/api/teach/start", json={"name": "yard"}, environ_base=LOCAL).status_code == 200
+
+    def boom_marker(*_a, **_k):
+        raise OSError("marker disk full")
+
+    monkeypatch.setattr(rec, "add_marker", boom_marker)
+    r = c.post("/api/teach/marker", json={"kind": "START"}, environ_base=LOCAL)
+    assert r.status_code == 500
+    body = r.get_json()
+    assert body["ok"] is False and "marker disk full" in body["error"]
+    assert r.content_type.startswith("application/json")
+
+    monkeypatch.undo()
+
+    def boom_stop():
+        raise OSError("stop disk full")
+
+    monkeypatch.setattr(rec, "stop", boom_stop)
+    r = c.post("/api/teach/stop", environ_base=LOCAL)
+    assert r.status_code == 500
+    body = r.get_json()
+    assert body["ok"] is False and "stop disk full" in body["error"]
+    assert r.content_type.startswith("application/json")
+
+
 def test_marker_while_idle_is_409(client):
     c, _ = client
     r = c.post("/api/teach/marker", json={"kind": "STOP"}, environ_base=LOCAL)

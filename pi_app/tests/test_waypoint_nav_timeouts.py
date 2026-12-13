@@ -35,6 +35,13 @@ def _nav(wp_lat: float = 0.01, wp_lon: float = 0.0, **cfg_kw) -> WaypointNavCont
     return WaypointNavController(cfg, [wp])
 
 
+class TestTimeoutDefaults(unittest.TestCase):
+    def test_standalone_defaults_stay_disabled(self):
+        cfg = WaypointNavConfig()
+        self.assertEqual(cfg.rtk_lost_timeout_s, 0.0)
+        self.assertEqual(cfg.blocked_timeout_s, 0.0)
+
+
 class TestRtkLostTimeout(unittest.TestCase):
     """rtk_lost_timeout_s: continuous bad/stale GPS -> timed_out_reason='rtk_lost'."""
 

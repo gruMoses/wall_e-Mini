@@ -60,6 +60,23 @@ from pi_app.control.torque_guard import TorqueGuard
 from pi_app.hardware.rtk_gps import GpsReading
 from config import config
 
+# Route-managed WAYPOINT_NAV only. Standalone WAYPOINT_NAV keeps the config
+# default of 0.0 (wait forever). A route must not inherit that: a lost RTK
+# fix or a blocked corridor pauses the mission instead of driving on.
+ROUTE_LEG_RTK_LOST_TIMEOUT_S = 10.0
+ROUTE_LEG_BLOCKED_TIMEOUT_S = 15.0
+
+
+def _route_leg_timeout(configured, fallback: float) -> float:
+    """A route leg timeout. Non-positive or non-finite uses ``fallback``."""
+    try:
+        value = float(configured)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(value) or value <= 0.0:
+        return fallback
+    return value
+
 RC_STALE_TIMEOUT_S = 1.0
 # Longest tick the hard-stop turn ramp honours (two 30 Hz frames). One late
 # tick (0.5 s at 250 bytes/s) must not put the full pivot on in one step
@@ -1469,6 +1486,15 @@ class Controller:
         status["active"] = False
         status["pending_request"] = RouteMissionRequest.START.value
         with self._route_lock:
+            # Never swap the object the control thread is already ticking.
+            # An overwrite let that thread apply one more action from the
+            # mission it had read, after this one had taken its place.
+            live = self._route_mission
+            if live is not None and live.state in (
+                RouteMissionState.RUNNING,
+                RouteMissionState.PAUSED,
+            ):
+                return False, "route_already_active"
             self._route_mission = mission
             self._route_request = RouteMissionRequest.START
             self._route_pause_note = None
@@ -1555,8 +1581,14 @@ class Controller:
             radius = payload.get("arrival_radius_m")
             if radius is not None:
                 nav._cfg.arrival_radius_m = float(radius)
-            nav._cfg.rtk_lost_timeout_s = float(getattr(cfg, "rtk_lost_timeout_s", saved_timeouts[0]))
-            nav._cfg.blocked_timeout_s = float(getattr(cfg, "blocked_timeout_s", saved_timeouts[1]))
+            nav._cfg.rtk_lost_timeout_s = _route_leg_timeout(
+                getattr(cfg, "rtk_lost_timeout_s", saved_timeouts[0]),
+                ROUTE_LEG_RTK_LOST_TIMEOUT_S,
+            )
+            nav._cfg.blocked_timeout_s = _route_leg_timeout(
+                getattr(cfg, "blocked_timeout_s", saved_timeouts[1]),
+                ROUTE_LEG_BLOCKED_TIMEOUT_S,
+            )
             arrive = payload.get("arrive_heading_deg")
             nav.set_waypoints(waypoints, arrive_heading_deg=arrive)
             self._route_waypoint_handoff = True
@@ -1587,6 +1619,60 @@ class Controller:
         if self._operator_estop_latched():
             return False
         return True
+
+    def _route_supervisor_failed(self, mission, telemetry: dict) -> None:
+        """Pause a route after an unexpected supervisor error and hold neutral.
+
+        Never raises. The control tick goes on and writes v=0, yaw=0.
+        """
+        self._route_nav_live = False
+        self._route_force_hold = True
+        self._route_waypoint_handoff = False
+        try:
+            self._hold_slew_at_neutral(time.monotonic())
+        except Exception:
+            _logger.exception("route supervisor failed to pin the slew")
+        try:
+            state = mission.state if mission is not None else None
+        except Exception:
+            state = None
+        if state in (
+            RouteMissionState.IDLE,
+            RouteMissionState.RUNNING,
+            RouteMissionState.PAUSED,
+        ):
+            try:
+                mission._pause("supervisor_error")
+            except Exception:
+                _logger.exception("route supervisor could not pause; aborting")
+                try:
+                    mission._abort("supervisor_error")
+                except Exception:
+                    _logger.exception("route supervisor could not abort")
+        status: dict = {"pause_reason": "supervisor_error", "state": "PAUSED"}
+        try:
+            status = dict(mission.snapshot())
+        except Exception:
+            _logger.exception("route supervisor status unreadable")
+        try:
+            status["active"] = mission.state in (
+                RouteMissionState.RUNNING,
+                RouteMissionState.PAUSED,
+            )
+        except Exception:
+            status["active"] = True
+        status["pending_request"] = None
+        if not status.get("pause_reason") and not status.get("abort_reason"):
+            status["pause_reason"] = "supervisor_error"
+        try:
+            status.update(self._route_world_flags())
+        except Exception:
+            pass
+        try:
+            self._publish_route_status(status)
+        except Exception:
+            _logger.exception("route supervisor could not publish status")
+        telemetry["route_mission"] = status
 
     def _apply_route_action(self, action: Optional[str], payload: dict) -> None:
         """Carry out one supervisor action. No motor bytes."""
@@ -1635,53 +1721,59 @@ class Controller:
             self._route_pause_note = None
         if mission is None:
             return
-        nav = self._waypoint_nav
-        gp_status = self._gate_pass_status if isinstance(self._gate_pass_status, dict) else {}
         try:
-            gate_state = self._gate_pass.state.value
-        except Exception:
-            gate_state = str(gp_status.get("state") or "IDLE")
-        exit_reason = getattr(self._gate_pass, "_exit_reason", None)
-        if not exit_reason:
-            exit_reason = gp_status.get("exit_reason")
-        inp = RouteMissionInput(
-            now=mono_now,
-            request=req,
-            armed=bool(self._safety_state.is_armed),
-            rc_live=bool(rc_live),
-            sticks_neutral=bool(sticks_neutral),
-            phone_estop=self._operator_estop_latched(),
-            charger_inhibit=bool(self._charger_inhibit),
-            pack_guard_block=self._pack_guard_block is not None,
-            person_hold_active=bool(self._person_stop_hold_active),
-            active_mode=self._mode,
-            waypoint_completed=bool(nav is not None and nav.completed),
-            waypoint_timed_out_reason=getattr(nav, "timed_out_reason", None) if nav is not None else None,
-            gate_pass_state=gate_state,
-            gate_pass_exit_reason=exit_reason if isinstance(exit_reason, str) else None,
-            gate_pass_open_and_clear=bool(gp_status.get("open_and_clear")),
-        )
-        out = mission.tick(inp)
-        self._apply_route_action(out.action, out.action_payload)
-        status = dict(out.status)
-        status["active"] = mission.state in (
-            RouteMissionState.RUNNING,
-            RouteMissionState.PAUSED,
-        )
-        status["pending_request"] = None
-        if note:
-            status["pause_request_reason"] = note
-        status.update(self._route_world_flags())
-        self._publish_route_status(status)
-        telemetry["route_mission"] = status
-        if out.action not in (None, ACTION_HOLD_AUTONOMOUS):
-            _logger.warning(
-                "route %s %s segment %s (%s)",
-                out.state.value,
-                out.action,
-                out.segment_id,
-                out.pause_reason or out.abort_reason or "",
+            nav = self._waypoint_nav
+            gp_status = self._gate_pass_status if isinstance(self._gate_pass_status, dict) else {}
+            try:
+                gate_state = self._gate_pass.state.value
+            except Exception:
+                gate_state = str(gp_status.get("state") or "IDLE")
+            exit_reason = getattr(self._gate_pass, "_exit_reason", None)
+            if not exit_reason:
+                exit_reason = gp_status.get("exit_reason")
+            inp = RouteMissionInput(
+                now=mono_now,
+                request=req,
+                armed=bool(self._safety_state.is_armed),
+                rc_live=bool(rc_live),
+                sticks_neutral=bool(sticks_neutral),
+                phone_estop=self._operator_estop_latched(),
+                charger_inhibit=bool(self._charger_inhibit),
+                pack_guard_block=self._pack_guard_block is not None,
+                person_hold_active=bool(self._person_stop_hold_active),
+                active_mode=self._mode,
+                waypoint_completed=bool(nav is not None and nav.completed),
+                waypoint_timed_out_reason=getattr(nav, "timed_out_reason", None) if nav is not None else None,
+                gate_pass_state=gate_state,
+                gate_pass_exit_reason=exit_reason if isinstance(exit_reason, str) else None,
+                gate_pass_open_and_clear=bool(gp_status.get("open_and_clear")),
             )
+            out = mission.tick(inp)
+            self._apply_route_action(out.action, out.action_payload)
+            status = dict(out.status)
+            status["active"] = mission.state in (
+                RouteMissionState.RUNNING,
+                RouteMissionState.PAUSED,
+            )
+            status["pending_request"] = None
+            if note:
+                status["pause_request_reason"] = note
+            status.update(self._route_world_flags())
+            self._publish_route_status(status)
+            telemetry["route_mission"] = status
+            if out.action not in (None, ACTION_HOLD_AUTONOMOUS):
+                _logger.warning(
+                    "route %s %s segment %s (%s)",
+                    out.state.value,
+                    out.action,
+                    out.segment_id,
+                    out.pause_reason or out.abort_reason or "",
+                )
+        except Exception:
+            # A bug in the supervisor must not kill process() and leave the
+            # last VESC command running. Pause, hold neutral, keep going.
+            _logger.exception("route supervisor failed; holding neutral")
+            self._route_supervisor_failed(mission, telemetry)
 
     # -- Gate pass (docs/gate_pass_design.md) ---------------------------------
 
@@ -1813,6 +1905,30 @@ class Controller:
             self._gate_pass.state is not GatePassState.IDLE
             or self._gate_pass_start_req is not None
             or self._gate_pass_pending is not None
+        )
+
+    @property
+    def route_mission_active(self) -> bool:
+        """True while a route is RUNNING or PAUSED.
+
+        main.py uses this so PersonStopHold is fed during a DRIVE_RTK leg,
+        when gate_pass_engaged is false. A hold pauses the route; clearing
+        the hold does not resume it.
+        """
+        return self._route_owns_mode()
+
+    def needs_person_stop_hold_feed(self) -> bool:
+        """Whether this tick must refresh PersonStopHold before process().
+
+        Gate pass, a live route, or a START still queued (that tick begins
+        the drive, so the hold has to be current before it).
+        """
+        if self.gate_pass_engaged or self.route_mission_active:
+            return True
+        mission = self._route_mission
+        return (
+            mission is not None
+            and self._route_request is RouteMissionRequest.START
         )
 
     def gate_pass_reader_request(self) -> tuple[bool, Optional[float], Optional[float]]:

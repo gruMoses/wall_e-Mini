@@ -309,8 +309,21 @@ class RouteTeachRecorder:
 
     def _write_locked(self, rec: dict[str, Any]) -> None:
         line = json.dumps(rec, separators=(",", ":"), allow_nan=False) + "\n"
-        self._fh.write(line)
-        self._fh.flush()
+        try:
+            self._fh.write(line)
+            self._fh.flush()
+        except OSError:
+            # Drop the handle before re-raising. A failed write must not
+            # leave the recorder stuck in "recording" with a dead file.
+            fh = self._fh
+            self._fh = None
+            self._recording = False
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            raise
 
     def _close_locked(self) -> dict[str, Any]:
         fh = self._fh
@@ -321,9 +334,14 @@ class RouteTeachRecorder:
                     os.fsync(fh.fileno())
                 except OSError:
                     pass
-                fh.close()
         finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
             self._fh = None
+            self._recording = False
         wall = float(self._clock())
         summary = {
             "path": str(self._path) if self._path is not None else None,
