@@ -116,11 +116,18 @@ def load_frame(pass_dir: Path, seq: int, want_rgb: bool = True) -> tuple[np.ndar
     return depth, rgb, conf
 
 
-def latch_pose(frames: list[dict], cfg: GatePassConfig, pitch_deg: Optional[float]) -> CameraPose:
+def latch_pose(
+    frames: list[dict],
+    cfg: GatePassConfig,
+    pitch_deg: Optional[float],
+    gravity_pose: bool = True,
+) -> CameraPose:
     """Same rule as the live reader: mean of one still stretch >= 0.5 s and
-    >= 5 samples within the first 2 s, else the level fallback."""
+    >= 5 samples within the first 2 s when gravity_pose is enabled, else level fallback."""
     if pitch_deg is not None:
         return camera_pose_with_pitch_deg(pitch_deg, cfg)
+    if not gravity_pose:
+        return camera_pose_from_gravity(None, cfg)
     run: list[tuple[float, list]] = []
     t0 = None
     for f in frames:
@@ -161,12 +168,12 @@ def _wheel_mps(vesc: dict) -> tuple[Optional[float], Optional[float]]:
 def replay(pass_dir: Path, cfg: GatePassConfig, *, mode: str = "watch",
            pitch_deg: Optional[float] = None, intrinsics: Optional[list] = None,
            still_watch: bool = False, restart: bool = False, use_rgb: bool = True,
-           corridor_m: Optional[float] = None, on_frame=None) -> dict:
+           corridor_m: Optional[float] = None, gravity_pose: bool = True, on_frame=None) -> dict:
     meta, frames = load_recording(pass_dir)
     intr = intrinsics or meta.get("intrinsics")
     if not intr:
         raise SystemExit("no intrinsics in meta.json; pass --intrinsics fx,fy,cx,cy")
-    pose = latch_pose(frames, cfg, pitch_deg)
+    pose = latch_pose(frames, cfg, pitch_deg, gravity_pose=gravity_pose)
     ctl = GatePassController(cfg)
     start_req = GatePassRequest.ALREADY_OPEN if mode == "already_open" else GatePassRequest.WATCH
 
@@ -317,6 +324,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help="zero wheel motion and heading change before ALIGNING")
     p.add_argument("--restart", action="store_true", help="re-issue the start request after each exit")
     p.add_argument("--no-rgb", action="store_true", help="skip the RGB sky filter")
+    p.add_argument("--gravity-pose", action=argparse.BooleanOptionalAction, default=None,
+                   help="enable/disable stationary gravity pose (default: config.gate_pass.gravity_pose_enabled)")
     p.add_argument("--frames", action="store_true", help="print one line per frame")
     p.add_argument("--json", action="store_true", help="print the summary as JSON")
     a = p.parse_args(argv)
@@ -332,9 +341,17 @@ def main(argv: Optional[list[str]] = None) -> int:
               f"w={_fmt(_f(an.clear_width_m))} cx={_fmt(_f(an.center_x_m))} z={_fmt(_f(an.gate_z_m))} "
               f"{an.blocked_reason or ''}")
 
+    gravity_pose = a.gravity_pose
+    if gravity_pose is None:
+        try:
+            from config import config as app_cfg
+            gravity_pose = bool(getattr(getattr(app_cfg, "gate_pass", None), "gravity_pose_enabled", False))
+        except Exception:
+            gravity_pose = False
+
     res = replay(a.pass_dir, cfg, mode=a.mode, pitch_deg=a.pitch_deg, intrinsics=intr,
                  still_watch=a.still_watch, restart=a.restart, use_rgb=not a.no_rgb,
-                 corridor_m=a.corridor_m, on_frame=per_frame if a.frames else None)
+                 corridor_m=a.corridor_m, gravity_pose=gravity_pose, on_frame=per_frame if a.frames else None)
     if a.json:
         print(json.dumps(res, indent=2, default=str))
     else:

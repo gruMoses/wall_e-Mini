@@ -1585,7 +1585,7 @@ def test_config_rejects_bad_track_window():
         GatePassConfig(gate_track_below_m=-0.1)
 
 
-def _sim_pass(frame_at, g0=2.4, max_ticks=400, yaw_rate_at=None):
+def _sim_pass(frame_at, g0=2.4, max_ticks=400, yaw_rate_at=None, cfg=None):
     """Closed loop on rendered frames, as Phase 2 will call the module.
 
     frame_at(g, state) gives the depth frame with the gate posts at true
@@ -1594,7 +1594,7 @@ def _sim_pass(frame_at, g0=2.4, max_ticks=400, yaw_rate_at=None):
     (0.39 m/s), and g shrinks by the wheel travel. Bearings stay near 0, so
     rotation is not modelled. Returns (controller, trace, last output).
     """
-    cfg = _cfg()
+    cfg = _cfg() if cfg is None else cfg
     ctl = GatePassController(cfg)
     t, g, wheel = 0.0, g0, 0.0
     trace = []
@@ -1680,14 +1680,29 @@ def test_end_to_end_aligning_committing_complete_on_rendered_frames(gap):
 
 
 def test_wide_gate_posts_leave_fov_early_aborts_gap_lost():
-    """Both posts of a 2.4 m gap leave the FOV near 2 m: the plane is lost, the pass ends."""
-    cfg = _cfg()
-    _ctl, trace, out = _sim_pass(_gate_frame(2.4), g0=2.6)
+    """With wide_handoff disabled, a 2.4 m gap loses both posts near 2 m and fails closed."""
+    cfg = _cfg(wide_handoff_enabled=False)
+    _ctl, trace, out = _sim_pass(_gate_frame(2.4), g0=2.6, cfg=cfg)
     assert out.state is GatePassState.ABORTED
     assert out.exit_reason == "gap_lost"
     assert not out.drive and out.v_cmd == 0.0 and out.exit_to_manual
     assert all(r[0] is not GatePassState.COMMITTING for r in trace)
     assert trace[-1][2] > cfg.handoff_z_m
+
+
+@pytest.mark.parametrize("gap", [2.4, 2.7])
+def test_wide_gate_fov_aware_handoff_completes_cleanly(gap):
+    """Centered wide farm gates (>= 1.80 m) commit before posts leave OAK-D FOV and COMPLETE."""
+    cfg = _cfg()
+    ctl, trace, out = _sim_pass(_gate_frame(gap), g0=3.1, cfg=cfg)
+    assert out.state is GatePassState.COMPLETE, (gap, out.state, out.exit_reason)
+    assert out.exit_to_manual and not out.drive
+    i, row = _handoff_tick(trace)
+    assert i is not None
+    a = row[5]
+    assert a.status is GateVerdict.OPEN
+    assert a.gate_z_m <= cfg.wide_handoff_z_m
+    assert ctl._commit_d <= cfg.max_commit_distance_m
 
 
 def test_one_post_leaving_fov_never_widens_lane_past_view():
@@ -2010,3 +2025,138 @@ def test_aligning_lane_jump_allows_same_wide_opening_rejects_disjoint_jump():
     )
     assert out.state is GatePassState.ABORTED
     assert out.exit_reason == "lane_jump"
+
+
+def test_valid_frac_counts_far_pasture_preserves_zero_and_65535_fail_closed():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    # Build a valid open gate and replace upper open-horizon zeros with valid
+    # 1-2 px disparity pasture/trees at 16.9 m and 33.75 m.
+    depth = render_scene(open_gate(1.8, z=2.8), pose=pose, cfg=cfg)
+    # Zero enough background so near-only valid_frac would be < 0.40, then fill
+    # upper-horizon open space with 16900 mm / 33750 mm distant pasture.
+    depth_pasture = depth.copy()
+    far_rows = depth_pasture[:160, :] == 0
+    depth_pasture[:160, :][far_rows] = 16900
+    bev = build_bev(depth_pasture, K, pose, cfg)
+    an = analyze_gate_bev(bev, cfg)
+    assert bev.valid_frac >= 0.70
+    assert an.status is GateVerdict.OPEN
+    # Fail-closed checks: all zeros, all 65535 (saturated), all far-only, and 1% near + 99% far.
+    for bad_val in (0, 65535, 16900):
+        b = build_bev(np.full((H, W), bad_val, dtype=np.uint16), K, pose, cfg)
+        assert b.valid_frac == 0.0
+        a = analyze_gate_bev(b, cfg)
+        assert a.status is GateVerdict.UNKNOWN and a.blocked_reason == "low_valid"
+
+    d_near_blind = np.full((H, W), 20000, dtype=np.uint16)
+    d_near_blind[396:, :] = 1150  # ~1% near ground + 99% far clutter -> must fail low_valid
+    b_nb = build_bev(d_near_blind, K, pose, cfg)
+    a_nb = analyze_gate_bev(b_nb, cfg, committed_distance_m=1.05)
+    assert b_nb.valid_frac < cfg.min_valid_frac
+    assert a_nb.status is GateVerdict.UNKNOWN and a_nb.blocked_reason == "low_valid"
+
+    # Full upper-half overcast sky (50% masked) must NOT shrink the 20% near-range floor:
+    # 12% near + 38% far + 50% sky still fails low_valid.
+    rgb_half_sky = np.full((480, 640, 3), 70, dtype=np.uint8)
+    rgb_half_sky[:240, :, :] = 246
+    d_sky_blind = np.full((H, W), 20000, dtype=np.uint16)
+    d_sky_blind[352:, :] = 1500  # 48/400 = 12% full frame (< 20% floor, but 24% of non-sky)
+    b_sb = build_bev(d_sky_blind, K, pose, cfg, rgb_frame=rgb_half_sky)
+    a_sb = analyze_gate_bev(b_sb, cfg)
+    assert b_sb.valid_frac < cfg.min_valid_frac
+    assert a_sb.status is GateVerdict.UNKNOWN and a_sb.blocked_reason == "low_valid"
+
+
+def test_local_ground_fit_handles_rut_tilt_and_preserves_all_safety_guards():
+    cfg = _cfg()
+    pose_nom = _level_pose(cfg)
+    # Render a real open gate tilted 3.5 deg pitch (farm dirt rut/crown) relative to nominal pose.
+    pose_rut = camera_pose_with_pitch_deg(3.5, cfg)
+    depth_rut = render_scene(open_gate(1.8, z=2.8), pose=pose_rut, cfg=cfg)
+
+    # Without local ground fit, static nominal pose fails ground_mismatch.
+    an_static = analyze_gate_bev(
+        build_bev(depth_rut, K, pose_nom, _cfg(local_ground_fit_enabled=False)), cfg
+    )
+    assert an_static.status is GateVerdict.UNKNOWN
+    assert an_static.blocked_reason == "ground_mismatch"
+
+    # With bounded local ground fit, it tracks the 3.5 deg dirt plane and sees OPEN.
+    bev_fit = build_bev(depth_rut, K, pose_nom, cfg)
+    an_fit = analyze_gate_bev(bev_fit, cfg)
+    assert bev_fit.pose.source == "local_ground"
+    assert bev_fit.ground_fit_frac >= cfg.min_ground_fit_frac
+    assert an_fit.status is GateVerdict.OPEN
+
+    # Safety guard 1: low obstacles (0.15-0.19 m curbs/logs) on level AND tilted ground stay blocked.
+    for tilt_t, h_list in [(0.0, (0.15, 0.17, 0.19)), (3.5, (0.16, 0.19)), (-3.5, (0.16, 0.19))]:
+        p_t = camera_pose_with_pitch_deg(tilt_t, cfg)
+        for h_obs in h_list:
+            low_bar = [(-1.5, 1.5, 2.2, 3.0, 0.0, h_obs)]
+            d_low = render_scene(open_gate(1.8, z=2.8) + low_bar, pose=p_t, cfg=cfg)
+            an_low = analyze_gate_bev(build_bev(d_low, K, pose_nom, cfg), cfg)
+            assert an_low.status is not GateVerdict.OPEN, (tilt_t, h_obs, an_low.status)
+
+    # Safety guard 2: overhead bars at 1.35-1.45 m (mast height) stay blocked under +/-4.5 deg slopes.
+    for tilt_t in (-4.5, 4.5):
+        p_t = camera_pose_with_pitch_deg(tilt_t, cfg)
+        d_oh = render_scene(open_gate(1.8, z=3.0), pose=p_t, cfg=cfg).copy()
+        fx, fy, cx, cy = K
+        v_lo = max(0, int(round(cy - (1.45 - cfg.camera_height_m) * fy / 3.0)))
+        v_hi = max(v_lo + 1, int(round(cy - (1.35 - cfg.camera_height_m) * fy / 3.0)))
+        d_oh[v_lo:v_hi, 80:560] = 3000
+        an_oh = analyze_gate_bev(build_bev(d_oh, K, pose_nom, cfg), cfg)
+        assert an_oh.status is not GateVerdict.OPEN, (tilt_t, an_oh.status)
+
+    # Safety guard 3: tilt > max_tilt_deg (5.5 deg) and gravity+local stacking (4.9 + 5.1 = 10 deg) fail closed.
+    d_55 = render_scene(open_gate(1.8, z=2.8), pose=camera_pose_with_pitch_deg(5.5, cfg), cfg=cfg)
+    an_55 = analyze_gate_bev(build_bev(d_55, K, pose_nom, cfg), cfg)
+    assert an_55.status is GateVerdict.UNKNOWN and an_55.blocked_reason == "ground_mismatch"
+
+    pose_49 = camera_pose_with_pitch_deg(4.9, cfg)
+    d_10 = render_scene(open_gate(1.8, z=3.5), pose=camera_pose_with_pitch_deg(10.0, cfg), cfg=cfg)
+    an_10 = analyze_gate_bev(build_bev(d_10, K, pose_49, cfg), cfg)
+    assert an_10.status is GateVerdict.UNKNOWN
+
+    # Safety guard 4: pose.tilt_deg > max_tilt_deg MUST still fail "tilt".
+    pose_bad_tilt = camera_pose_with_pitch_deg(8.0, cfg)
+    an_tilt = analyze_gate_bev(build_bev(depth_rut, K, pose_bad_tilt, cfg), cfg)
+    assert an_tilt.status is GateVerdict.UNKNOWN and an_tilt.blocked_reason == "tilt"
+
+
+def test_wide_handoff_refuses_off_center_and_monitors_swept_commit_corridor():
+    cfg = _cfg()
+    ctl, t = _drive_to(GatePassState.ALIGNING)
+    # Wide 2.4 m opening at z=2.4 m, but robot is off-center right (x_right = +0.55 < req_half ~0.92).
+    off_center = _open_a(width=2.4, center=-0.65, gate_z=2.4)  # x_left=-1.85, x_right=+0.55
+    inp = _inp(now=t, analysis=off_center, frame_ts=t - 0.02, yaw_rate_dps=0.0)
+    assert not ctl._handoff_ready(inp, off_center)
+
+    # Centered wide 2.4 m opening at z=2.4 m (x_left=-1.20, x_right=+1.20 >= req_half ~0.92) IS ready.
+    centered = _open_a(width=2.4, center=0.0, gate_z=2.4)
+    inp_ok = _inp(now=t, analysis=centered, frame_ts=t - 0.02, yaw_rate_dps=0.0)
+    assert ctl._handoff_ready(inp_ok, centered)
+
+    # High yaw rate still blocks wide handoff.
+    inp_spin = _inp(now=t, analysis=centered, frame_ts=t - 0.02, yaw_rate_dps=6.0)
+    assert not ctl._handoff_ready(inp_spin, centered)
+
+    # Enter COMMITTING on a 2.6 m wide opening and verify swept-corridor monitoring:
+    # obstacle at x=0.0 blocks, whereas distant edge flicker at x=-1.25 does not.
+    for _ in range(cfg.handoff_polls):
+        out = ctl.update(
+            _inp(now=t, analysis=_open_a(width=2.6, center=0.0, gate_z=2.4), frame_ts=t - 0.02, yaw_rate_dps=0.0)
+        )
+        t += 0.07
+    assert out.state is GatePassState.COMMITTING
+    assert ctl._lane_left > -1.10 and ctl._lane_right < 1.10
+    assert ctl._lane_left <= -0.75 and ctl._lane_right >= 0.75
+
+    # Even when remaining <= 1.0 m shrinks column_visible inside _lane_right,
+    # an explicitly OCCUPIED obstacle inside the swept corridor MUST block.
+    pose_nom = _level_pose(cfg)
+    for x0, x1, rem in ((0.46, 0.66, 1.0), (0.30, 0.42, 0.80)):
+        d_obs = render_scene([(x0, x1, 0.95, 1.15, 0.0, 0.8)], pose=pose_nom, cfg=cfg)
+        an_obs = analyze_gate_bev(build_bev(d_obs, K, pose_nom, cfg), cfg, committed_distance_m=rem)
+        assert ctl._commit_lane_blocked(an_obs), (x0, x1, rem)

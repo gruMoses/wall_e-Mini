@@ -91,6 +91,10 @@ class GatePassConfig:
     z_max_m: float = 6.0
     depth_min_mm: int = 350
     depth_max_mm: int = 6500
+    # Valid far stereo ceiling for valid_frac only (never projected into BEV).
+    # On OAK-D Lite (f*B ~ 33.75 m*px), real 1-2 px disparity pasture/trees
+    # beyond 6.5 m report 6501..65000 mm while 0 = invalid and 65535 = saturated.
+    depth_far_valid_max_mm: int = 65000
     edge_mask_px: int = 8
     obstacle_min_height_m: float = 0.15
     # Measured by Kevin, 2026-12-12 (tape on the robot): total height with the
@@ -109,6 +113,10 @@ class GatePassConfig:
     max_tilt_deg: float = 5.0
     gravity_tolerance_mss: float = 0.5
     min_valid_frac: float = 0.40
+    # Minimum near-range [depth_min_mm, depth_max_mm] valid fraction required
+    # before far (>6.5 m) stereo returns can contribute to valid_frac. Prevents
+    # a near-blind/fogged camera with distant clutter from bypassing low_valid.
+    min_near_valid_frac: float = 0.20
     # RGB textureless-sky filter for DepthAI PresetMode.DENSITY (2026-12-13):
     # masks ONLY upper-half bright, low-saturation, zero-gradient sky pixels
     # (luma >= sky_min_luma, sat <= sky_max_sat, 3x3 max grad <= sky_max_grad)
@@ -132,6 +140,14 @@ class GatePassConfig:
     open_max_glitch_polls: int = 1
     min_ground_fit_frac: float = 0.70
     ground_band_m: float = 0.06
+    # Bounded per-frame local near-ground plane fit (2026-12-13): tracks
+    # uneven farm dirt ruts/crowns up to max_tilt_deg (5.0 deg total from
+    # vertical) while excluding obstacle-height pixels (h_nom > 0.12 m),
+    # rejecting height slips (> local_ground_max_dh_m), and preserving chassis-
+    # frame obstacle_max_height_m (1.50 m) mast clearance on every pixel.
+    local_ground_fit_enabled: bool = True
+    local_ground_max_dh_m: float = 0.05
+    local_ground_max_tilt_deg: float = 5.0
     column_min_free_frac: float = 1.0
     lane_min_valid_frac: float = 1.0
     gate_search_half_width_m: float = 2.0
@@ -182,6 +198,15 @@ class GatePassConfig:
     handoff_max_bearing_deg: float = 3.0
     handoff_max_yaw_rate_dps: float = 3.0
     handoff_polls: int = 3
+    # FOV-aware wide-gate handoff (2026-12-13): on wide farm gates (>= 1.80 m,
+    # e.g. 2.65 m red gate), both posts exit OAK-D Lite's ~67 deg horizontal FOV
+    # around z ~ 2.0-2.2 m, before handoff_z_m (1.30 m). Commit early ONLY when
+    # both posts clear the robot half-width + worst-case heading drift + margin.
+    wide_handoff_enabled: bool = True
+    wide_handoff_min_width_m: float = 1.80
+    wide_handoff_z_m: float = 2.80
+    wide_handoff_margin_m: float = 0.35
+    wide_handoff_max_bearing_deg: float = 8.0
     # Measured 2026-12-12: camera to the rear of the chassis / mast, 44.5 in
     # = 1.130 m.
     camera_to_rear_m: float = 1.13
@@ -290,6 +315,18 @@ class GatePassConfig:
             raise ValueError("track_min_gate_score must be in [1, min_gate_score]")
         if self.gate_track_below_m < 0.0 or self.gate_track_above_m < 0.0:
             raise ValueError("gate_track_below_m / gate_track_above_m must be >= 0")
+        if self.depth_far_valid_max_mm < self.depth_max_mm or self.depth_far_valid_max_mm >= 65535:
+            raise ValueError("depth_far_valid_max_mm must be in [depth_max_mm, 65534]")
+        if not (0.0 <= self.min_near_valid_frac <= self.min_valid_frac):
+            raise ValueError("min_near_valid_frac must be in [0, min_valid_frac]")
+        if self.local_ground_max_dh_m < 0.0 or not (0.0 <= self.local_ground_max_tilt_deg <= self.max_tilt_deg):
+            raise ValueError("local_ground_max_dh_m must be >= 0 and local_ground_max_tilt_deg in [0, max_tilt_deg]")
+        if (
+            self.wide_handoff_margin_m < 0.15
+            or self.wide_handoff_z_m < self.handoff_z_m
+            or self.wide_handoff_min_width_m < self.min_clear_width_m
+        ):
+            raise ValueError("wide_handoff bounds invalid")
         for name in (
             "watch_timeout_s",
             "confirm_window_s",
@@ -746,6 +783,125 @@ def compute_textureless_sky_mask(
     return sky
 
 
+def _fit_local_ground_pose(
+    depth_u16: np.ndarray,
+    valid: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    pose: CameraPose,
+    cfg: GatePassConfig,
+) -> CameraPose:
+    """Bounded 2-pass lower-envelope near-ground plane fit on rows > cy + 40.
+
+    Tracks uneven farm dirt ruts/crowns up to ``local_ground_max_tilt_deg``
+    (<= ``max_tilt_deg`` total tilt from vertical — never stacks past it) while
+    strictly rejecting height slips (> ``local_ground_max_dh_m``), low obstacles
+    (>= ``obstacle_min_height_m``), walls, and closed gates. Falls back to
+    ``pose`` on any check failure.
+    """
+    if not cfg.local_ground_fit_enabled or pose.tilt_deg > cfg.max_tilt_deg:
+        return pose
+    h_px, w_px = depth_u16.shape
+    r0 = min(h_px - 1, int(cy) + 41)
+    if r0 >= h_px - 4:
+        return pose
+
+    sub_valid = valid[r0::4, ::4]
+    sub_z = depth_u16[r0::4, ::4].astype(np.float32) * np.float32(0.001)
+    roi = sub_valid & (sub_z >= np.float32(0.5)) & (sub_z <= np.float32(3.0))
+    n_roi = int(np.count_nonzero(roi))
+    if n_roi < 40:
+        return pose
+
+    rr, cc = np.nonzero(roi)
+    zz = sub_z[rr, cc].astype(np.float64)
+    u = (cc * 4).astype(np.float64)
+    v = (r0 + rr * 4).astype(np.float64)
+    xx = (u - cx) * zz / fx
+    yy = (v - cy) * zz / fy
+
+    d0, _f0, _r0 = _level_axes(pose)
+    h_nom = pose.height_m - (d0[0] * xx + d0[1] * yy + d0[2] * zz)
+    static_fit = float(np.mean(np.abs(h_nom) < cfg.ground_band_m))
+    if static_fit >= 0.95:
+        return pose
+
+    # If the close ground right in front of the wheels (0.5-1.8 m) already fits
+    # the static pose (>= 90%), any deviation further out (2.0-3.0 m) is an
+    # obstacle or curb on level ground, NOT a chassis rut tilt — do not refit.
+    close_m = zz <= 1.8
+    if int(np.count_nonzero(close_m)) >= 40:
+        if float(np.mean(np.abs(h_nom[close_m]) < cfg.ground_band_m)) >= 0.90:
+            return pose
+
+    # Fit strictly on near ground (0.5-2.0 m) below obstacle_min_height_m
+    # (h_nom <= min(0.12, obstacle_min_height_m - 0.03)) so low obstacles,
+    # curbs, pallets, walls, and closed gates are excluded BEFORE fitting.
+    h_ceil = min(0.12, float(cfg.obstacle_min_height_m) - 0.03)
+    near = (zz <= 2.0) & (h_nom >= -0.20) & (h_nom <= h_ceil)
+    if int(np.count_nonzero(near)) < 40:
+        return pose
+    X, Z, Y = xx[near], zz[near], yy[near]
+    # Lower-envelope trim in 0.25 m depth strips: ground is the lowest surface
+    # (largest camera-down Y), whereas obstacles sit above it (smaller Y).
+    # Keep points at or below the 25th-percentile height (+0.04 m) per strip.
+    keep = np.zeros(X.size, dtype=bool)
+    z_bins = np.floor(Z * 4.0).astype(np.int32)
+    for zb in np.unique(z_bins):
+        bm = z_bins == zb
+        if int(np.count_nonzero(bm)) < 8:
+            continue
+        # 75th percentile of Y == 25th percentile of height (lowest surface)
+        y_floor = float(np.percentile(Y[bm], 75))
+        keep[bm] = (Y[bm] >= y_floor - 0.04) & (Y[bm] <= y_floor + 0.05)
+    if int(np.count_nonzero(keep)) < 40:
+        return pose
+    X, Z, Y = X[keep], Z[keep], Y[keep]
+
+    A = np.column_stack((X, Z, np.ones_like(X)))
+    try:
+        coef = np.linalg.solve(A.T @ A, A.T @ Y)
+    except np.linalg.LinAlgError:
+        return pose
+    inliers = np.abs(Y - (A @ coef)) <= 0.04
+    if int(np.count_nonzero(inliers)) < 30:
+        return pose
+    Ai, Yi = A[inliers], Y[inliers]
+    try:
+        coef = np.linalg.solve(Ai.T @ Ai, Ai.T @ Yi)
+    except np.linalg.LinAlgError:
+        return pose
+
+    a, b, c = float(coef[0]), float(coef[1]), float(coef[2])
+    norm = math.sqrt(a * a + 1.0 + b * b)
+    if not math.isfinite(norm) or norm < 1e-6:
+        return pose
+    d = (-a / norm, 1.0 / norm, -b / norm)
+    height_m = c / norm
+    if not (math.isfinite(height_m) and abs(height_m - pose.height_m) <= cfg.local_ground_max_dh_m):
+        return pose
+    # Enforce BOTH absolute tilt from vertical (0, 1, 0) AND relative tilt from
+    # pose.down_cam <= local_ground_max_tilt_deg (<= max_tilt_deg): never stacks.
+    abs_tilt_deg = math.degrees(math.acos(_clamp(d[1], -1.0, 1.0)))
+    dot0 = _clamp(d[0] * float(d0[0]) + d[1] * float(d0[1]) + d[2] * float(d0[2]), -1.0, 1.0)
+    rel_tilt_deg = math.degrees(math.acos(dot0))
+    if abs_tilt_deg > cfg.local_ground_max_tilt_deg or rel_tilt_deg > cfg.local_ground_max_tilt_deg:
+        return pose
+
+    h_fit = height_m - (d[0] * xx + d[1] * yy + d[2] * zz)
+    fit_frac = float(np.mean(np.abs(h_fit) < cfg.ground_band_m))
+    if fit_frac < 0.60 or fit_frac <= static_fit + 0.01:
+        return pose
+    return CameraPose(
+        height_m=height_m,
+        down_cam=d,
+        source="local_ground",
+        tilt_deg=max(pose.tilt_deg, abs_tilt_deg),
+    )
+
+
 def build_bev(
     depth_mm: np.ndarray,
     intrinsics: Sequence[float],
@@ -779,27 +935,42 @@ def build_bev(
 
     # Valid pixels, compacted once: every later step works on ~half the frame.
     valid = (depth_u16 >= cfg.depth_min_mm) & (depth_u16 <= cfg.depth_max_mm)
+    far_valid = (depth_u16 > cfg.depth_max_mm) & (depth_u16 <= cfg.depth_far_valid_max_mm)
     if e0 > 0:
         valid[:, :e0] = False
         valid[:, e1:] = False
+        far_valid[:, :e0] = False
+        far_valid[:, e1:] = False
     if confidence_map is not None and int(cfg.confidence_max) < 255:
         cm = np.asarray(confidence_map)
         if cm.shape == (h_px, w_px):
-            valid &= (cm <= int(cfg.confidence_max))
+            cm_ok = cm <= int(cfg.confidence_max)
+            valid &= cm_ok
+            far_valid &= cm_ok
     sky_total_px = 0
     if rgb_frame is not None and cfg.sky_filter_enabled:
         sky_mask = compute_textureless_sky_mask((h_px, w_px), rgb_frame, cfg)
         if sky_mask is not None:
             valid[:sky_mask.shape[0], :][sky_mask] = False
+            far_valid[:sky_mask.shape[0], :][sky_mask] = False
             if e0 > 0:
                 sky_total_px = int(np.count_nonzero(sky_mask[:, e0:e1]))
             else:
                 sky_total_px = int(np.count_nonzero(sky_mask))
     idx = np.flatnonzero(valid)
-    valid_frac = float(idx.size) / float(max(1, depth_u16.size - sky_total_px))
+    far_valid_px = int(np.count_nonzero(far_valid))
+    denom = float(max(1, depth_u16.size - sky_total_px))
+    # Near-range floor uses the full frame size so sky masking cannot shrink it.
+    near_valid_frac = float(idx.size) / float(depth_u16.size)
     if idx.size == 0:
         return _empty_grid(cfg, pose, half_l, half_r)
+    if near_valid_frac < cfg.min_near_valid_frac:
+        valid_frac = near_valid_frac
+    else:
+        valid_frac = float(idx.size + far_valid_px) / denom
 
+    base_pose = pose
+    pose = _fit_local_ground_pose(depth_u16, valid, fx, fy, cx, cy, base_pose, cfg)
     d, f, rvec = _level_axes(pose)
     cd, cr, cf = _pixel_coeffs(h_px, w_px, fx, fy, cx, cy, d, f, rvec)
     z = np.ascontiguousarray(depth_u16).ravel()[idx].astype(np.float32)
@@ -813,7 +984,7 @@ def build_bev(
     z_roi = z[s:]
     roi = (z_roi >= np.float32(0.5)) & (z_roi <= np.float32(3.0))
     n_roi = int(np.count_nonzero(roi))
-    if n_roi <= 0:
+    if n_roi < 200:
         ground_fit_frac = 0.0
     else:
         on_ground = np.abs(h[s:]) < np.float32(cfg.ground_band_m)
@@ -822,7 +993,16 @@ def build_bev(
     min_h = np.float32(cfg.obstacle_min_height_m)
     max_h = np.float32(cfg.obstacle_max_height_m)
     inv_cell = np.float32(1.0 / cfg.cell_m)
-    env = h <= max_h
+    # Mast-clearance envelope is conservative: if local ground fit tilted
+    # downward ahead, keep any overhead pixel that is ALSO <= max_h in the
+    # rigid chassis frame (base_pose) so mast clearance (1.50 m) is never weakened.
+    if pose.source == "local_ground":
+        d_base, f_base, r_base = _level_axes(base_pose)
+        cd_base, _cr_b, _cf_b = _pixel_coeffs(h_px, w_px, fx, fy, cx, cy, d_base, f_base, r_base)
+        h_chassis = np.float32(base_pose.height_m) - z * cd_base[idx]
+        env = (h <= max_h) | (h_chassis <= max_h)
+    else:
+        env = h <= max_h
     gz = (zf - np.float32(cfg.z_min_m)) * inv_cell
     gx = (x_cam + np.float32(cfg.camera_x_offset_m - cfg.x_min_m)) * inv_cell
 
@@ -1099,8 +1279,21 @@ def analyze_gate_bev(
     barrier_x_min: Optional[float] = None
     barrier_x_max: Optional[float] = None
     if np.any(in_z):
-        masked = np.where(in_z, smoothed, -1.0)
-        best = int(np.argmax(masked))
+        if tracking:
+            # Softly discourage backward hops (z > track_gate_z_m) onto a swung-
+            # open gate leaf behind the posts while giving full 1.0 weight to
+            # advancing posts (z <= track_gate_z_m).
+            qual = in_z & (smoothed >= score_floor)
+            if np.any(qual):
+                back_excess = np.maximum(0.0, z_centers - float(track_gate_z_m))
+                back_span = max(0.1, float(cfg.gate_track_above_m))
+                prox = np.maximum(0.50, 1.0 - 0.50 * back_excess / back_span)
+                best = int(np.argmax(np.where(qual, smoothed * prox, -1.0)))
+            else:
+                best = int(np.argmax(np.where(in_z, smoothed, -1.0)))
+        else:
+            masked = np.where(in_z, smoothed, -1.0)
+            best = int(np.argmax(masked))
         barrier_score = int(round(float(smoothed[best])))
         if barrier_score >= score_floor:
             gate_z_m = float(z_centers[best])
@@ -1851,17 +2044,38 @@ class GatePassController:
             return False
         if analysis.gate_z_m is None or analysis.center_x_m is None or analysis.bearing_deg is None:
             return False
-        if analysis.gate_z_m > self._cfg.handoff_z_m:
-            return False
-        if abs(analysis.center_x_m) > self._cfg.handoff_max_offset_m:
-            return False
-        if abs(analysis.bearing_deg) > self._cfg.handoff_max_bearing_deg:
-            return False
         if inp.yaw_rate_dps is None or not _finite(inp.yaw_rate_dps):
             return False
         if abs(float(inp.yaw_rate_dps)) > self._cfg.handoff_max_yaw_rate_dps:
             return False
-        return True
+        z = float(analysis.gate_z_m)
+        # Tight-gate handoff (v1 contract): exact center & bearing at <= handoff_z_m.
+        if (
+            z <= self._cfg.handoff_z_m
+            and abs(float(analysis.center_x_m)) <= self._cfg.handoff_max_offset_m
+            and abs(float(analysis.bearing_deg)) <= self._cfg.handoff_max_bearing_deg
+        ):
+            return True
+        # Wide-gate FOV-aware handoff: on wide farm gates (>= wide_handoff_min_width_m),
+        # both posts leave OAK-D Lite's horizontal FOV before handoff_z_m (1.30 m).
+        # Commit early ONLY when both left and right posts clear the robot's full
+        # worst-case heading-drift envelope plus wide_handoff_margin_m.
+        if (
+            self._cfg.wide_handoff_enabled
+            and analysis.clear_width_m + 1e-9 >= self._cfg.wide_handoff_min_width_m
+            and analysis.x_left_m is not None
+            and analysis.x_right_m is not None
+            and z <= self._cfg.wide_handoff_z_m
+            and abs(float(analysis.bearing_deg)) <= self._cfg.wide_handoff_max_bearing_deg
+            and (z + self._cfg.camera_to_rear_m + self._cfg.clear_past_m) <= self._cfg.max_commit_distance_m
+        ):
+            drift = math.tan(math.radians(self._cfg.heading_abort_deg)) * (
+                z + self._cfg.camera_to_rear_m
+            )
+            req_half = 0.5 * self._cfg.robot_width_m + drift + self._cfg.wide_handoff_margin_m
+            if (-float(analysis.x_left_m)) >= req_half and float(analysis.x_right_m) >= req_half:
+                return True
+        return False
 
     def _commit_motion_abort(self, inp: GatePassInput) -> Optional[str]:
         left = float(inp.left_mps)
@@ -1894,6 +2108,14 @@ class GatePassController:
             x_r = _ix_to_x_right(ix, self._cfg)
             if x_r <= self._lane_left or x_l >= self._lane_right:
                 continue
+            # An explicitly OCCUPIED obstacle inside our swept corridor MUST
+            # abort even after z_vis shrinks below _lane_left/_lane_right.
+            if (
+                analysis.column_occupied is not None
+                and ix < analysis.column_occupied.size
+                and bool(analysis.column_occupied[ix])
+            ):
+                return True
             if not bool(analysis.column_visible[ix]):
                 continue
             if not bool(analysis.column_free[ix]):
@@ -2096,8 +2318,20 @@ class GatePassController:
                         self._travel_m = 0.0
                         self._commit_since = inp.now
                         self._target_heading = float(inp.heading_deg)
-                        self._lane_left = analysis.x_left_m
-                        self._lane_right = analysis.x_right_m
+                        drift = math.tan(math.radians(self._cfg.heading_abort_deg)) * (
+                            float(analysis.gate_z_m) + self._cfg.camera_to_rear_m
+                        )
+                        half_corridor = 0.5 * self._cfg.robot_width_m + drift + 0.25
+                        self._lane_left = (
+                            max(float(analysis.x_left_m), -half_corridor)
+                            if analysis.x_left_m is not None
+                            else None
+                        )
+                        self._lane_right = (
+                            min(float(analysis.x_right_m), half_corridor)
+                            if analysis.x_right_m is not None
+                            else None
+                        )
                         self._stall_since = None
                         self._prev_mean_mps = None
                         self._state = GatePassState.COMMITTING
