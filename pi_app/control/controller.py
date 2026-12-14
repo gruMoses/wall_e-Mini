@@ -1902,6 +1902,7 @@ class Controller:
         intrinsics=None,
         dx: float = 0.0,
         timestamp_s: Optional[float] = None,
+        pose=None,
     ) -> None:
         """Latest depth frame for BridgeSupportAnalyzer. None clears it.
 
@@ -1931,6 +1932,7 @@ class Controller:
                 "intrinsics": intrinsics,
                 "dx": dx,
                 "timestamp_s": stamp,
+                "pose": pose,
             }
 
     def _route_segment_type(self) -> Optional[str]:
@@ -2060,7 +2062,7 @@ class Controller:
             dx = 0.0
         try:
             _grid, report = self._bridge_analyzer.step(
-                depth, intr, dx=dx, dy=0.0, dyaw=0.0,
+                depth, intr, pose=frame.get("pose"), dx=dx, dy=0.0, dyaw=0.0,
             )
             verdict = getattr(report, "verdict", None)
             verdict_s = verdict.value if hasattr(verdict, "value") else str(verdict or "")
