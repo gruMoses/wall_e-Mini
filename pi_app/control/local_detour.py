@@ -340,9 +340,14 @@ class LocalDetourPlanner:
         # Reach the offset before the blocker, gently enough for a 0.3 m/s skid steer.
         z_reach = min(max(0.80, z_near - 0.70), 2.00)
         z_reach = min(z_reach, max(0.50, z_near - 0.30))
-        z_release = min(cfg.z_max_m - 0.4, z_far + cfg.camera_to_rear_m + 0.20)
+        # Not clamped to the window. A blocker that runs to the far edge keeps
+        # the offset through the edge; the return is planned once the rolling
+        # window sees past it. Forcing the return inside the window swept it
+        # back into the blocker, so a far blocker always read both_sides_blocked
+        # and a stopped robot never got a new view.
+        z_release = z_far + cfg.camera_to_rear_m + 0.20
         z_release = max(z_release, z_reach + 0.3)
-        z_done = min(cfg.z_max_m, max(z_release + 1.5, z_release + 0.8))
+        z_done = z_release + 1.5
 
         lats = _candidates(cfg)
         # A clear centerline always wins, including the curve that brings an
