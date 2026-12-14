@@ -11,7 +11,8 @@ The safety claims under test:
   a RUNNING route; a timeout, a gate abort, a person hold, the charger
   inhibit, the pack guard and the operator's PAUSE pause it;
 * RESUME needs neutral sticks, an armed robot, a live RC link and no hold;
-* a Phase 2-4 segment type pauses instead of driving;
+* EXIT_INDOOR refuses to start until the charger lead is confirmed, LOCK_RUN
+  never enables the displacement lock, and BRIDGE_CROSS pauses on a deck stop;
 * the module stays pure (no hardware, no config, no clock, no motor bytes).
 """
 
@@ -27,8 +28,11 @@ import pytest
 from pi_app.control.route_mission import (
     ACTION_HOLD_AUTONOMOUS,
     ACTION_SEND_GATE_GO,
+    ACTION_START_BRIDGE_CROSS,
     ACTION_START_GATE_ALREADY_OPEN,
     ACTION_START_GATE_WATCH,
+    ACTION_START_LOCAL_PATH,
+    ACTION_START_LOCK_RUN,
     ACTION_START_WAYPOINT_NAV,
     ACTION_STOP_TO_MANUAL,
     AUTONOMOUS_START_ACTIONS,
@@ -39,8 +43,11 @@ from pi_app.control.route_mission import (
     RouteMissionState,
 )
 from pi_app.control.route_schema import (
+    BRIDGE_CROSS,
+    ENTER_INDOOR,
     EXECUTABLE_SEGMENT_TYPES,
-    SEGMENT_TYPES,
+    EXIT_INDOOR,
+    LOCK_RUN,
     RouteSchemaError,
     RouteV2,
     dump_route_v2,
@@ -138,7 +145,7 @@ class Rig:
         )
         kw.update(over)
         out = mission.tick(RouteMissionInput(**kw))
-        self._apply(out.action)
+        self._apply(out)
         self._progress()
         self.t += dt
         self.outs.append(out)
@@ -152,7 +159,9 @@ class Rig:
             out = self.tick(mission, **over)
         return out
 
-    def _apply(self, action) -> None:
+    def _apply(self, out) -> None:
+        action = out.action
+        payload = out.action_payload or {}
         if action == ACTION_START_WAYPOINT_NAV:
             self.mode = "WAYPOINT_NAV"
             self.wp_ticks = 0
@@ -177,6 +186,12 @@ class Rig:
             # Stay autonomous with zero drive; never a hop to MANUAL.
             if self.mode == "MANUAL":
                 self.mode = "GATE_PASS"
+        elif action == ACTION_START_LOCAL_PATH:
+            self.mode = str(payload.get("kind") or "EXIT_INDOOR")
+        elif action == ACTION_START_LOCK_RUN:
+            self.mode = "LOCK_RUN"
+        elif action == ACTION_START_BRIDGE_CROSS:
+            self.mode = "BRIDGE_CROSS"
         elif action == ACTION_STOP_TO_MANUAL:
             self.mode = "MANUAL"
             self.gate = "IDLE"
@@ -253,13 +268,14 @@ def test_a_legacy_waypoint_list_is_not_a_route_v2(tmp_path):
         load_route_v2(p)
 
 
-def test_future_phase_segment_types_parse_but_are_not_executable():
-    for seg_type in SEGMENT_TYPES:
-        if seg_type in EXECUTABLE_SEGMENT_TYPES:
-            continue
+def test_phase2_and_phase3_segments_parse_and_are_executable():
+    """id + type is still a valid route. The mission supplies the safe defaults."""
+    for seg_type in (EXIT_INDOOR, ENTER_INDOOR, LOCK_RUN, BRIDGE_CROSS):
         route = parse_route_v2(route_obj([{"id": "seg_1", "type": seg_type}]))
         assert route.segments[0].type == seg_type
-        assert not route.segments[0].executable
+        assert route.segments[0].executable
+        assert seg_type in EXECUTABLE_SEGMENT_TYPES
+        assert parse_route_v2(dump_route_v2(route)) == route
 
 
 BAD_ROUTES = {
@@ -320,6 +336,22 @@ BAD_ROUTES = {
     "gate_half_clear_point": route_obj([gate_seg("seg_1", clear_lat=44.0)]),
     "gate_clear_lon_out_of_range": route_obj(
         [gate_seg("seg_1", clear_lat=44.0, clear_lon=-999.0)]
+    ),
+    "indoor_unknown_key": route_obj([{"id": "a", "type": "EXIT_INDOOR", "oops": 1}]),
+    "indoor_distance_zero": route_obj([{"id": "a", "type": "EXIT_INDOOR", "distance_m": 0}]),
+    "indoor_distance_huge": route_obj([{"id": "a", "type": "EXIT_INDOOR", "distance_m": 21}]),
+    "indoor_bad_path_xy": route_obj([{"id": "a", "type": "ENTER_INDOOR", "path_xy": [[1.0]]}]),
+    "lock_displacement_true": route_obj(
+        [{"id": "a", "type": "LOCK_RUN", "displacement_lock_enabled": True}]
+    ),
+    "bridge_detour_true": route_obj(
+        [{"id": "a", "type": "BRIDGE_CROSS", "detour_allowed": True}]
+    ),
+    "bridge_pivot_true": route_obj(
+        [{"id": "a", "type": "BRIDGE_CROSS", "allow_in_place_pivot": True}]
+    ),
+    "bridge_waypoint_missing_lon": route_obj(
+        [{"id": "a", "type": "BRIDGE_CROSS", "waypoints": [{"lat": 44.0}]}]
     ),
 }
 
@@ -684,43 +716,389 @@ def test_an_idle_mission_does_nothing_without_a_start():
     assert rig.mode == "MANUAL"
 
 
-# --------------------------------------------------- fail closed on Phase 2+
+# ------------------------------------------------------- phase 2 and phase 3
 
 
-@pytest.mark.parametrize(
-    "seg_type", [t for t in SEGMENT_TYPES if t not in EXECUTABLE_SEGMENT_TYPES]
-)
-def test_unsupported_segment_pauses_instead_of_driving(seg_type):
-    mission = RouteMission(
-        parse_route_v2(route_obj([drive_seg("seg_1"), {"id": "seg_2", "type": seg_type}]))
-    )
-    rig = Rig(wp_ticks=2)
-    rig.tick(mission, request=RouteMissionRequest.START)
-    out = None
-    for _ in range(8):
-        out = rig.tick(mission)
-        if out.state is RouteMissionState.PAUSED:
-            break
-    assert out.state is RouteMissionState.PAUSED
-    assert out.pause_reason == f"unsupported_segment:{seg_type}"
-    assert out.action == ACTION_HOLD_AUTONOMOUS
-    assert out.segment_id == "seg_2"
-    # It never asked for an autonomous leg on that segment, and a RESUME
-    # cannot talk it into one.
-    out = rig.tick(mission, request=RouteMissionRequest.RESUME)
-    assert out.state is RouteMissionState.PAUSED
-    assert out.pause_reason == f"unsupported_segment:{seg_type}"
-    assert rig.actions.count(ACTION_START_WAYPOINT_NAV) == 1
-    assert ACTION_START_GATE_WATCH not in rig.actions
+def indoor_seg(seg_id: str, kind: str = "EXIT_INDOOR", **over) -> dict:
+    seg = {
+        "id": seg_id,
+        "type": kind,
+        "distance_m": 2.0,
+        "heading_deg": 90.0,
+    }
+    seg.update(over)
+    return seg
 
 
-def test_a_route_that_opens_with_an_unsupported_segment_pauses_at_start():
-    mission = RouteMission(parse_route_v2(route_obj([{"id": "a", "type": "LOCK_RUN"}])))
+def _exit_mission():
+    return RouteMission(parse_route_v2(route_obj([indoor_seg("garage")])))
+
+
+def test_exit_indoor_pauses_without_an_explicit_unplugged_confirm():
+    mission = _exit_mission()
     rig = Rig()
     out = rig.tick(mission, request=RouteMissionRequest.START)
     assert out.state is RouteMissionState.PAUSED
-    assert out.pause_reason == "unsupported_segment:LOCK_RUN"
+    assert out.pause_reason == "start_refused:charger_lead_unplugged_not_confirmed"
     assert out.action == ACTION_HOLD_AUTONOMOUS
+    assert ACTION_START_LOCAL_PATH not in rig.actions
+    assert rig.mode != "MANUAL"
+    # A truthy stand-in is not a confirmation, and RESUME does not sneak past it.
+    for confirm in (1, "yes"):
+        out = rig.tick(
+            mission,
+            request=RouteMissionRequest.RESUME,
+            charger_lead_unplugged_confirmed=confirm,
+        )
+        assert out.state is RouteMissionState.PAUSED
+        assert out.pause_reason == "start_refused:charger_lead_unplugged_not_confirmed"
+        assert out.action == ACTION_HOLD_AUTONOMOUS
+    assert ACTION_START_LOCAL_PATH not in rig.actions
+
+
+def test_exit_indoor_starts_once_the_lead_is_confirmed_and_can_be_resumed():
+    mission = _exit_mission()
+    rig = Rig()
+    rig.tick(mission, request=RouteMissionRequest.START)
+    out = rig.tick(
+        mission,
+        request=RouteMissionRequest.RESUME,
+        charger_lead_unplugged_confirmed=True,
+    )
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action == ACTION_START_LOCAL_PATH
+    assert out.action_payload["kind"] == "EXIT_INDOOR"
+    assert out.action_payload["distance_m"] == pytest.approx(2.0)
+    assert out.action_payload["heading_deg"] == pytest.approx(90.0)
+    assert out.action_payload["charger_lead_unplugged_confirmed"] is True
+    assert rig.mode == "EXIT_INDOOR"
+
+    out = rig.tick(
+        mission,
+        charger_lead_unplugged_confirmed=True,
+        active_mode="EXIT_INDOOR",
+        local_path_state="RUNNING",
+    )
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action is None
+
+    out = rig.tick(
+        mission,
+        charger_lead_unplugged_confirmed=True,
+        active_mode="EXIT_INDOOR",
+        local_path_state="COMPLETE",
+    )
+    assert out.state is RouteMissionState.COMPLETE
+    assert out.action == ACTION_STOP_TO_MANUAL
+    assert out.status["completed_segments"] == ["garage"]
+    assert rig.modes[:-1].count("MANUAL") == 0
+
+
+def test_exit_indoor_confirm_is_latched_only_while_it_stays_true():
+    """Unplugging again mid-leg pauses. The leg does not coast."""
+    mission = _exit_mission()
+    rig = Rig()
+    rig.tick(
+        mission,
+        request=RouteMissionRequest.START,
+        charger_lead_unplugged_confirmed=True,
+    )
+    out = rig.tick(
+        mission,
+        charger_lead_unplugged_confirmed=False,
+        active_mode="EXIT_INDOOR",
+        local_path_state="RUNNING",
+    )
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == "start_refused:charger_lead_unplugged_not_confirmed"
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+
+
+def test_enter_indoor_does_not_require_the_charger_confirm():
+    mission = RouteMission(
+        parse_route_v2(route_obj([
+            indoor_seg("barn", "ENTER_INDOOR", distance_m=1.5, heading_deg=180.0,
+                       path_xy=[[1.0, 0.0]]),
+        ]))
+    )
+    rig = Rig()
+    out = rig.tick(mission, request=RouteMissionRequest.START)
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action == ACTION_START_LOCAL_PATH
+    assert out.action_payload["kind"] == "ENTER_INDOOR"
+    assert out.action_payload["charger_lead_unplugged_confirmed"] is False
+    assert out.action_payload["path_xy"] == [[1.0, 0.0]]
+    assert rig.mode == "ENTER_INDOOR"
+    out = rig.tick(mission, active_mode="ENTER_INDOOR", local_path_state="COMPLETE")
+    assert out.state is RouteMissionState.COMPLETE
+    assert out.status["completed_segments"] == ["barn"]
+
+
+def test_lock_run_starts_with_the_displacement_lock_forced_off_and_completes_on_heading():
+    mission = RouteMission(parse_route_v2(route_obj([{"id": "outdoor", "type": "LOCK_RUN"}])))
+    rig = Rig()
+    out = rig.tick(mission, request=RouteMissionRequest.START)
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action == ACTION_START_LOCK_RUN
+    assert out.action_payload["displacement_lock_enabled"] is False
+    assert rig.mode == "LOCK_RUN"
+
+    out = rig.tick(
+        mission,
+        active_mode="LOCK_RUN",
+        lock_run_state="DRIVING",
+        displacement_lock_enabled=False,
+    )
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action is None
+
+    out = rig.tick(
+        mission,
+        active_mode="LOCK_RUN",
+        lock_run_state="DRIVING",
+        lock_run_heading_locked=True,
+        displacement_lock_enabled=False,
+    )
+    assert out.state is RouteMissionState.COMPLETE
+    assert out.action == ACTION_STOP_TO_MANUAL
+    assert out.status["completed_segments"] == ["outdoor"]
+
+
+@pytest.mark.parametrize("reason", ["timeout", "rtk_wait_timeout", "cancel"])
+def test_lock_run_pauses_on_timeout_or_abort(reason):
+    mission = RouteMission(parse_route_v2(route_obj([{"id": "outdoor", "type": "LOCK_RUN"}])))
+    rig = Rig()
+    rig.tick(mission, request=RouteMissionRequest.START)
+    out = rig.tick(
+        mission,
+        active_mode="LOCK_RUN",
+        lock_run_state="ABORTED",
+        lock_run_exit_reason=reason,
+        displacement_lock_enabled=False,
+    )
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == reason
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+    # RESUME restarts the leg. It does not continue an aborted creep.
+    out = rig.tick(mission, request=RouteMissionRequest.RESUME)
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action == ACTION_START_LOCK_RUN
+    assert out.action_payload["displacement_lock_enabled"] is False
+
+
+def test_lock_run_pauses_if_the_displacement_lock_comes_back_on():
+    mission = RouteMission(parse_route_v2(route_obj([
+        {"id": "outdoor", "type": "LOCK_RUN", "displacement_lock_enabled": False},
+    ])))
+    rig = Rig()
+    out = rig.tick(mission, request=RouteMissionRequest.START)
+    assert out.action_payload["displacement_lock_enabled"] is False
+    out = rig.tick(
+        mission,
+        active_mode="LOCK_RUN",
+        lock_run_state="DRIVING",
+        lock_run_heading_locked=True,
+        displacement_lock_enabled=True,
+    )
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == "displacement_lock_enabled"
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+    assert out.status["completed_segments"] == []
+
+
+def test_bridge_cross_starts_with_no_detour_and_no_pivot_and_completes_when_clear():
+    mission = RouteMission(parse_route_v2(route_obj([
+        {"id": "bridge", "type": "BRIDGE_CROSS",
+         "waypoints": [{"lat": 44.05, "lon": -123.1, "name": ""}],
+         "detour_allowed": False, "allow_in_place_pivot": False},
+    ])))
+    rig = Rig()
+    out = rig.tick(mission, request=RouteMissionRequest.START)
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action == ACTION_START_BRIDGE_CROSS
+    assert out.action_payload["detour_allowed"] is False
+    assert out.action_payload["allow_in_place_pivot"] is False
+    assert out.action_payload["waypoints"][0]["lat"] == pytest.approx(44.05)
+    assert rig.mode == "BRIDGE_CROSS"
+
+    out = rig.tick(mission, active_mode="BRIDGE_CROSS", bridge_verdict="SAFE")
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action is None
+
+    out = rig.tick(
+        mission,
+        active_mode="BRIDGE_CROSS",
+        bridge_verdict="SAFE",
+        bridge_completed=True,
+    )
+    assert out.state is RouteMissionState.COMPLETE
+    assert out.status["completed_segments"] == ["bridge"]
+
+
+@pytest.mark.parametrize("verdict", ["STOP_HOLE", "STOP_EDGE", "STOP_OBSTACLE", "STOP_UNSUPPORTED"])
+def test_bridge_cross_pauses_immediately_on_a_stop_verdict(verdict):
+    mission = RouteMission(parse_route_v2(route_obj([{"id": "bridge", "type": "BRIDGE_CROSS"}])))
+    rig = Rig()
+    rig.tick(mission, request=RouteMissionRequest.START)
+    out = rig.tick(mission, active_mode="BRIDGE_CROSS", bridge_verdict="SAFE")
+    assert out.state is RouteMissionState.RUNNING
+    out = rig.tick(mission, active_mode="BRIDGE_CROSS", bridge_verdict=verdict)
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == verdict
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+    # The stop is still there, so RESUME does not drive onto it.
+    out = rig.tick(
+        mission,
+        request=RouteMissionRequest.RESUME,
+        bridge_verdict=verdict,
+    )
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == verdict
+    assert rig.actions.count(ACTION_START_BRIDGE_CROSS) == 1
+
+
+def test_bridge_cross_refuses_to_start_onto_a_hole():
+    mission = RouteMission(parse_route_v2(route_obj([{"id": "bridge", "type": "BRIDGE_CROSS"}])))
+    rig = Rig()
+    out = rig.tick(
+        mission,
+        request=RouteMissionRequest.START,
+        bridge_verdict="STOP_HOLE",
+    )
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == "STOP_HOLE"
+    assert ACTION_START_BRIDGE_CROSS not in rig.actions
+
+
+def test_bridge_cross_pauses_on_an_in_place_pivot_or_a_detour():
+    mission = RouteMission(parse_route_v2(route_obj([{"id": "bridge", "type": "BRIDGE_CROSS"}])))
+    rig = Rig()
+    rig.tick(mission, request=RouteMissionRequest.START)
+    out = rig.tick(
+        mission,
+        active_mode="BRIDGE_CROSS",
+        bridge_verdict="SAFE",
+        bridge_pivot=True,
+    )
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == "bridge_pivot"
+
+    mission = RouteMission(parse_route_v2(route_obj([{"id": "bridge", "type": "BRIDGE_CROSS"}])))
+    rig = Rig()
+    rig.tick(mission, request=RouteMissionRequest.START)
+    out = rig.tick(
+        mission,
+        active_mode="BRIDGE_CROSS",
+        bridge_verdict="SAFE",
+        bridge_detour=True,
+    )
+    assert out.pause_reason == "bridge_detour"
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+
+
+def test_indoor_and_bridge_teach_fields_round_trip():
+    route = parse_route_v2(route_obj([
+        indoor_seg(
+            "garage", "EXIT_INDOOR",
+            label="garage_exit", start_ts=1.5, end_ts=4.0,
+            path_xy=[[0.0, 0.0], [2.0, 0.1]],
+        ),
+        {"id": "outdoor", "type": "LOCK_RUN", "label": "lock",
+         "displacement_lock_enabled": False},
+        {"id": "deck", "type": "BRIDGE_CROSS", "label": "creek",
+         "distance_m": 3.0, "detour_allowed": False, "allow_in_place_pivot": False,
+         "waypoints": [{"lat": 44.05, "lon": -123.1, "name": "far"}]},
+        indoor_seg("barn", "ENTER_INDOOR", label="barn_entry", start_ts=9.0, end_ts=12.0),
+    ]))
+    assert route.segments[0].start_ts == pytest.approx(1.5)
+    assert route.segments[0].path_xy[1] == (2.0, 0.1)
+    assert route.segments[1].displacement_lock_enabled is False
+    assert route.segments[2].detour_allowed is False
+    assert route.segments[2].allow_in_place_pivot is False
+    assert parse_route_v2(dump_route_v2(route)) == route
+
+
+def test_eight_leg_route_never_hops_through_manual():
+    """Garage, lock, yard, red gate, pasture, bridge, wire gate, barn."""
+    route = parse_route_v2(route_obj([
+        indoor_seg("garage"),
+        {"id": "outdoor", "type": "LOCK_RUN"},
+        drive_seg("yard", n=1),
+        gate_seg("red_gate", "watch"),
+        drive_seg("pasture", n=1),
+        {"id": "bridge", "type": "BRIDGE_CROSS"},
+        gate_seg("wire_gate", "operator"),
+        indoor_seg("barn", "ENTER_INDOOR"),
+    ]))
+    mission = RouteMission(route)
+    rig = Rig(wp_ticks=2)
+    confirm = {"charger_lead_unplugged_confirmed": True}
+
+    out = rig.tick(mission, request=RouteMissionRequest.START, **confirm)
+    assert out.action == ACTION_START_LOCAL_PATH
+    assert out.segment_id == "garage"
+    out = rig.tick(mission, local_path_state="COMPLETE", active_mode="EXIT_INDOOR", **confirm)
+    assert out.action == ACTION_START_LOCK_RUN
+    assert out.action_payload["displacement_lock_enabled"] is False
+
+    out = rig.tick(
+        mission, lock_run_heading_locked=True, lock_run_state="DRIVING",
+        active_mode="LOCK_RUN", displacement_lock_enabled=False,
+    )
+    assert out.action == ACTION_START_WAYPOINT_NAV
+    assert out.segment_id == "yard"
+
+    out = None
+    for _ in range(8):
+        out = rig.tick(mission)
+        if out.action == ACTION_START_GATE_WATCH:
+            break
+    assert out.action == ACTION_START_GATE_WATCH
+    assert out.segment_id == "red_gate"
+
+    for _ in range(12):
+        out = rig.tick(mission)
+        if out.segment_id == "pasture" and out.action == ACTION_START_WAYPOINT_NAV:
+            break
+    assert out.segment_id == "pasture"
+
+    for _ in range(8):
+        out = rig.tick(mission)
+        if out.action == ACTION_START_BRIDGE_CROSS:
+            break
+    assert out.action == ACTION_START_BRIDGE_CROSS
+    assert out.action_payload["detour_allowed"] is False
+    assert out.action_payload["allow_in_place_pivot"] is False
+
+    out = rig.tick(mission, bridge_verdict="SAFE", bridge_completed=True, active_mode="BRIDGE_CROSS")
+    assert out.awaiting_operator_go
+    assert out.segment_id == "wire_gate"
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+
+    out = rig.tick(mission, request=RouteMissionRequest.OPERATOR_GO)
+    assert out.action == ACTION_START_GATE_WATCH
+
+    for _ in range(12):
+        out = rig.tick(mission)
+        if out.action == ACTION_START_LOCAL_PATH and out.segment_id == "barn":
+            break
+    assert out.action == ACTION_START_LOCAL_PATH
+    assert out.segment_id == "barn"
+    assert out.action_payload["kind"] == "ENTER_INDOOR"
+
+    out = rig.tick(mission, local_path_state="COMPLETE", active_mode="ENTER_INDOOR")
+    assert out.state is RouteMissionState.COMPLETE
+    assert out.action == ACTION_STOP_TO_MANUAL
+    assert out.status["completed_segments"] == [
+        "garage", "outdoor", "yard", "red_gate", "pasture", "bridge", "wire_gate", "barn",
+    ]
+    stop_ticks = [i for i, a in enumerate(rig.actions) if a == ACTION_STOP_TO_MANUAL]
+    assert stop_ticks == [len(rig.actions) - 1]
+    assert rig.modes[:-1].count("MANUAL") == 0
+    starts = [i for i, a in enumerate(rig.actions) if a in AUTONOMOUS_START_ACTIONS]
+    assert len(starts) == 8
+    for i in starts[1:]:
+        assert rig.modes[i - 1] != "MANUAL"
 
 
 def test_a_leg_that_never_starts_pauses_instead_of_waiting_forever():

@@ -23,15 +23,18 @@ File shape::
       ]
     }
 
-Segment types ``BRIDGE_CROSS``, ``EXIT_INDOOR``, ``ENTER_INDOOR`` and
-``LOCK_RUN`` belong to later phases. They are accepted here (a route saved
-by a later phase still parses, and their extra keys are not rejected because
-this phase does not know them yet) but ``RouteMission`` refuses to run them.
+``EXIT_INDOOR`` / ``ENTER_INDOOR`` (Phase 2), ``LOCK_RUN`` (Phase 2) and
+``BRIDGE_CROSS`` (Phase 3) are executable. Their optional teach-time keys
+(timestamps, label, path length, bridge waypoints) are validated. A typo is
+still an unknown key. Two safety flags are not settings: if present,
+``displacement_lock_enabled`` (lock run) and ``detour_allowed`` /
+``allow_in_place_pivot`` (bridge) must be exactly ``false``. ``RouteMission``
+forces those off again when it starts the leg.
 
-Validation is strict for everything Phase 1 executes: version exactly 2, a
-non-empty segment list, unique non-empty ids, finite coordinates inside
-[-90, 90] / [-180, 180], known enums, and no unknown keys on a ``DRIVE_RTK``
-or ``GATE_PASS`` segment (a typo there must not read as "field absent").
+Validation is strict: version exactly 2, a non-empty segment list, unique
+non-empty ids, finite coordinates inside [-90, 90] / [-180, 180], known
+enums, and no unknown keys on any segment (a typo must not read as "field
+absent").
 """
 
 from __future__ import annotations
@@ -60,8 +63,8 @@ SEGMENT_TYPES: tuple[str, ...] = (
     ENTER_INDOOR,
     LOCK_RUN,
 )
-# The types Phase 1 knows how to run. Everything else fails closed.
-EXECUTABLE_SEGMENT_TYPES: tuple[str, ...] = (DRIVE_RTK, GATE_PASS)
+# Every type RouteMission knows how to run. An unknown type never parses.
+EXECUTABLE_SEGMENT_TYPES: tuple[str, ...] = SEGMENT_TYPES
 
 GATE_KINDS: tuple[str, ...] = ("farm", "wire", "man")
 GATE_START_MODES: tuple[str, ...] = ("watch", "operator")
@@ -80,7 +83,24 @@ _GATE_PASS_KEYS = frozenset({
     "id", "type", "gate_kind", "start_mode", "stage_lat", "stage_lon",
     "stage_heading_deg", "clear_lat", "clear_lon",
 })
+# Teach files record the indoor stretch by time. distance_m / heading_deg /
+# path_xy are the replay parameters RouteMission hands to the leg.
+_INDOOR_KEYS = frozenset({
+    "id", "type", "distance_m", "heading_deg", "path_xy",
+    "label", "start_ts", "end_ts",
+})
+_LOCK_RUN_KEYS = frozenset({
+    "id", "type", "label", "displacement_lock_enabled",
+})
+_BRIDGE_KEYS = frozenset({
+    "id", "type", "label", "waypoints", "distance_m",
+    "detour_allowed", "allow_in_place_pivot",
+})
 _ROUTE_KEYS = frozenset({"version", "name", "created_iso", "segments"})
+
+# Same cap LocalPathController refuses at construction. A longer taught
+# indoor leg is not a route this supervisor will start.
+_INDOOR_DISTANCE_MAX_M = 20.0
 
 
 class RouteSchemaError(ValueError):
@@ -142,6 +162,24 @@ def _reject_unknown(where: str, obj: dict, allowed: frozenset) -> None:
         raise RouteSchemaError(f"{where}: unknown key(s) {unknown}")
 
 
+def _omit_empty(base: dict, pairs: tuple) -> dict:
+    """Copy set optional fields. None and empty containers stay absent."""
+    for key, value in pairs:
+        if value is None or value == [] or value == ():
+            continue
+        base[key] = value
+    return base
+
+
+def _must_be_false(where: str, obj: dict, key: str) -> Optional[bool]:
+    """The key may be absent. If present it is exactly False, never truthy."""
+    if key not in obj:
+        return None
+    if obj[key] is not False:
+        raise RouteSchemaError(f"{where}.{key}: must be false")
+    return False
+
+
 @dataclass(frozen=True)
 class RouteWaypoint:
     lat: float
@@ -161,6 +199,13 @@ class RouteSegment:
     overrides. ``GATE_PASS``: ``gate_kind``, ``start_mode``, the staging pose
     (``stage_lat``, ``stage_lon``, ``stage_heading_deg``) and the optional
     clear point behind the gate (``clear_lat``, ``clear_lon``).
+    ``EXIT_INDOOR`` / ``ENTER_INDOOR``: optional ``distance_m``,
+    ``heading_deg``, ``path_xy`` (metres in the path frame) and the teach
+    tags ``label``, ``start_ts``, ``end_ts``. ``LOCK_RUN``: optional
+    ``label``. ``displacement_lock_enabled``, if present, is exactly false.
+    ``BRIDGE_CROSS``: optional lat/lon ``waypoints``, ``distance_m`` and
+    ``label``. ``detour_allowed`` and ``allow_in_place_pivot``, if present,
+    are exactly false.
     """
 
     id: str
@@ -176,6 +221,16 @@ class RouteSegment:
     stage_heading_deg: Optional[float] = None
     clear_lat: Optional[float] = None
     clear_lon: Optional[float] = None
+    distance_m: Optional[float] = None
+    heading_deg: Optional[float] = None
+    path_xy: tuple[tuple[float, float], ...] = ()
+    label: Optional[str] = None
+    start_ts: Optional[float] = None
+    end_ts: Optional[float] = None
+    # Preserved only when the file said false. Never true.
+    displacement_lock_enabled: Optional[bool] = None
+    detour_allowed: Optional[bool] = None
+    allow_in_place_pivot: Optional[bool] = None
 
     @property
     def executable(self) -> bool:
@@ -203,6 +258,32 @@ class RouteSegment:
                 "clear_lat": self.clear_lat,
                 "clear_lon": self.clear_lon,
             }
+        if self.type in (EXIT_INDOOR, ENTER_INDOOR):
+            out: dict[str, Any] = {"id": self.id, "type": self.type}
+            return _omit_empty(out, (
+                ("distance_m", self.distance_m),
+                ("heading_deg", self.heading_deg),
+                ("path_xy", [list(pt) for pt in self.path_xy]),
+                ("label", self.label),
+                ("start_ts", self.start_ts),
+                ("end_ts", self.end_ts),
+            ))
+        if self.type == LOCK_RUN:
+            out = {"id": self.id, "type": self.type}
+            return _omit_empty(out, (
+                ("label", self.label),
+                ("displacement_lock_enabled", self.displacement_lock_enabled),
+            ))
+        if self.type == BRIDGE_CROSS:
+            out = {"id": self.id, "type": self.type}
+            if self.waypoints:
+                out["waypoints"] = [wp.to_json() for wp in self.waypoints]
+            return _omit_empty(out, (
+                ("label", self.label),
+                ("distance_m", self.distance_m),
+                ("detour_allowed", self.detour_allowed),
+                ("allow_in_place_pivot", self.allow_in_place_pivot),
+            ))
         return {"id": self.id, "type": self.type}
 
 
@@ -316,6 +397,96 @@ def _parse_gate_pass(where: str, obj: dict, seg: RouteSegment) -> RouteSegment:
     )
 
 
+def _optional_distance(where: str, obj: dict) -> Optional[float]:
+    if "distance_m" not in obj or obj["distance_m"] is None:
+        return None
+    dist = _finite(f"{where}.distance_m", obj["distance_m"])
+    if not 0.0 < dist <= _INDOOR_DISTANCE_MAX_M:
+        raise RouteSchemaError(
+            f"{where}.distance_m: must be in (0, {_INDOOR_DISTANCE_MAX_M}]: {dist}"
+        )
+    return dist
+
+
+def _optional_heading(where: str, obj: dict, key: str = "heading_deg") -> Optional[float]:
+    if key not in obj or obj[key] is None:
+        return None
+    return _heading(f"{where}.{key}", obj[key])
+
+
+def _optional_label(where: str, obj: dict) -> Optional[str]:
+    if "label" not in obj or obj["label"] is None:
+        return None
+    return _str(f"{where}.label", obj["label"])
+
+
+def _optional_ts(where: str, obj: dict, key: str) -> Optional[float]:
+    if key not in obj or obj[key] is None:
+        return None
+    return _finite(f"{where}.{key}", obj[key])
+
+
+def _parse_path_xy(where: str, obj: dict) -> tuple[tuple[float, float], ...]:
+    if "path_xy" not in obj or obj["path_xy"] is None:
+        return ()
+    raw = obj["path_xy"]
+    if not isinstance(raw, list):
+        raise RouteSchemaError(
+            f"{where}.path_xy: expected a list, got {type(raw).__name__}"
+        )
+    points: list[tuple[float, float]] = []
+    for i, item in enumerate(raw):
+        spot = f"{where}.path_xy[{i}]"
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise RouteSchemaError(f"{spot}: expected [x, y]")
+        points.append((_finite(f"{spot}.x", item[0]), _finite(f"{spot}.y", item[1])))
+    return tuple(points)
+
+
+def _parse_indoor(where: str, obj: dict, seg: RouteSegment) -> RouteSegment:
+    _reject_unknown(where, obj, _INDOOR_KEYS)
+    return replace(
+        seg,
+        distance_m=_optional_distance(where, obj),
+        heading_deg=_optional_heading(where, obj),
+        path_xy=_parse_path_xy(where, obj),
+        label=_optional_label(where, obj),
+        start_ts=_optional_ts(where, obj, "start_ts"),
+        end_ts=_optional_ts(where, obj, "end_ts"),
+    )
+
+
+def _parse_lock_run(where: str, obj: dict, seg: RouteSegment) -> RouteSegment:
+    _reject_unknown(where, obj, _LOCK_RUN_KEYS)
+    return replace(
+        seg,
+        label=_optional_label(where, obj),
+        displacement_lock_enabled=_must_be_false(where, obj, "displacement_lock_enabled"),
+    )
+
+
+def _parse_bridge(where: str, obj: dict, seg: RouteSegment) -> RouteSegment:
+    _reject_unknown(where, obj, _BRIDGE_KEYS)
+    raw = obj.get("waypoints")
+    waypoints: tuple[RouteWaypoint, ...] = ()
+    if raw is not None:
+        if not isinstance(raw, list):
+            raise RouteSchemaError(
+                f"{where}.waypoints: expected a list, got {type(raw).__name__}"
+            )
+        waypoints = tuple(
+            _parse_waypoint(f"{where}.waypoints[{i}]", wp) for i, wp in enumerate(raw)
+        )
+    return replace(
+        seg,
+        waypoints=waypoints,
+        distance_m=_optional_distance(where, obj),
+        label=_optional_label(where, obj),
+        detour_allowed=_must_be_false(where, obj, "detour_allowed"),
+        allow_in_place_pivot=_must_be_false(where, obj, "allow_in_place_pivot"),
+    )
+
+
 def _parse_segment(index: int, obj: Any) -> RouteSegment:
     where = f"segments[{index}]"
     if not isinstance(obj, dict):
@@ -332,8 +503,12 @@ def _parse_segment(index: int, obj: Any) -> RouteSegment:
         return _parse_drive_rtk(where, obj, seg)
     if seg.type == GATE_PASS:
         return _parse_gate_pass(where, obj, seg)
-    # A later phase's type: the id and the type are all this phase validates,
-    # and RouteMission refuses to run it.
+    if seg.type in (EXIT_INDOOR, ENTER_INDOOR):
+        return _parse_indoor(where, obj, seg)
+    if seg.type == LOCK_RUN:
+        return _parse_lock_run(where, obj, seg)
+    if seg.type == BRIDGE_CROSS:
+        return _parse_bridge(where, obj, seg)
     return seg
 
 
