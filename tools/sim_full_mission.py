@@ -16,6 +16,19 @@ The harness does what the supervisor asks. It does not hop through MANUAL
 between legs. A MANUAL mode is only the state before start and after the
 mission has finished or aborted.
 
+Farm stress, on top of the original ten scenarios:
+
+* ``moving_animal_crossing`` — a dog crosses the yard. The encounter is at
+  1.2 m; inside the 0.8 m stop ``PersonStopHold`` halts the robot, and it
+  drives again only after the animal is clear of 1.2 m and RESUME is sent.
+* ``wet_clay_wheel_slip`` — extra slip and a yaw kick on WAYPOINT_NAV and
+  GATE_PASS. ``ImuSteeringCompensator`` keeps the body in the corridor,
+  clear of the gate posts.
+* ``rtk_dropout_mid_pasture`` — GNSS goes RTK_FIXED, then FLOAT, then
+  NO_FIX in the pasture. The leg pauses fail-closed and does not wander.
+* ``battery_sag_mid_mission`` — pack voltage falls below 44.0 V and the
+  mission halts on that tick.
+
     python3 tools/sim_full_mission.py --suite
 
 Exit 1 when any named scenario misses its expectation.
@@ -37,6 +50,7 @@ if str(_REPO) not in sys.path:
 
 import numpy as np
 
+from config import config as APP_CFG
 from pi_app.control.bridge_support import (
     OAK_D_LITE_DEPTH_SHAPE,
     OAK_D_LITE_INTRINSICS,
@@ -47,6 +61,7 @@ from pi_app.control.bridge_support import (
     SupportMapConfig,
     SupportVerdict,
 )
+from pi_app.control.imu_steering import ImuSteeringCompensator
 from pi_app.control.gate_pass import (
     GateAnalysis,
     GatePassConfig,
@@ -110,6 +125,12 @@ M_PER_DEG = 111_320.0
 YAW_DPS_AT_FULL = 89.0
 WP_MPS_AT_FULL = 1.2
 AHEAD_M = 8.0
+# Body half-width is 0.424 m. The nearer gate post, with the opening centred
+# 0.22 m off the nose, is 1.08 m off the centreline. Stay inside 0.60 m.
+CORRIDOR_LIMIT_M = 0.60
+PACK_HALT_V = 44.0
+PACK_SAG_V = 43.2
+PACK_FULL_V = 50.4
 # Opening the survey aims at: far enough off centre to leave deadband, wide
 # enough for the mast and the 16 ft drift budget. Posts sit inside the
 # closed-gate barrier of +/- 2 m.
@@ -271,6 +292,45 @@ def _person_det(z_m: float) -> SimpleNamespace:
     )
 
 
+def _animal_det(z_m: float, cx: float, label: str) -> SimpleNamespace:
+    """Dog or goat box. Kept off the frame edge so the range stays trusted."""
+    w = min(0.50, 0.357 / max(z_m, 0.2))
+    h = min(0.88, 1.40 / max(z_m, 0.2))
+    x1 = min(0.90, max(0.08, cx - w / 2.0))
+    x2 = max(x1 + 0.05, min(0.92, cx + w / 2.0))
+    y1 = max(0.08, 1.0 - h)
+    return SimpleNamespace(
+        safety_tier="stop",
+        label_name=label,
+        z_m=z_m,
+        bbox=(x1, y1, x2, 0.92),
+        depth_status="ok",
+    )
+
+
+class _FarmImu:
+    """Heading the clay-slip plant just integrated. No hardware."""
+
+    use_mag = False
+
+    def __init__(self) -> None:
+        self.heading_deg = 0.0
+        self.gz_dps = 0.0
+
+    def calibrate_gyro(self, duration_s: float = 0.0) -> tuple[float, float, float]:
+        return (0.0, 0.0, 0.0)
+
+    def read(self) -> dict:
+        return {
+            "heading_deg": float(self.heading_deg),
+            "gz_dps": float(self.gz_dps),
+            "roll_deg": 0.0,
+            "pitch_deg": 0.0,
+            "sample_age_s": 0.02,
+            "integrate_status": "ok",
+        }
+
+
 def farm_route_obj() -> dict:
     """Garage, lock run, yard, red gate, pasture, bridge, wire gate, barn."""
     wp = {"lat": LAT0, "lon": LON0, "name": ""}
@@ -309,6 +369,10 @@ class Profile:
     overhead_drop_to_m: float = 1.35
     rtk_dropout: bool = False
     person: bool = False
+    animal: bool = False
+    wheel_slip: bool = False
+    rtk_pasture: bool = False
+    battery_sag: bool = False
     disarm: bool = False
     # How long the red gate stays closed (bars) before it is opened.
     # Zero still feeds the closed polls the watch leg needs, then opens.
@@ -345,6 +409,7 @@ class FarmSim:
     fix_quality: int = 4
     gps_fresh: bool = True
     heading_locked: bool = False
+    pack_voltage_v: float = PACK_FULL_V
     epoch: float = 0.0
     last_epoch_t: float = -1.0
     gate_heading0: float = 0.0
@@ -364,7 +429,7 @@ class FarmSim:
         if not isinstance(self.bridge.memory, RollingSupportMap):
             raise RuntimeError("bridge analyzer has no rolling support map")
         self.gate = GatePassController(GatePassConfig())
-        timeout = 1.0 if self.profile.rtk_dropout else 0.0
+        timeout = 1.0 if (self.profile.rtk_dropout or self.profile.rtk_pasture) else 0.0
         self.nav = WaypointNavController(WaypointNavConfig(
             rtk_lost_timeout_s=timeout,
             arrival_radius_m=1.0,
@@ -387,7 +452,15 @@ class FarmSim:
         self._bridge_east0 = 0.0
         self._edge_shift = 0.0
         self._yard_odom: Optional[float] = None
+        self._pasture_odom: Optional[float] = None
         self._await_ticks = 0
+        self._imu_reader: Optional[_FarmImu] = None
+        self._imu: Optional[ImuSteeringCompensator] = None
+        self._axis: Optional[tuple[float, float, float]] = None
+        self._gate_axis_set = False
+        if self.profile.wheel_slip:
+            self._imu_reader = _FarmImu()
+            self._imu = ImuSteeringCompensator(APP_CFG.imu_steering, self._imu_reader)
         self._rtk_at = 0.0
         self._gate_leg_id = ""
         self._saw_survey_while_closed = False
@@ -420,9 +493,9 @@ class FarmSim:
         lon = LON0 + (self.east + de) / (M_PER_DEG * math.cos(math.radians(LAT0)))
         return Waypoint(lat, lon, "")
 
-    def integrate(self, v_mps: float, yaw_cmd: float) -> None:
+    def integrate(self, v_mps: float, yaw_cmd: float, extra_yaw_dps: float = 0.0) -> None:
         v_mps = max(0.0, float(v_mps))
-        yaw_rate = float(yaw_cmd) * YAW_DPS_AT_FULL
+        yaw_rate = float(yaw_cmd) * YAW_DPS_AT_FULL + float(extra_yaw_dps)
         self.yaw_rate_dps = yaw_rate
         self.heading = _wrap360(self.heading + yaw_rate * DT)
         h = math.radians(self.heading)
@@ -432,6 +505,7 @@ class FarmSim:
         self.odom += dist
         self.wheel_mps = v_mps
         self.commanded_mps = v_mps
+        self._note_corridor()
 
     def freeze(self) -> None:
         self.wheel_mps = 0.0
@@ -522,7 +596,7 @@ class FarmSim:
             phone_estop=False,
             other_mode_requested=False,
             charger_inhibit=False,
-            pack_guard_block=False,
+            pack_guard_block=self.pack_voltage_v < PACK_HALT_V,
             depth_age_s=0.04,
             frame_ts=self.t - 0.02,
             analysis=self.gate_analysis(),
@@ -553,6 +627,8 @@ class FarmSim:
         while ticks < limit and not self.finished:
             ticks += 1
             self._script_before_tick(mission_running=True)
+            if self.finished:
+                return self._finish_result()
             if self._gate_leg_id == "red_gate" and not self.gate_open:
                 if "SURVEY" in self.gate_states:
                     self._saw_survey_while_closed = True
@@ -579,6 +655,7 @@ class FarmSim:
                 armed=self.armed,
                 rc_live=True,
                 sticks_neutral=True,
+                pack_guard_block=self.pack_voltage_v < PACK_HALT_V,
                 person_hold_active=bool(self.person.active),
                 active_mode=self.modes[-1],
                 waypoint_completed=bool(self.nav.completed),
@@ -685,6 +762,11 @@ class FarmSim:
             if out.segment_id == "yard":
                 self._yard_odom = self.odom
                 self.probe["yard_odom"] = self.odom
+                self._set_axis()
+            elif out.segment_id == "pasture":
+                self._pasture_odom = self.odom
+                self.probe["pasture_odom"] = self.odom
+                self._set_axis()
         elif action == ACTION_START_GATE_WATCH:
             gate_req = GatePassRequest.WATCH
             self._arm_gate(out.segment_id or "")
@@ -704,6 +786,7 @@ class FarmSim:
         if seg_id == "red_gate":
             self.probe["red_closed_until"] = self.t + self.profile.red_gate_closed_s
             self.gate_open = False
+        self._gate_axis_set = False
         self.set_mode("GATE_PASS")
 
     def _arm_local(self, payload: dict) -> None:
@@ -788,6 +871,8 @@ class FarmSim:
         self._local_out = out
         if out.state is LocalPathState.RUNNING and out.v_cmd > 0.0:
             self.integrate(out.v_cmd, 0.0)
+            if self.finished:
+                return
         else:
             self.freeze()
 
@@ -822,6 +907,8 @@ class FarmSim:
             self.heading_locked = True
         if out.state is LockRunState.DRIVING and out.v_cmd > 0.0:
             self.integrate(out.v_cmd, 0.0)
+            if self.finished:
+                return
         else:
             self.freeze()
 
@@ -834,15 +921,31 @@ class FarmSim:
             self.freeze()
         else:
             self._drive_waypoint(v_cmd, yaw_cmd)
+        if self.finished:
+            return
         if out.segment_id == "yard":
             self._maybe_fault_on_yard(self._yard_odom)
 
     def _tick_gate(self, gout) -> None:
         self.set_mode("GATE_PASS")
         if gout.drive and gout.v_cmd > 0.0:
-            self.integrate(gout.v_cmd, 0.0)
+            if self.profile.wheel_slip:
+                if not self._gate_axis_set:
+                    self._set_axis()
+                    self._gate_axis_set = True
+                target = gout.target_heading_deg
+                if target is None and self._axis is not None:
+                    target = self._axis[0]
+                if target is None:
+                    target = self.heading
+                self._move_with_slip(gout.v_cmd, gout.yaw_cmd, float(target))
+            else:
+                self.integrate(gout.v_cmd, 0.0)
         elif gout.drive and abs(gout.yaw_cmd) > 1e-6:
-            self.integrate(0.0, gout.yaw_cmd)
+            if self.profile.wheel_slip:
+                self._move_with_slip(0.0, gout.yaw_cmd, None)
+            else:
+                self.integrate(0.0, gout.yaw_cmd)
         else:
             self.freeze()
 
@@ -898,6 +1001,8 @@ class FarmSim:
         step = 0.30 * DT
         self._bridge_travel += step
         self.integrate(0.30, 0.0)
+        if self.finished:
+            return
         z_c = grid.z_centers()
         x_c = grid.x_centers()
         blind = (z_c >= 0.60) & (z_c <= 1.00)
@@ -927,6 +1032,12 @@ class FarmSim:
             else:
                 self.fail(f"expected lane_too_narrow, got {reason} at {self.odom:.2f} m")
             return False
+        if prof.battery_sag:
+            return self._finish_battery(reason)
+        if prof.rtk_pasture:
+            return self._on_pasture_rtk(reason)
+        if prof.animal:
+            return self._on_animal_pause(reason)
         if prof.overhead_at_m is not None:
             if reason == "overhead_blocked" and self.odom < prof.overhead_at_m + 0.40:
                 self.succeed(
@@ -1035,9 +1146,193 @@ class FarmSim:
             result.note = f"{result.manual_hops} MANUAL hops; {result.note}"
         return result
 
+    def _finish_battery(self, reason: str) -> bool:
+        if reason != "pack_guard_block":
+            self.fail(f"expected pack_guard_block, got {reason}")
+            return False
+        if self.pack_voltage_v >= PACK_HALT_V:
+            self.fail(f"halted at {self.pack_voltage_v:.1f} V, which is not under {PACK_HALT_V:.1f} V")
+            return False
+        if "sag_at" not in self.probe:
+            self.fail("pack guard fired before the sag")
+            return False
+        # The sag is applied before this tick's supervisor step, so the
+        # halt is the same tick, not the 30 s motor sustain.
+        if abs(self.t - self.probe["sag_at"]) > 1e-9:
+            self.fail("pack sag did not halt on the same tick")
+            return False
+        odom_at = self.probe["odom_at_sag"]
+        if abs(self.odom - odom_at) > 1e-6:
+            self.fail("robot rolled on the tick the pack sagged")
+            return False
+        for _ in range(12):
+            self.t += DT
+            self.freeze()
+        if abs(self.odom - odom_at) > 1e-9:
+            self.fail("robot moved after the pack halt")
+            return False
+        self.succeed(
+            f"pack {self.pack_voltage_v:.1f} V < {PACK_HALT_V:.1f} V, halted immediately"
+        )
+        return False
+
+    def _on_pasture_rtk(self, reason: str) -> bool:
+        if not reason.startswith("waypoint_timeout:rtk_lost"):
+            self.fail(f"expected pasture rtk_lost pause, got {reason}")
+            return False
+        gnss = list(self.probe.get("gnss") or [])
+        if gnss != ["RTK_FIXED", "FLOAT", "NO_FIX"]:
+            self.fail(f"GNSS sequence {gnss}, wanted RTK_FIXED -> FLOAT -> NO_FIX")
+            return False
+        if self.fix_quality != 0 or self.gps_fresh:
+            self.fail("pasture pause was not fail-closed on NO_FIX")
+            return False
+        started = self.probe.get("dropout_at", self.t)
+        delay = self.t - started
+        if not 1.0 - 1e-6 <= delay <= 1.0 + 3 * DT:
+            self.fail(f"pasture RTK pause delay {delay:.2f} s, wanted 1.0 s")
+            return False
+        odom_at = self.probe.get("odom_at_dropout", self.odom)
+        if abs(self.odom - odom_at) > 1e-6:
+            self.fail(f"blind wander {self.odom - odom_at:.3f} m after GNSS drop")
+            return False
+        frozen = self.odom
+        for _ in range(10):
+            self.t += DT
+            self.freeze()
+            self.fix_quality = 0
+            self.gps_fresh = False
+        if abs(self.odom - frozen) > 1e-9:
+            self.fail("robot wandered while GNSS stayed NO_FIX")
+            return False
+        self.succeed(
+            "GNSS RTK_FIXED -> FLOAT -> NO_FIX, paused fail-closed, 0.00 m of blind travel"
+        )
+        return False
+
+    def _on_animal_pause(self, reason: str) -> bool:
+        if reason != "person_hold":
+            self.fail(f"expected person_hold for the crossing animal, got {reason}")
+            return False
+        if "paused_at" not in self.probe:
+            self.probe["paused_at"] = self.t
+            self.probe["odom_at_pause"] = self.odom
+            if self.probe.get("min_z_m", 9.0) > 0.80:
+                self.fail("halted before the animal was inside the stop radius")
+                return False
+            if abs(float(self.probe.get("cross_z_m", 0.0)) - 1.2) > 0.05:
+                self.fail("crossing did not start at 1.2 m")
+                return False
+            if self.probe.get("animal_label") not in ("dog", "goat"):
+                self.fail("crossing was not a dog or a goat")
+                return False
+        if self.probe.get("expect_refuse"):
+            self.probe["expect_refuse"] = False
+            self.probe["refused_ok"] = True
+            if abs(self.odom - self.probe["odom_at_pause"]) > 1e-6:
+                self.fail("RESUME while the animal hold was active moved the robot")
+            return False
+        phase = self.probe.get("animal_phase")
+        if phase in ("closing", "holding", "leaving", "approach"):
+            if abs(self.odom - self.probe["odom_at_pause"]) > 1e-6:
+                self.fail("yard moved while the animal hold was active")
+                return False
+            if phase in ("closing", "holding") and "resume_while_held" not in self.probe:
+                self.probe["resume_while_held"] = self.t
+                self.probe["expect_refuse"] = True
+                return True
+            return False
+        if phase == "clear":
+            if self.person.active:
+                self.fail("resume path opened while PersonStopHold was still active")
+                return False
+            if abs(self.odom - self.probe.get("odom_when_clear", self.odom)) > 1e-6:
+                self.fail("yard drove itself when the animal cleared")
+                return False
+            if float(self.probe.get("clear_z_m", 0.0)) < 1.2:
+                self.fail("cleared before the animal was past 1.2 m")
+                return False
+            if self.t < self.probe.get("clear_at", self.t) + 0.40:
+                return False
+            if "resumed" not in self.probe:
+                self.probe["resumed"] = True
+                return True
+        return False
+
+    def _set_axis(self) -> None:
+        """Corridor ray for this leg: heading and the pose it was captured at."""
+        self._axis = (self.heading, self.north, self.east)
+
+    def _cross_track_m(self) -> float:
+        if self._axis is None:
+            return 0.0
+        heading, north0, east0 = self._axis
+        dn = self.north - north0
+        de = self.east - east0
+        h = math.radians(heading)
+        # Right of the ray is positive. Heading is clockwise from north.
+        return de * math.cos(h) - dn * math.sin(h)
+
+    def _note_corridor(self) -> None:
+        if not self.profile.wheel_slip or self.finished:
+            return
+        if self.modes[-1] not in ("WAYPOINT_NAV", "GATE_PASS"):
+            return
+        cross = abs(self._cross_track_m())
+        if cross > float(self.probe.get("max_abs_cross_m", 0.0)):
+            self.probe["max_abs_cross_m"] = cross
+        if cross > CORRIDOR_LIMIT_M:
+            self.fail(f"left the corridor at {cross:.2f} m and would hit a post")
+
+    def _slip_extra_dps(self) -> float:
+        """Wet-clay bias plus a short yaw kick. Small enough for the gate's 2.5 deg cap."""
+        if "slip_t0" not in self.probe:
+            self.probe["slip_t0"] = self.t
+        phase = (self.t - self.probe["slip_t0"]) % 1.6
+        kick = 4.0 if phase < 0.10 else 0.0
+        return 0.6 + kick
+
+    def _imu_yaw(self, steering: float, target: Optional[float]) -> float:
+        if self._imu is None or self._imu_reader is None:
+            self.fail("clay slip ran without ImuSteeringCompensator")
+            return 0.0
+        self._imu_reader.heading_deg = self.heading
+        self._imu_reader.gz_dps = self.yaw_rate_dps
+        if target is not None:
+            self._imu.set_target_heading(float(target), reset_integral_jump_deg=30.0)
+        corr = self._imu.update(float(steering), DT)
+        if corr is None or abs(float(corr)) < 1e-6:
+            return 0.0
+        self.probe["imu_corrections"] = int(self.probe.get("imu_corrections", 0)) + 1
+        # Positive byte trim is left+/right- = clockwise, matching this plant.
+        return float(corr) / 127.0
+
+    def _move_with_slip(self, v_mps: float, yaw_cmd: float, target: Optional[float]) -> None:
+        extra = 0.0
+        yaw = float(yaw_cmd)
+        moving = v_mps > 0.02 and self.modes[-1] in ("WAYPOINT_NAV", "GATE_PASS")
+        if moving:
+            extra = self._slip_extra_dps()
+            if abs(yaw) < 0.08:
+                yaw += self._imu_yaw(0.0, target)
+            else:
+                self._imu_yaw(yaw, None)
+        elif self._imu is not None and abs(yaw) >= 0.08:
+            self._imu_yaw(yaw, None)
+        if self.finished:
+            return
+        self.integrate(v_mps, yaw, extra_yaw_dps=extra)
+
     def _drive_waypoint(self, v_cmd: float, yaw_cmd: float) -> None:
         """Normalized nav command, plus the IMU hold toward the GPS bearing."""
         status = self.nav.get_status()
+        if self.profile.wheel_slip:
+            if status.state == NavState.DRIVE.value and v_cmd > 0.0:
+                target = self._axis[0] if self._axis is not None else status.bearing_deg
+                self._move_with_slip(v_cmd * WP_MPS_AT_FULL, 0.0, target)
+            else:
+                self._move_with_slip(max(0.0, v_cmd) * WP_MPS_AT_FULL, yaw_cmd, None)
+            return
         if status.state == NavState.DRIVE.value and v_cmd > 0.0:
             err = _wrap180(status.bearing_deg - self.heading)
             # The compensator, not the nav yaw (that one is zero in DRIVE).
@@ -1069,13 +1364,106 @@ class FarmSim:
             else:
                 self.fix_quality = 4
                 self.gps_fresh = True
+        self._script_pasture_gnss()
+        self._script_battery()
         if not mission_running:
             self.tick_person(None, triggered=False)
             return
         if prof.person:
             self._person_script()
+        elif prof.animal:
+            self._animal_script()
         else:
             self.tick_person(None, triggered=False)
+
+    def _script_pasture_gnss(self) -> None:
+        """RTK_FIXED, then FLOAT, then NO_FIX once the pasture leg is underway."""
+        prof = self.profile
+        if not prof.rtk_pasture or self._pasture_odom is None:
+            return
+        if "dropout_at" not in self.probe and self.odom - self._pasture_odom > 0.50:
+            self.probe["dropout_at"] = self.t
+            self.probe["odom_at_dropout"] = self.odom
+            self.probe["rtk_phase"] = "float"
+            self.probe["float_until"] = self.t + 0.50
+            self.probe["gnss"] = ["RTK_FIXED", "FLOAT"]
+        phase = self.probe.get("rtk_phase")
+        if phase == "float":
+            self.fix_quality = 5
+            self.gps_fresh = True
+            if self.t >= self.probe.get("float_until", 0.0):
+                self.probe["rtk_phase"] = "nofix"
+                self.probe["gnss"] = ["RTK_FIXED", "FLOAT", "NO_FIX"]
+                self.fix_quality = 0
+                self.gps_fresh = False
+        elif phase == "nofix":
+            self.fix_quality = 0
+            self.gps_fresh = False
+
+    def _script_battery(self) -> None:
+        prof = self.profile
+        if not prof.battery_sag or self._yard_odom is None:
+            return
+        if "sag_at" in self.probe:
+            return
+        if self.odom - self._yard_odom <= 0.40:
+            return
+        threshold = float(APP_CFG.vesc.voltage_shutdown_threshold_v)
+        if abs(threshold - PACK_HALT_V) > 1e-6:
+            self.fail(f"pack halt threshold is {threshold:.1f} V, wanted {PACK_HALT_V:.1f} V")
+            return
+        self.pack_voltage_v = PACK_SAG_V
+        self.probe["sag_at"] = self.t
+        self.probe["odom_at_sag"] = self.odom
+
+    def _animal_script(self) -> None:
+        """Dog crosses at 1.2 m, walks into the 0.8 m stop, then clears past 1.2 m."""
+        phase = self.probe.get("animal_phase", "wait")
+        label = "dog"
+        if phase == "wait":
+            self.tick_person(None, triggered=False)
+            return
+        self.probe["animal_label"] = label
+        if phase == "approach":
+            z = 1.2
+            self.probe["cross_z_m"] = z
+            ticks = self.probe.get("approach_ticks", 0)
+            cx = min(0.50, 0.28 + 0.04 * ticks)
+            self.probe["approach_ticks"] = ticks + 1
+            self.tick_person(_animal_det(z, cx, label), triggered=False)
+            if self.probe["approach_ticks"] >= 6:
+                self.probe["animal_phase"] = "closing"
+                self.probe["animal_z"] = 1.2
+            return
+        if phase == "closing":
+            z = max(0.70, self.probe.get("animal_z", 1.2) - 0.05)
+            self.probe["animal_z"] = z
+            self.probe["min_z_m"] = min(self.probe.get("min_z_m", z), z)
+            self.tick_person(_animal_det(z, 0.50, label), triggered=z <= 0.80)
+            if z <= 0.70 + 1e-9:
+                self.probe["animal_phase"] = "holding"
+                self.probe["hold_ticks"] = 0
+            return
+        if phase == "holding":
+            z = 0.70
+            self.probe["min_z_m"] = min(self.probe.get("min_z_m", z), z)
+            self.tick_person(_animal_det(z, 0.50, label), triggered=True)
+            self.probe["hold_ticks"] = self.probe.get("hold_ticks", 0) + 1
+            if self.probe["hold_ticks"] >= 8 and self.person.active:
+                self.probe["animal_phase"] = "leaving"
+                self.probe["animal_z"] = z
+            return
+        if phase == "leaving":
+            z = min(2.4, self.probe.get("animal_z", 0.70) + 0.05)
+            self.probe["animal_z"] = z
+            self.tick_person(_animal_det(z, 0.50, label), triggered=z <= 0.80)
+            if (not self.person.active) and z >= 1.2:
+                self.probe["animal_phase"] = "clear"
+                self.probe["clear_z_m"] = z
+                self.probe["clear_at"] = self.t
+                self.probe["odom_when_clear"] = self.odom
+            return
+        self.tick_person(None, triggered=False)
 
     def _person_script(self) -> None:
         phase = self.probe.get("person_phase", "wait")
@@ -1111,6 +1499,9 @@ class FarmSim:
             self.probe["person_phase"] = "present"
             self.probe["person_z"] = 0.55
             self.probe["odom_at_person"] = self.odom
+        if prof.animal and self.probe.get("animal_phase", "wait") == "wait" and moved > 0.40:
+            self.probe["animal_phase"] = "approach"
+            self.probe["odom_at_animal"] = self.odom
         if prof.disarm and "disarm_at" not in self.probe and moved > 0.40:
             self.armed = False
             self.probe["disarm_at"] = self.t
@@ -1218,6 +1609,16 @@ class FarmSim:
                     self.succeed(
                         "paused on rtk_lost, stayed put with RTK back, drove after RESUME"
                     )
+        if prof.animal and self.probe.get("resumed") and self.probe.get("animal_phase") == "clear":
+            if self.odom > self.probe.get("odom_when_clear", 0.0) + 0.35:
+                if not self.probe.get("refused_ok"):
+                    self.fail("never proved RESUME is refused while the animal hold is active")
+                    return
+                clear_z = float(self.probe.get("clear_z_m", 0.0))
+                self.succeed(
+                    "dog crossed at 1.2 m, PersonStopHold halted, "
+                    f"resumed only after clear ({clear_z:.2f} m)"
+                )
         if prof.person and self.probe.get("resumed") and self.probe.get("person_phase") == "gone":
             if self.odom > self.probe.get("odom_when_gone", 0.0) + 0.35:
                 if not self.probe.get("resume_while_held"):
@@ -1289,6 +1690,30 @@ def _profiles() -> list[Profile]:
             disarm=True,
             expect="stop",
         ),
+        Profile(
+            "moving_animal_crossing",
+            "Goat or dog crosses the yard at 1.2 m",
+            animal=True,
+            expect="stop",
+        ),
+        Profile(
+            "wet_clay_wheel_slip",
+            "Wet clay slip on the yard and the gate",
+            wheel_slip=True,
+            expect="complete",
+        ),
+        Profile(
+            "rtk_dropout_mid_pasture",
+            "GNSS drop mid-pasture",
+            rtk_pasture=True,
+            expect="stop",
+        ),
+        Profile(
+            "battery_sag_mid_mission",
+            "Pack sags under 44 V",
+            battery_sag=True,
+            expect="stop",
+        ),
     ]
 
 
@@ -1311,6 +1736,20 @@ def run_scenario(name: str) -> ScenarioResult:
             result.passed = False
             result.note = (
                 f"{result.legs_completed}/8 legs, {result.manual_hops} MANUAL hops"
+            )
+    if prof.wheel_slip and result.passed:
+        cross = float(sim.probe.get("max_abs_cross_m", 99.0))
+        corrections = int(sim.probe.get("imu_corrections", 0))
+        if cross > CORRIDOR_LIMIT_M:
+            result.passed = False
+            result.note = f"cross-track {cross:.2f} m would hit a post"
+        elif corrections < 5:
+            result.passed = False
+            result.note = "ImuSteeringCompensator never corrected the clay slip"
+        else:
+            result.note = (
+                f"{result.note}; clay slip, max |cross| {cross:.2f} m, "
+                f"IMU corrections {corrections}, posts clear"
             )
     return result
 
