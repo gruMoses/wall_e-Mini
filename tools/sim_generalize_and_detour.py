@@ -522,7 +522,7 @@ def run_gate_case(style: GateStyle, leaf: str, *, seed: int = 1) -> GateCaseResu
         rails = getattr(analysis, "rail_count", None)
         if rails is not None and rails >= int(cfg.rail_min_count):
             saw_rails = True
-        if analysis.blocked_reason == "rails_across_gap":
+        if analysis.blocked_reason in ("rails_across_gap", "mesh_across_gap"):
             saw_rails = True
         if leaf != "open" and not depth_would_open and step % 4 == 1:
             bare = analyze_gate_bev(build_bev(depth, K, pose, cfg, rgb_frame=None), cfg)

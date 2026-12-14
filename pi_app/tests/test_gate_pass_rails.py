@@ -36,6 +36,7 @@ from pi_app.control.gate_pass import (
     build_bev,
     camera_pose_from_gravity,
     describe_refusal,
+    detect_cross_gap_mesh,
     detect_cross_gap_rails,
 )
 from pi_app.tests.test_gate_pass import (
@@ -201,6 +202,89 @@ def test_rgb_480_rows_is_centre_cropped_like_the_camera():
     rgb480[40:440] = rgb400
     _b, a = _an(depth, rgb=rgb480, cfg=cfg)
     assert a.blocked_reason == "rails_across_gap"
+
+
+def _with_welded_wire(rgb: np.ndarray, z=GATE_Z, x0=-1.15, x1=1.15) -> np.ndarray:
+    """1 px sheep-panel grid. Horizontals are broken (2 of every 5 px), the
+    way a thin wire drops out of the picture. Verticals are the other axis.
+    Under the 2 cm rail floor on purpose."""
+    out = rgb.copy()
+    u0, u1 = int(round(_u_of(x0, z))), int(round(_u_of(x1, z)))
+    u0, u1 = max(0, min(u0, u1)), min(W, max(u0, u1))
+    color = np.array((40, 70, 36), dtype=np.uint8)
+    hs = np.arange(0.28, 1.40, 0.10)
+    vs = []
+    for h in hs:
+        v = int(round(_v_of(float(h), z)))
+        if 0 <= v < H:
+            vs.append(v)
+            cols = np.arange(u0, u1)
+            keep = cols[(cols % 5) < 2]
+            out[v, keep] = color
+    v_top, v_bot = (min(vs), max(vs)) if vs else (0, 0)
+    for x in np.arange(x0, x1, 0.10):
+        u = int(round(_u_of(float(x), z)))
+        if 0 <= u < W and v_bot > v_top:
+            rows = np.arange(v_top, v_bot + 1)
+            keep = rows[(rows % 5) < 2]
+            out[keep, u] = color
+    return out
+
+
+def _pasture_and_trees(seed: int = 0) -> np.ndarray:
+    """Open pasture under a textured canopy. No periodic wire grid."""
+    rgb = _background_rgb(seed)
+    yy = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
+    canopy = np.broadcast_to(yy < 0.58, (H, W))
+    leaf_g = np.clip(28 + 16 * np.sin(28 * xx) + 12 * np.cos(19 * yy), 0, 90)
+    out = rgb.copy()
+    out[canopy, 0] = 18
+    out[canopy, 1] = leaf_g[canopy].astype(np.uint8)
+    out[canopy, 2] = 16
+    return out
+
+
+def test_welded_wire_vetoes_open_and_pasture_trees_stay_open():
+    """A shut fine welded-wire panel reads OPEN on depth (wires under 2 cm
+    and missing from stereo). The mesh veto turns that OPEN into CLOSED.
+    Open pasture and a tree canopy do not, and a missing RGB frame does not
+    change the depth verdict."""
+    cfg = GatePassConfig()
+    depth = render_scene(_bar_gate(stiles_x=(-1.18, 1.18)), cfg=cfg)
+    _b, bare = _an(depth, cfg=cfg)
+    assert bare.status is GateVerdict.OPEN and bare.rail_count is None
+
+    wire = _with_welded_wire(_pasture_and_trees(0))
+    bev, shut = _an(depth, rgb=wire, cfg=cfg)
+    assert shut.status is GateVerdict.CLOSED
+    assert shut.blocked_reason == "mesh_across_gap"
+    assert detect_cross_gap_mesh(bev, cfg, shut.gate_z_m, shut.x_left_m, shut.x_right_m) is True
+
+    for seed in range(4):
+        scene = _with_wire(_pasture_and_trees(seed), h=1.05)
+        _b, a = _an(depth, rgb=scene, cfg=cfg)
+        assert a.status is GateVerdict.OPEN, (seed, a.blocked_reason, a.rail_count)
+        assert a.rail_count == 0
+        assert a.blocked_reason == "ok"
+
+    _b, none = _an(depth, rgb=None, cfg=cfg)
+    assert none.status is GateVerdict.OPEN and none.rail_count is None
+
+    # Already shut on depth stays shut. The mesh check must not invent an OPEN.
+    depth_shut = render_scene(_bar_gate(), cfg=cfg)
+    _b, was_shut = _an(depth_shut, cfg=cfg)
+    assert was_shut.status is not GateVerdict.OPEN
+    _b, still = _an(depth_shut, rgb=wire, cfg=cfg)
+    assert still.status is not GateVerdict.OPEN
+
+    times = []
+    lane = (shut.gate_z_m, shut.x_left_m, shut.x_right_m)
+    for _ in range(12):
+        t0 = time.perf_counter()
+        detect_cross_gap_mesh(bev, cfg, *lane)
+        times.append((time.perf_counter() - t0) * 1000.0)
+    assert float(np.median(times)) < 3.0, times
 
 
 def test_open_gate_with_texture_horizon_and_fence_wire_stays_open():
