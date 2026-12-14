@@ -206,6 +206,36 @@ def test_drift_toward_right_edge_stops() -> None:
     assert report.lateral_center_offset_m is not None and report.lateral_center_offset_m < -0.2
 
 
+@pytest.mark.parametrize("edge_x", (-0.40, -0.35, 0.35, 0.40))
+def test_side_drop_into_the_wheel_track_never_reads_safe(edge_x: float) -> None:
+    """A deck edge inside the track used to demote to UNKNOWN and go SAFE.
+
+    The wheel track reaches ±0.424 m. A drop at ±0.35 m or ±0.40 m covers
+    less than 0.15 m of that track, so the nick was erased after edge
+    marking and clearance fell back to half the visible deck. The other
+    side is wide open on purpose: half of that deck is outside the margin,
+    which is how the old bug returned SAFE.
+    """
+    if edge_x < 0.0:
+        deck = (edge_x, edge_x + 2.0, 0.0, 8.0)
+    else:
+        deck = (edge_x - 2.0, edge_x, 0.0, 8.0)
+    depth = _render(deck=deck, low_h=-0.60)
+    _analyzer_obj, _grid, report = _report_for(depth)
+    assert report.verdict in (SupportVerdict.STOP_EDGE, SupportVerdict.STOP_HOLE)
+    cfg = SupportMapConfig()
+    if edge_x < 0.0:
+        near = report.min_left_edge_m
+    else:
+        near = report.min_right_edge_m
+    if report.verdict is SupportVerdict.STOP_EDGE:
+        assert near is not None
+        assert near < cfg.half_corridor_m
+        # The wheel is already past this drop. Clearance is the inboard face
+        # of the nick, not the track boundary the demoted cells used to hide.
+        assert near <= abs(edge_x) + cfg.cell_m
+
+
 def test_missing_plank_ahead_stops_for_drop_and_void() -> None:
     dropped = _render(
         deck=(-3.0, 3.0, 0.0, 8.0),

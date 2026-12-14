@@ -113,6 +113,12 @@ class SupportMapConfig:
     # A hole has to span this much forward. One 5 cm cell is a plank gap or
     # a stereo speckle, not a missing plank. Vertical depth stays hole_depth_m.
     hole_min_span_m: float = 0.10
+    # A hole narrower than this inside the wheel track is a plank end, not a
+    # missing plank. It is removed from the track so it does not trip
+    # STOP_HOLE. A side drop that continues outside the track still has to
+    # bound the deck (see ``_deck_metrics``); erasing the nick must not turn
+    # that edge into open ground.
+    thin_track_hole_m: float = 0.15
 
     def __post_init__(self) -> None:
         if self.cell_m <= 0.0:
@@ -146,6 +152,8 @@ class SupportMapConfig:
             raise ValueError("deck_slope_limit must be > 0")
         if self.hole_min_span_m <= 0.0:
             raise ValueError("hole_min_span_m must be > 0")
+        if self.thin_track_hole_m <= 0.0:
+            raise ValueError("thin_track_hole_m must be > 0")
 
     @property
     def nx(self) -> int:
@@ -581,19 +589,32 @@ def _drop_short_holes(cells: np.ndarray, cell_m: float, min_span_m: float) -> np
     return out
 
 
+def _thin_track_cells(cell_m: float, thin_m: float) -> int:
+    """How many track cells a hole must cover before it is a real plank gap."""
+    return max(3, int(math.ceil((float(thin_m) - 1e-9) / float(cell_m))))
+
+
 def _demote_thin_track_holes(cells: np.ndarray, cfg: SupportMapConfig) -> np.ndarray:
     """A side drop that only nicks the wheel track is an edge, not a hole.
 
     The real crossings were full of one-cell void columns on the outer edge
     of the track (the plank ends, or the near side of a post). A missing
-    plank covers at least 0.15 m of the track, laterally, on that row.
-    Cells outside the track stay holes so the deck edge is still marked.
+    plank covers at least ``thin_track_hole_m`` of the track, laterally, on
+    that row. Cells outside the track stay holes so the deck edge is still
+    marked.
+
+    A nick that continues off the track is the deck edge itself. Those
+    cells become EDGE, and ``_deck_metrics`` measures clearance on their
+    inboard face. Leaving them UNKNOWN erased the hole neighbour the edge
+    check needs, so a drop at x = -0.40 m (track goes to -0.424 m) fell
+    back to half the visible deck and returned SAFE. A nick that does not
+    leave the track stays UNKNOWN: it is a plank end, not a hole.
     """
     hole = cells == np.uint8(SupportCell.HOLE)
     if not np.any(hole):
         return cells
     track = _overlaps_half(cfg, cfg.half_track_m)
-    min_cells = max(3, int(math.ceil((0.15 - 1e-9) / float(cfg.cell_m))))
+    min_cells = _thin_track_cells(cfg.cell_m, cfg.thin_track_hole_m)
     out = cells.copy()
     for iz in range(int(hole.shape[0])):
         xs = np.flatnonzero(hole[iz])
@@ -607,7 +628,16 @@ def _demote_thin_track_holes(cells: np.ndarray, cfg: SupportMapConfig) -> np.nda
             in_track = track[cols]
             n_track = int(np.count_nonzero(in_track))
             if 0 < n_track < min_cells:
-                out[iz, cols[in_track]] = np.uint8(SupportCell.UNKNOWN)
+                # Side drop (the run continues off the track): keep the nick
+                # as EDGE so the span still ends on the drop. The measured
+                # edge is the inboard side of this nick, which is inside the
+                # wheel track, so clearance is negative and the verdict is
+                # STOP_EDGE. An interior nick (nothing off the track) stays
+                # UNKNOWN: it is a plank end, and it must not be a hole.
+                if np.any(~in_track):
+                    out[iz, cols[in_track]] = np.uint8(SupportCell.EDGE)
+                else:
+                    out[iz, cols[in_track]] = np.uint8(SupportCell.UNKNOWN)
     return out
 
 
@@ -1040,6 +1070,39 @@ class _DeckMetrics:
     lateral_center_offset_m: Optional[float]
 
 
+def _trim_demoted_nick(
+    row: np.ndarray,
+    track: np.ndarray,
+    index: int,
+    step_out: int,
+    limit: int,
+) -> int:
+    """Pull a span end back across a thin in-track EDGE nick.
+
+    ``step_out`` is -1 on the left end and +1 on the right. The nick used
+    to be a hole, so the cells are EDGE and the span walks out onto them.
+    The real deck edge is the inboard EDGE cell ``_mark_edges`` painted.
+    Clearance measured on the outboard face sits near the track boundary
+    and can miss a wheel that is already off the deck.
+    """
+    n = int(row.shape[0])
+    outboard = index + step_out
+    if outboard < 0 or outboard >= n or row[outboard] != np.uint8(SupportCell.HOLE):
+        return index
+    pulled = 0
+    i = index
+    edge = np.uint8(SupportCell.EDGE)
+    while pulled < limit:
+        inboard = i - step_out
+        if inboard < 0 or inboard >= n:
+            break
+        if not track[i] or row[i] != edge or row[inboard] != edge:
+            break
+        i = inboard
+        pulled += 1
+    return i
+
+
 def _deck_metrics(grid: SupportGrid, cfg: SupportMapConfig) -> _DeckMetrics:
     cells = grid.cells
     deck = (cells == np.uint8(SupportCell.SUPPORTED)) | (cells == np.uint8(SupportCell.EDGE))
@@ -1053,6 +1116,8 @@ def _deck_metrics(grid: SupportGrid, cfg: SupportMapConfig) -> _DeckMetrics:
     rights: list[float] = []
     widest = 0.0
     widest_center = 0.0
+    track = _overlaps_half(cfg, cfg.half_track_m)
+    nick_limit = _thin_track_cells(grid.cell_m, cfg.thin_track_hole_m) - 1
     for iz, z in enumerate(z_c):
         if z < cfg.observable_z_min_m or z > cfg.observable_z_max_m:
             continue
@@ -1072,14 +1137,21 @@ def _deck_metrics(grid: SupportGrid, cfg: SupportMapConfig) -> _DeckMetrics:
             left_i -= 1
         while right_i < grid.nx - 1 and row_d[right_i + 1]:
             right_i += 1
+        # Confirm against the hole that still sits outside the nick, then
+        # measure on the inboard face. After the trim the neighbour is EDGE,
+        # not HOLE, but the drop is the same one.
+        conf_l = left_i > 0 and bool(hole[iz, left_i - 1])
+        conf_r = right_i < grid.nx - 1 and bool(hole[iz, right_i + 1])
+        if conf_l:
+            left_i = _trim_demoted_nick(cells[iz], track, left_i, -1, nick_limit)
+        if conf_r:
+            right_i = _trim_demoted_nick(cells[iz], track, right_i, +1, nick_limit)
         left_x = grid.x_min_m + left_i * grid.cell_m
         right_x = grid.x_min_m + (right_i + 1) * grid.cell_m
         width = right_x - left_x
         if width > widest:
             widest = width
             widest_center = 0.5 * (left_x + right_x)
-        conf_l = left_i > 0 and bool(hole[iz, left_i - 1])
-        conf_r = right_i < grid.nx - 1 and bool(hole[iz, right_i + 1])
         if conf_l:
             lefts.append(-left_x)
         if conf_r:
