@@ -11,6 +11,8 @@ pinhole model as ``gate_pass.build_bev``:
 
 A level camera 0.489 m up meets the deck at about 1.1 m, so the cells under
 the front wheels are filled from the rolling map, not from the current frame.
+The deck is a local plane (forward slope and cross-slope), not h = 0. The
+farm approach is a ramp, and a raw accelerometer while driving is not gravity.
 """
 
 from __future__ import annotations
@@ -100,10 +102,17 @@ class SupportMapConfig:
     persistent_unknown_frames: int = 2
     min_supported_frac: float = 0.45
     min_supported_cells: int = 30
-    # Near-field band used to estimate h_ground (deck height under the camera).
+    # Near-field band used to estimate the deck plane under the camera.
+    # The plane is a slope, not a single height: the farm approach is a ramp,
+    # and a flat h = h_ground turns that ramp into holes and obstacles.
     ground_fit_x_m: float = 0.40
-    ground_fit_ahead_m: float = 1.0
+    ground_fit_ahead_m: float = 2.4
     min_ground_points: int = 40
+    # |dh/dz| above this is not a deck (about 19 deg). A steeper fit is rejected.
+    deck_slope_limit: float = 0.35
+    # A hole has to span this much forward. One 5 cm cell is a plank gap or
+    # a stereo speckle, not a missing plank. Vertical depth stays hole_depth_m.
+    hole_min_span_m: float = 0.10
 
     def __post_init__(self) -> None:
         if self.cell_m <= 0.0:
@@ -133,6 +142,10 @@ class SupportMapConfig:
             raise ValueError("persistent_unknown_frames must be >= 1")
         if self.depth_min_mm < 0 or self.depth_max_mm <= self.depth_min_mm:
             raise ValueError("depth millimetre window is empty")
+        if self.deck_slope_limit <= 0.0:
+            raise ValueError("deck_slope_limit must be > 0")
+        if self.hole_min_span_m <= 0.0:
+            raise ValueError("hole_min_span_m must be > 0")
 
     @property
     def nx(self) -> int:
@@ -359,6 +372,245 @@ def _horizontal_fov_mask(
     return (zz > 0.05) & (xx >= -zz * tan_l) & (xx <= zz * tan_r)
 
 
+def _bin_median_profile(
+    z: np.ndarray,
+    h: np.ndarray,
+    cand: np.ndarray,
+    z_lo: float,
+    z_hi: float,
+    bin_m: float,
+    min_bin: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Median height in each forward bin. Empty bins are left out."""
+    if z_hi <= z_lo + 1e-6:
+        return np.zeros(0), np.zeros(0)
+    nb = int(math.ceil((z_hi - z_lo) / bin_m))
+    nb = max(1, min(nb, 48))
+    if not np.any(cand):
+        return np.zeros(0), np.zeros(0)
+    zz = z[cand].astype(np.float64, copy=False)
+    hh = h[cand].astype(np.float64, copy=False)
+    idx = np.floor((zz - z_lo) / bin_m).astype(np.int32)
+    ok = (idx >= 0) & (idx < nb)
+    idx = idx[ok]
+    hh = hh[ok]
+    if idx.size == 0:
+        return np.zeros(0), np.zeros(0)
+    order = np.argsort(idx, kind="mergesort")
+    idx = idx[order]
+    hh = hh[order]
+    # Split the sorted indices into runs of the same bin.
+    cuts = np.flatnonzero(np.diff(idx)) + 1
+    starts = np.concatenate(([0], cuts))
+    ends = np.concatenate((cuts, [idx.size]))
+    zs: list[float] = []
+    hs: list[float] = []
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        if e - s < min_bin:
+            continue
+        bin_id = int(idx[s])
+        zs.append(z_lo + (bin_id + 0.5) * bin_m)
+        hs.append(float(np.median(hh[s:e])))
+    if not zs:
+        return np.zeros(0), np.zeros(0)
+    return np.asarray(zs, dtype=np.float64), np.asarray(hs, dtype=np.float64)
+
+
+def _lateral_slope(
+    z: np.ndarray,
+    h: np.ndarray,
+    x: np.ndarray,
+    usable: np.ndarray,
+    z_lo: float,
+    z_hi: float,
+    limit: float,
+) -> float:
+    """dh/dx of the deck. Absorbs camera roll and a moving accelerometer.
+
+    A raw accel sample while driving is not gravity: a 3 m/s² lateral
+    acceleration looks like 17 deg of roll and tips one wheel track through
+    the hole threshold. Left and right medians over the same forward window
+    cancel the ramp. The slope is clamped so a creek beside the deck cannot
+    tilt the plane down onto itself.
+    """
+    band = (
+        usable
+        & (z >= np.float32(z_lo))
+        & (z <= np.float32(z_hi))
+        & (h > np.float32(-0.45))
+        & (h < np.float32(0.85))
+    )
+    left = band & (x >= np.float32(-0.35)) & (x <= np.float32(-0.08))
+    right = band & (x >= np.float32(0.08)) & (x <= np.float32(0.35))
+    if int(np.count_nonzero(left)) < 30 or int(np.count_nonzero(right)) < 30:
+        return 0.0
+    hl = float(np.median(h[left]))
+    hr = float(np.median(h[right]))
+    xl = float(np.median(x[left]))
+    xr = float(np.median(x[right]))
+    if xr - xl < 0.10 or not (math.isfinite(hl) and math.isfinite(hr)):
+        return 0.0
+    return float(np.clip((hr - hl) / (xr - xl), -limit, limit))
+
+
+def _deck_knots(
+    z: np.ndarray,
+    h: np.ndarray,
+    usable: np.ndarray,
+    x: np.ndarray,
+    cfg: SupportMapConfig,
+    z_lo: float,
+    z_hi: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Piecewise deck profile in the centre corridor.
+
+    A single height, and a single straight line, both mis-label this bridge.
+    The approach changes slope (ramp, then flatter deck). Successive 0.20 m
+    bins on the real crossings step by only a few centimetres, so the walk
+    follows that bend. A missing plank steps down by ``hole_depth_m`` and is
+    left out of the profile, which then bridges across it.
+
+    Returns knot ``(z, h)`` arrays. Empty means "no deck".
+    """
+    cand = (
+        usable
+        & (z >= np.float32(z_lo))
+        & (z <= np.float32(z_hi))
+        & (np.abs(x) <= np.float32(cfg.ground_fit_x_m))
+        & (h > np.float32(-0.55))
+        & (h < np.float32(0.80))
+    )
+    if int(np.count_nonzero(cand)) < int(cfg.min_ground_points):
+        return np.zeros(0), np.zeros(0)
+    zs, hs = _bin_median_profile(z, h, cand, z_lo, z_hi, bin_m=0.20, min_bin=12)
+    if zs.size == 0:
+        return np.zeros(0), np.zeros(0)
+    # A near post or the bumper can own the first bin and sit well above the
+    # planks. Seeding the profile there turns the whole deck into a hole.
+    if zs.size >= 3:
+        deckish = hs <= float(np.median(hs)) + 0.15
+        if int(np.count_nonzero(deckish)) >= 2:
+            zs, hs = zs[deckish], hs[deckish]
+    band = float(cfg.support_band_m)
+    limit = float(cfg.deck_slope_limit)
+    take = [0]
+    slope = 0.0
+    for i in range(1, int(zs.size)):
+        z_prev = float(zs[take[-1]])
+        h_prev = float(hs[take[-1]])
+        dz = float(zs[i]) - z_prev
+        if dz <= 1e-4:
+            continue
+        pred = h_prev + slope * dz
+        err = float(hs[i]) - pred
+        implied = (float(hs[i]) - h_prev) / dz
+        if abs(err) <= band and abs(implied) <= limit:
+            take.append(i)
+            if len(take) >= 2:
+                j = take[-2]
+                dz2 = float(zs[take[-1]] - zs[j])
+                slope = float((hs[take[-1]] - hs[j]) / dz2) if dz2 > 1e-4 else 0.0
+                slope = float(np.clip(slope, -limit, limit))
+    return zs[np.asarray(take, dtype=np.int32)], hs[np.asarray(take, dtype=np.int32)]
+
+
+def _extended_knots(knots_z: np.ndarray, knots_h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Add a metre of the end slopes so the profile does not flatten early."""
+    if knots_z.size < 2:
+        return knots_z, knots_h
+    dz = float(knots_z[-1] - knots_z[-2])
+    slope = float((knots_h[-1] - knots_h[-2]) / dz) if dz > 1e-4 else 0.0
+    dz0 = float(knots_z[1] - knots_z[0])
+    slope0 = float((knots_h[1] - knots_h[0]) / dz0) if dz0 > 1e-4 else slope
+    kz = np.empty(knots_z.size + 2, dtype=np.float64)
+    kh = np.empty(knots_h.size + 2, dtype=np.float64)
+    kz[0] = float(knots_z[0]) - 1.0
+    kh[0] = float(knots_h[0]) - slope0
+    kz[1:-1] = knots_z
+    kh[1:-1] = knots_h
+    kz[-1] = float(knots_z[-1]) + 1.5
+    kh[-1] = float(knots_h[-1]) + slope * 1.5
+    return kz, kh
+
+
+def _plane_height(z: np.ndarray, knots_z: np.ndarray, knots_h: np.ndarray) -> np.ndarray:
+    """Interpolate the deck profile. End segments keep the end slope."""
+    if knots_z.size == 0:
+        return np.zeros(z.shape, dtype=np.float32)
+    if knots_z.size == 1:
+        return np.full(z.shape, np.float32(knots_h[0]))
+    kz, kh = _extended_knots(knots_z, knots_h)
+    flat = np.interp(np.asarray(z, dtype=np.float64).ravel(), kz, kh)
+    return flat.reshape(z.shape).astype(np.float32)
+
+
+def _chord_slope(knots_z: np.ndarray, knots_h: np.ndarray) -> tuple[float, float]:
+    """``h = intercept + slope * z`` through the first and last knot."""
+    if knots_z.size == 0:
+        return 0.0, 0.0
+    if knots_z.size == 1 or float(knots_z[-1] - knots_z[0]) < 1e-4:
+        return float(knots_h[0]), 0.0
+    slope = float((knots_h[-1] - knots_h[0]) / (knots_z[-1] - knots_z[0]))
+    intercept = float(knots_h[0] - slope * knots_z[0])
+    return intercept, slope
+
+
+def _drop_short_holes(cells: np.ndarray, cell_m: float, min_span_m: float) -> np.ndarray:
+    """Clear hole cells whose column run is shorter than ``min_span_m``.
+
+    A plank seam or a stereo speckle is one cell deep in Z. A missing plank
+    the wheels can fall through runs forward down the column, and so does
+    the creek beside the deck (that one has to stay, so the edge marker
+    still sees it).
+    """
+    hole = cells == np.uint8(SupportCell.HOLE)
+    if not np.any(hole):
+        return cells
+    min_rows = max(2, int(math.ceil((float(min_span_m) - 1e-9) / float(cell_m))))
+    flag = hole.astype(np.int16)
+    up = np.zeros_like(flag)
+    up[0] = flag[0]
+    for i in range(1, flag.shape[0]):
+        up[i] = np.where(flag[i] == 1, up[i - 1] + 1, 0)
+    run = np.zeros_like(flag)
+    run[-1] = up[-1]
+    for i in range(flag.shape[0] - 2, -1, -1):
+        run[i] = np.where((flag[i] == 1) & (flag[i + 1] == 1), run[i + 1], up[i])
+    out = cells.copy()
+    out[hole & (run < min_rows)] = np.uint8(SupportCell.UNKNOWN)
+    return out
+
+
+def _demote_thin_track_holes(cells: np.ndarray, cfg: SupportMapConfig) -> np.ndarray:
+    """A side drop that only nicks the wheel track is an edge, not a hole.
+
+    The real crossings were full of one-cell void columns on the outer edge
+    of the track (the plank ends, or the near side of a post). A missing
+    plank covers at least 0.15 m of the track, laterally, on that row.
+    Cells outside the track stay holes so the deck edge is still marked.
+    """
+    hole = cells == np.uint8(SupportCell.HOLE)
+    if not np.any(hole):
+        return cells
+    track = _overlaps_half(cfg, cfg.half_track_m)
+    min_cells = max(3, int(math.ceil((0.15 - 1e-9) / float(cfg.cell_m))))
+    out = cells.copy()
+    for iz in range(int(hole.shape[0])):
+        xs = np.flatnonzero(hole[iz])
+        if xs.size == 0:
+            continue
+        cuts = np.flatnonzero(np.diff(xs) > 1)
+        starts = np.concatenate(([0], cuts + 1))
+        ends = np.concatenate((cuts + 1, [int(xs.size)]))
+        for s, e in zip(starts.tolist(), ends.tolist()):
+            cols = xs[s:e]
+            in_track = track[cols]
+            n_track = int(np.count_nonzero(in_track))
+            if 0 < n_track < min_cells:
+                out[iz, cols[in_track]] = np.uint8(SupportCell.UNKNOWN)
+    return out
+
+
 def build_support_grid(
     depth_mm: np.ndarray,
     intrinsics: Sequence[float],
@@ -425,26 +677,35 @@ def build_support_grid(
     if blind <= 0.0:
         blind = float(cfg.blind_zone_m)
 
-    # Deck height from returns just beyond the blind zone, near the centreline.
-    # Drop-offs sit below -0.25 m and are left out so they cannot pull the deck.
-    fit_hi = np.float32(blind + cfg.ground_fit_ahead_m)
-    fit = (
-        usable
-        & (z >= np.float32(blind))
-        & (z <= fit_hi)
-        & (np.abs(x) <= np.float32(cfg.ground_fit_x_m))
-        & (h > np.float32(-0.25))
-        & (h < np.float32(cfg.obstacle_min_height_m))
-    )
-    n_fit = int(np.count_nonzero(fit))
-    if n_fit >= int(cfg.min_ground_points):
-        h_ground = float(np.median(h[fit]))
+    # Deck profile from the centre corridor. Pose pitch, when the caller
+    # passes it, is already in ``h``. The profile then follows the ramp
+    # instead of calling the far deck a hole or an obstacle.
+    fit_lo = float(blind)
+    fit_hi = float(min(cfg.observable_z_max_m, blind + cfg.ground_fit_ahead_m))
+    lateral = _lateral_slope(z, h, x, usable, fit_lo, fit_hi, cfg.deck_slope_limit)
+    # Roll the heights flat before the forward walk, then add c*x back.
+    h_for_fit = h - np.float32(lateral) * x
+    knots_z, knots_h = _deck_knots(z, h_for_fit, usable, x, cfg, fit_lo, fit_hi)
+    if knots_z.size == 0:
+        fit = (
+            usable
+            & (z >= np.float32(fit_lo))
+            & (z <= np.float32(fit_lo + 1.0))
+            & (np.abs(x) <= np.float32(cfg.ground_fit_x_m))
+            & (h > np.float32(-0.25))
+            & (h < np.float32(cfg.obstacle_min_height_m))
+        )
+        n_fit = int(np.count_nonzero(fit))
+        h_ground = float(np.median(h_for_fit[fit])) if n_fit >= int(cfg.min_ground_points) else 0.0
+        if not math.isfinite(h_ground):
+            h_ground = 0.0
+        plane_h = np.full(h.shape, np.float32(h_ground)) + np.float32(lateral) * x
+        knots_z = np.array([fit_lo], dtype=np.float64)
+        knots_h = np.array([h_ground], dtype=np.float64)
     else:
-        h_ground = 0.0
-    if not math.isfinite(h_ground):
-        h_ground = 0.0
-
-    dh = h - np.float32(h_ground)
+        h_ground = float(knots_h[0])
+        plane_h = _plane_height(z, knots_z, knots_h) + np.float32(lateral) * x
+    dh = h - plane_h
     support_m = usable & (np.abs(dh) <= np.float32(cfg.support_band_m))
     hole_m = usable & (dh < np.float32(-cfg.hole_depth_m))
     obstacle_m = usable & (dh > np.float32(cfg.obstacle_min_height_m)) & (
@@ -464,21 +725,24 @@ def build_support_grid(
     obstacle_count = _pack(obstacle_m)
 
     # A ray that passes the deck plane and hits something farther marks the
-    # cell where the deck should have been. That is the drop-off / missing
-    # plank, including a void that returns a far range instead of h < 0.
-    dot_ok = dot_d > np.float32(0.05)
+    # cell where the deck should have been. Chord slope keeps this a single
+    # divide; the piecewise profile above is what the height test uses.
+    # The hit also has to be hole_depth_m below that profile. A grazing ray
+    # at 3 m can be 0.25 m long in range and only a couple of centimetres
+    # low; that is stereo bias, not a missing plank.
+    intercept, slope = _chord_slope(knots_z, knots_h)
+    # x = t * dot_r, so a cross-slope adds c * dot_r to the range denominator.
+    denom = dot_d + np.float32(slope) * dot_f + np.float32(lateral) * dot_r
+    dot_ok = denom > np.float32(0.05)
     t_exp = np.full(t.shape, np.inf, dtype=np.float32)
-    np.divide(
-        np.float32(pose.height_m - h_ground),
-        dot_d,
-        out=t_exp,
-        where=dot_ok,
-    )
+    np.divide(np.float32(pose.height_m - intercept), denom, out=t_exp, where=dot_ok)
+    vertical_miss = plane_h - h
     void = (
         usable
         & dot_ok
         & np.isfinite(t_exp)
         & (t > (t_exp + np.float32(cfg.void_gap_m)))
+        & (vertical_miss >= np.float32(cfg.hole_depth_m))
     )
     if np.any(void):
         t_v = t_exp[void]
@@ -507,7 +771,10 @@ def build_support_grid(
     has_o = obstacle_count >= min_pts
     cells = np.zeros((cfg.nz, cfg.nx), dtype=np.uint8)
     cells[has_s] = np.uint8(SupportCell.SUPPORTED)
-    cells[has_h & (hole_votes >= support_count)] = np.uint8(SupportCell.HOLE)
+    # A few in-plane returns keep the cell. Void votes used to win a tie and
+    # turn the far deck, where the ray is almost parallel to the planks,
+    # into a hole.
+    cells[has_h & (hole_votes > (support_count.astype(np.int32) * 2))] = np.uint8(SupportCell.HOLE)
     cells[has_o & (obstacle_count >= support_count) & (obstacle_count >= hole_votes)] = np.uint8(
         SupportCell.OBSTACLE
     )
@@ -517,7 +784,14 @@ def build_support_grid(
     blind_rows = z_centers < (blind - 0.5 * cfg.cell_m)
     groundish = (cells == np.uint8(SupportCell.SUPPORTED)) | (cells == np.uint8(SupportCell.HOLE))
     cells[blind_rows[:, np.newaxis] & groundish] = np.uint8(SupportCell.UNKNOWN)
+    # Horizon cells are too grazing to remember. A false hole out past the
+    # observable window otherwise warps forward into the wheel track.
+    far_rows = z_centers > float(cfg.observable_z_max_m)
+    far_hole = far_rows[:, np.newaxis] & (cells == np.uint8(SupportCell.HOLE))
+    cells[far_hole] = np.uint8(SupportCell.UNKNOWN)
+    cells = _drop_short_holes(cells, cfg.cell_m, cfg.hole_min_span_m)
     cells = _mark_edges(cells)
+    cells = _demote_thin_track_holes(cells, cfg)
 
     in_fov = _horizontal_fov_mask(cfg, (height_px, width_px), intrinsics)
     return SupportGrid(
