@@ -69,6 +69,12 @@ from pi_app.control.bridge_support import (
     OAK_D_LITE_INTRINSICS,
     BridgeSupportAnalyzer,
 )
+from pi_app.control.local_detour import (
+    CAMERA_TO_REAR_M,
+    DetourVerdict,
+    LocalDetourConfig,
+    LocalDetourPlanner,
+)
 from pi_app.control.gate_pass import (
     GatePassController, GatePassInput, GatePassOutput, GatePassRequest,
     GatePassState, StopTierDet, describe_refusal, gate_pass_config_from,
@@ -104,6 +110,37 @@ _FOLLOW_ME_BLOCKED_LEG_MODES = frozenset({
 # Straight creep on the deck. No yaw: an in-place pivot is not available.
 _BRIDGE_CREEP_MPS = 0.30
 _BRIDGE_ARRIVE_M = 0.05
+# Live yard detour (WAYPOINT_NAV on a DRIVE_RTK leg only). The planner's grid
+# reaches behind the camera to the rear bumper (one cell of rounding), so the
+# chassis aft of the lens stays in the rolling map while it passes the
+# obstacle. Not further: a blocker already behind the bumper failed the pass
+# clearance and stopped the return to the line (sim, 2026-12-14).
+DETOUR_GRID_Z_MIN_M = -(CAMERA_TO_REAR_M + 0.02)
+# A grid older than this never starts or steers a detour.
+DETOUR_BEV_MAX_AGE_S = 0.5
+DETOUR_CREEP_MPS = 0.25
+DETOUR_LOOKAHEAD_M = 1.0
+DETOUR_MAX_HEADING_DEG = 35.0
+# Back on the centerline: the detour ends and the leg steers to the waypoint.
+DETOUR_HOME_CROSS_M = 0.10
+# Segment types that never detour. They also never run WAYPOINT_NAV; this is
+# the second lock.
+_DETOUR_FORBIDDEN_SEGMENTS = frozenset({
+    BRIDGE_CROSS, "GATE_PASS", EXIT_INDOOR, ENTER_INDOOR, LOCK_RUN,
+})
+
+
+def _wrap180(deg: float) -> float:
+    return (float(deg) + 180.0) % 360.0 - 180.0
+
+
+@dataclass(frozen=True)
+class _DetourStep:
+    """One tick of the detour layer. ``target_deg`` is true-frame, or None."""
+
+    stop: bool = False
+    target_deg: Optional[float] = None
+    creep: bool = False
 
 
 def _route_leg_timeout(configured, fallback: float) -> float:
@@ -577,6 +614,16 @@ class Controller:
         self._bridge_pivot = False
         self._bridge_detour = False
         self._bridge_contract_ok = True
+        # Live yard detour. The planner never commands motors: its verdict
+        # becomes a speed cap and a heading target for the same IMU hold,
+        # mix_to_bytes and safety stack as every WAYPOINT_NAV tick.
+        self.waypoint_detour_enabled = True
+        self.detour_bev_max_age_s = DETOUR_BEV_MAX_AGE_S
+        self._detour_planner = LocalDetourPlanner(
+            LocalDetourConfig(z_min_m=DETOUR_GRID_Z_MIN_M)
+        )
+        self._detour_stop = False
+        self._reset_detour("init")
         self._route_status: dict = {
             "active": False,
             "state": RouteMissionState.IDLE.value,
@@ -1502,6 +1549,7 @@ class Controller:
         """Return to MANUAL mode from waypoint nav."""
         if self._mode == "WAYPOINT_NAV":
             self._mode = "MANUAL"
+        self._reset_detour("deactivated")
 
     # -- Replay Route (route_v2) ------------------------------------------------
     # The supervisor decides. This class carries the decision out through the
@@ -1665,6 +1713,7 @@ class Controller:
         status["mode"] = self._mode
         status["armed"] = bool(self._safety_state.is_armed)
         status["active"] = bool(status.get("active"))
+        status.update(self._detour_status)
         return status
 
     def _route_queue_gate(self, req: GatePassRequest) -> None:
@@ -1806,11 +1855,24 @@ class Controller:
         forward_clear_m: float,
         overhead_clearance_m: float,
         stamp_mono_s: Optional[float] = None,
+        *,
+        detour_cells=None,
+        detour_heights_m=None,
+        living_ranges_m=(),
+        robot_cross_m: Optional[float] = None,
     ) -> None:
         """BEV clearance for an indoor or lock-run leg. Control thread.
 
         The leg controllers fail closed without a fresh overhead measurement.
         This does not command the tracks.
+
+        ``detour_cells`` (optional) is the rolling detour grid for a
+        WAYPOINT_NAV leg, shaped ``detour_grid_config``: +x right of the
+        nominal centerline, +z forward of the camera, rows from
+        ``DETOUR_GRID_Z_MIN_M`` (behind the lens) to 6 m. ``robot_cross_m``
+        is the camera's cross-track in that frame; None lets the controller
+        dead-reckon it from the detour start. ``living_ranges_m`` are extra
+        person/animal ranges. Without a grid no detour runs.
         """
         try:
             stamp = float(time.monotonic() if stamp_mono_s is None else stamp_mono_s)
@@ -1821,9 +1883,18 @@ class Controller:
             "forward_clear_m": forward_clear_m,
             "overhead_clearance_m": overhead_clearance_m,
             "stamp": stamp,
+            "detour_cells": detour_cells,
+            "detour_heights_m": detour_heights_m,
+            "living_ranges_m": tuple(living_ranges_m or ()),
+            "robot_cross_m": robot_cross_m,
         }
         with self._sense_lock:
             self._route_bev = sample
+
+    @property
+    def detour_grid_config(self) -> LocalDetourConfig:
+        """Grid geometry a BEV producer must match for ``detour_cells``."""
+        return self._detour_planner.cfg
 
     def set_bridge_depth(
         self,
@@ -2185,6 +2256,7 @@ class Controller:
         if action == ACTION_HOLD_AUTONOMOUS:
             self._route_force_hold = True
             self._route_nav_live = False
+            self._reset_detour("route_hold")
             self._clear_bridge_sense()
             if self._route_hold_allowed() and self._mode == "MANUAL":
                 self._mode = "GATE_PASS"
@@ -2193,11 +2265,13 @@ class Controller:
         if action == ACTION_STOP_TO_MANUAL:
             self._route_nav_live = False
             self._drop_route_legs()
+            self._reset_detour("route_stop")
             if self._mode != "MANUAL":
                 self._mode = "MANUAL"
             return
         if action == ACTION_START_WAYPOINT_NAV:
             self._drop_route_legs()
+            self._reset_detour("segment_start")
             self._route_start_waypoint(payload or {})
             return
         if action == ACTION_START_LOCAL_PATH:
@@ -3385,26 +3459,46 @@ class Controller:
             else:
                 corrected_heading = raw_heading
             route_nav = self._route_nav_live and self._route_owns_mode()
+            prev_bearing = self._waypoint_nav.get_status().bearing_deg
+            detour = self._waypoint_detour_step(mono_now, corrected_heading, prev_bearing)
+            # A detour steers the leg to its own heading. The nav sees the
+            # error to that heading, so ALIGN / DRIVE (and its recovery pivot)
+            # keep working instead of pulling back to the waypoint bearing.
+            nav_heading = corrected_heading
+            if detour.target_deg is not None and corrected_heading is not None:
+                nav_heading = corrected_heading - _wrap180(detour.target_deg - prev_bearing)
+            route_blocked = self._route_obstacle_blocked() or detour.stop
             v_cmd, yaw_cmd, nav_state = self._waypoint_nav.compute(
                 gps.latitude, gps.longitude, gps.fix_quality, gps_age,
-                current_heading_deg=corrected_heading,
+                current_heading_deg=nav_heading,
                 now_s=mono_now if route_nav else None,
-                obstacle_blocked=self._route_obstacle_blocked() if route_nav else False,
+                obstacle_blocked=route_blocked if route_nav else False,
             )
             # Keep target heading in sync so DRIVE transition is seamless.
             if self._imu_compensator is not None and not self._waypoint_nav.completed:
                 nav_st = self._waypoint_nav.get_status()
+                target_true = nav_st.bearing_deg
+                if detour.target_deg is not None:
+                    target_true = detour.target_deg
                 if self._gps_heading_aligner is not None:
-                    imu_target = self._gps_heading_aligner.imu_target_heading(nav_st.bearing_deg)
+                    imu_target = self._gps_heading_aligner.imu_target_heading(target_true)
                 else:
-                    imu_target = nav_st.bearing_deg
+                    imu_target = target_true
                 self._imu_compensator.set_target_heading(imu_target)
+            if detour.stop:
+                # STOP_BLOCKED: neutral, no ALIGN pivot. The slew is pinned
+                # below, the same way as a route hold.
+                v_cmd = yaw_cmd = 0.0
+            elif detour.creep:
+                v_cmd = min(v_cmd, self._route_mps_to_norm(DETOUR_CREEP_MPS))
             deadband = int(getattr(config.waypoint_nav, "motor_deadband_byte", 12))
             left, right = mix_to_bytes(v_cmd, yaw_cmd, deadband_byte=deadband,
                                        neutral=CENTER_OUTPUT_VALUE, half_range=127)
-            if nav_state == NavState.ALIGN:
+            if nav_state == NavState.ALIGN and not detour.stop:
                 wp_in_align = True
                 wp_pivot_active = True
+        else:
+            self._waypoint_detour_step(mono_now, None, None, gps_missing=True)
 
         nav_st = self._waypoint_nav.get_status()
         self._track_waypoint_align(nav_st.state, nav_st.waypoint_index, mono_now)
@@ -3418,6 +3512,8 @@ class Controller:
         telemetry["nav_state"] = nav_st.state
         telemetry["wp_v_cmd"] = nav_st.v_cmd
         telemetry["wp_yaw_cmd"] = nav_st.yaw_cmd
+        telemetry["waypoint_detour"] = dict(self._detour_status)
+        telemetry.update(self._detour_status)
         # A live route takes the next leg itself. Dropping to MANUAL here
         # would relax PersonStopHold between two autonomous segments.
         if nav_st.completed and not self._route_owns_mode():
@@ -3434,6 +3530,228 @@ class Controller:
             wp_pivot_active,
             wp_in_align,
         )
+
+    # -- Live yard detour (pi_app/control/local_detour.py) -------------------
+
+    def _reset_detour(self, reason: str) -> None:
+        """Drop every piece of detour state. Never commands the tracks."""
+        self._detour_engaged = False
+        self._detour_ref_deg: Optional[float] = None
+        self._detour_cross_m = 0.0
+        self._detour_last_mono: Optional[float] = None
+        self._detour_segment_index: Optional[int] = None
+        self._detour_set_status("IDLE", reason, 0.0)
+
+    def _detour_set_status(self, state: str, reason: str, offset_m: float, **extra) -> None:
+        status = {
+            "detour_state": state,
+            "detour_reason": reason,
+            "detour_offset_m": round(float(offset_m), 3),
+        }
+        status.update(extra)
+        self._detour_status = status
+
+    def _route_segment_index(self) -> Optional[int]:
+        mission = self._route_mission
+        if mission is None or not self._route_owns_mode():
+            return None
+        try:
+            return int(mission.segment_index)
+        except Exception:
+            return None
+
+    def _detour_lifecycle(self) -> None:
+        """Reset on mode exit, disarm, route hold, or a segment change."""
+        idle = self._detour_status.get("detour_state") == "IDLE" and not self._detour_engaged
+        if self._mode != "WAYPOINT_NAV":
+            if not idle:
+                self._reset_detour("mode_exit")
+            return
+        if not self._safety_state.is_armed:
+            self._reset_detour("disarmed")
+            return
+        if self._route_force_hold:
+            self._reset_detour("route_hold")
+            return
+        seg = self._route_segment_index()
+        if self._detour_segment_index is not None and seg != self._detour_segment_index:
+            self._reset_detour("segment_change")
+
+    def _detour_allowed(self) -> bool:
+        """Yard / pasture WAYPOINT_NAV only. Never a bridge, gate, indoor or lock leg."""
+        if self._mode != "WAYPOINT_NAV" or not self.waypoint_detour_enabled:
+            return False
+        if not self._route_owns_mode():
+            return True
+        try:
+            seg = self._route_mission._segment()
+        except Exception:
+            return False
+        if seg is None:
+            return False
+        if str(getattr(seg, "type", "") or "") in _DETOUR_FORBIDDEN_SEGMENTS:
+            return False
+        return getattr(seg, "detour_allowed", None) is not False
+
+    def _detour_bev(self, mono_now: float) -> Optional[dict]:
+        """The BEV sample with a detour grid, or None when absent or stale."""
+        with self._sense_lock:
+            bev = dict(self._route_bev) if isinstance(self._route_bev, dict) else None
+        if bev is None or bev.get("detour_cells") is None:
+            return None
+        try:
+            age = float(mono_now) - float(bev.get("stamp"))
+            limit = float(self.detour_bev_max_age_s)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(age) and math.isfinite(limit)) or age < 0.0 or age > limit:
+            return None
+        return bev
+
+    def _detour_living_ranges(self, bev: dict) -> list:
+        """BEV living ranges plus every person detection. Unranged = 0 m (stop)."""
+        ranges = list(bev.get("living_ranges_m") or ())
+        for det in self._person_detections or ():
+            try:
+                z = float(getattr(det, "z_m", 0.0))
+                x = float(getattr(det, "x_m", 0.0))
+            except (TypeError, ValueError):
+                ranges.append(0.0)
+                continue
+            ok = getattr(det, "depth_status", "ok") == "ok" and math.isfinite(z) and z > 0.0
+            ranges.append(math.hypot(x if math.isfinite(x) else 0.0, z) if ok else 0.0)
+        return ranges
+
+    def _detour_note_motion(self, mono_now: float, heading_deg: Optional[float]) -> None:
+        """Dead-reckon cross-track (+right) from the detour's reference line."""
+        prev = self._detour_last_mono
+        self._detour_last_mono = mono_now
+        if prev is None or self._detour_ref_deg is None or heading_deg is None:
+            return
+        speed = self._actual_speed_mps
+        try:
+            dt = float(mono_now) - float(prev)
+            spd = float(speed)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(dt) or dt <= 0.0 or dt > 0.5 or not math.isfinite(spd):
+            return
+        rel = math.radians(_wrap180(float(heading_deg) - self._detour_ref_deg))
+        self._detour_cross_m += spd * dt * math.sin(rel)
+
+    def _detour_stop_step(self, reason: str, cross: float) -> _DetourStep:
+        self._detour_stop = True
+        self._detour_set_status("STOP_BLOCKED", reason, cross, detour_cross_m=round(cross, 3))
+        return _DetourStep(stop=True)
+
+    def _waypoint_detour_step(
+        self,
+        mono_now: float,
+        heading_deg: Optional[float],
+        bearing_deg: Optional[float],
+        *,
+        gps_missing: bool = False,
+    ) -> _DetourStep:
+        """Plan one tick. Returns a stop, a heading target with creep, or nothing.
+
+        No grid, a stale grid, or a disallowed leg leaves the waypoint leg
+        exactly as before, unless a detour is already under way: then the
+        robot stops, because the obstacle may be beside the chassis.
+        """
+        if self._route_force_hold:
+            # Route paused or held: the hold pins neutral. A resume replans
+            # from a clean state instead of re-engaging this tick.
+            if self._detour_engaged or self._detour_status.get("detour_state") != "IDLE":
+                self._reset_detour("route_hold")
+            return _DetourStep()
+        if self._detour_engaged:
+            self._detour_note_motion(mono_now, heading_deg)
+        cross_dr = self._detour_cross_m
+        if gps_missing:
+            if self._detour_engaged:
+                return self._detour_stop_step("gps_missing_mid_detour", cross_dr)
+            return _DetourStep()
+        if not self._detour_allowed():
+            if self._detour_engaged:
+                return self._detour_stop_step("detour_not_allowed", cross_dr)
+            self._detour_set_status("OFF", "detour_not_allowed", 0.0)
+            return _DetourStep()
+        bev = self._detour_bev(mono_now)
+        if bev is None:
+            if self._detour_engaged:
+                return self._detour_stop_step("bev_stale_mid_detour", cross_dr)
+            self._detour_set_status("NO_BEV", "bev_missing_or_stale", 0.0)
+            return _DetourStep()
+        if heading_deg is None or bearing_deg is None:
+            # No heading: the nav itself will not drive forward.
+            if self._detour_engaged:
+                return self._detour_stop_step("heading_missing_mid_detour", cross_dr)
+            return _DetourStep()
+        cross = cross_dr
+        supplied = bev.get("robot_cross_m")
+        if supplied is not None:
+            try:
+                cross = float(supplied)
+            except (TypeError, ValueError):
+                cross = float("nan")
+        elif not self._detour_engaged:
+            cross = 0.0
+        try:
+            plan = self._detour_planner.plan(
+                bev["detour_cells"],
+                heights_m=bev.get("detour_heights_m"),
+                detour_allowed=True,
+                living_ranges_m=self._detour_living_ranges(bev),
+                robot_cross_m=cross,
+            )
+        except Exception:
+            _logger.exception("detour planner failed; stopping")
+            return self._detour_stop_step("planner_error", cross_dr)
+        if self._detour_segment_index is None:
+            self._detour_segment_index = self._route_segment_index()
+        if plan.verdict is DetourVerdict.STOP_BLOCKED:
+            return self._detour_stop_step(plan.reason, cross if math.isfinite(cross) else 0.0)
+
+        home = abs(cross) <= DETOUR_HOME_CROSS_M
+        if plan.verdict is DetourVerdict.STRAIGHT_CLEAR and home:
+            if self._detour_engaged:
+                _logger.info("detour complete: back on the centerline (%.2f m)", cross)
+            self._detour_engaged = False
+            self._detour_ref_deg = None
+            self._detour_cross_m = 0.0
+            self._detour_last_mono = None
+            self._detour_set_status("CLEAR", plan.reason, 0.0)
+            return _DetourStep()
+
+        if not self._detour_engaged:
+            self._detour_engaged = True
+            self._detour_ref_deg = float(bearing_deg)
+            self._detour_cross_m = cross
+            self._detour_last_mono = mono_now
+            _logger.warning(
+                "detour %s: offset %.2f m, clearance %.2f m",
+                plan.verdict.value, plan.lateral_offset_m, plan.min_clearance_m,
+            )
+        # Pure pursuit on the planned S-curve, one lookahead ahead of the lens.
+        wps = plan.waypoints_local
+        x_l = 0.0
+        for x, z in wps:
+            x_l = x
+            if z >= DETOUR_LOOKAHEAD_M:
+                break
+        rel = math.degrees(math.atan2(x_l - cross, DETOUR_LOOKAHEAD_M))
+        rel = max(-DETOUR_MAX_HEADING_DEG, min(DETOUR_MAX_HEADING_DEG, rel))
+        target = (self._detour_ref_deg + rel) % 360.0
+        state = plan.verdict.value
+        if plan.verdict is DetourVerdict.STRAIGHT_CLEAR:
+            state = "RETURNING"
+        self._detour_set_status(
+            state, plan.reason, plan.lateral_offset_m,
+            detour_cross_m=round(cross, 3),
+            detour_heading_offset_deg=round(rel, 1),
+            detour_clearance_m=round(plan.min_clearance_m, 3),
+        )
+        return _DetourStep(target_deg=target, creep=True)
 
     def _route_mps_to_norm(self, mps: float) -> float:
         """Metres per second to the mixer's -1..1 forward command."""
@@ -4706,6 +5024,11 @@ class Controller:
         )
         telemetry["gate_pass"] = self._gate_pass_status
 
+        # Detour state never outlives its leg: mode exit, disarm, route
+        # pause/stop, or a new segment drops it before the command.
+        self._detour_lifecycle()
+        self._detour_stop = False
+
         # Command computation
         telemetry["mode"] = self._mode
         self._maintain_twitch_latch(mono_now)
@@ -4728,6 +5051,8 @@ class Controller:
         rc_stick_linear: tuple[int, int] | None = None
         if self._mode == "WAYPOINT_NAV" and self._waypoint_nav is not None:
             autonomy_cmd, wp_pivot_active, wp_in_align = self._compute_waypoint_autonomy_command(telemetry, mono_now)
+            if isinstance(telemetry.get("route_mission"), dict):
+                telemetry["route_mission"] = dict(telemetry["route_mission"], **self._detour_status)
             left = autonomy_cmd.left_byte
             right = autonomy_cmd.right_byte
             steering_input = autonomy_cmd.steering_input
@@ -5176,9 +5501,10 @@ class Controller:
             # seen", so a release ramps from there at the mode rates (never a
             # snap_first_command step to a held stick; commit 7057ca0). The
             # driver's set_tracks() enforces the same limit as the last gate.
-            if self._route_force_hold:
-                # Supervisor asked for v=0/yaw=0 without a hop to MANUAL.
-                # Pin the slew so the stop is this tick, not a decel ramp.
+            if self._route_force_hold or (self._detour_stop and self._mode == "WAYPOINT_NAV"):
+                # Supervisor asked for v=0/yaw=0 without a hop to MANUAL, or
+                # the detour planner said STOP_BLOCKED. Pin the slew so the
+                # stop is this tick, not a decel ramp. The release ramps.
                 left = right = CENTER_OUTPUT_VALUE
                 self._hold_slew_at_neutral(mono_now)
             left_in = int(left)
