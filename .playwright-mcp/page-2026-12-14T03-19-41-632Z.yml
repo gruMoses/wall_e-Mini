@@ -1,0 +1,39 @@
+- generic [ref=e1]:
+  - banner [ref=e2]:
+    - generic [ref=e3]:
+      - heading "Routes" [level=1] [ref=e4]
+      - paragraph [ref=e5]: Starts a saved route. The robot drives.
+    - generic [ref=e6]:
+      - link "Drive" [ref=e7] [cursor=pointer]:
+        - /url: /drive
+      - link "Teach" [ref=e8] [cursor=pointer]:
+        - /url: /teach
+  - main [ref=e9]:
+    - generic [ref=e10]:
+      - generic [ref=e11]: ROUTE
+      - generic [ref=e12]: IDLE
+      - generic [ref=e13]: segment — · mode MANUAL
+    - heading "Saved routes" [level=2] [ref=e14]
+    - list [ref=e15]:
+      - listitem [ref=e90]:
+        - button "garage_out garage_out.json · 2 segments" [ref=e91]:
+          - text: garage_out
+          - generic [ref=e92]: garage_out.json · 2 segments
+      - listitem [ref=e93]:
+        - button "yard_check yard_check.json · 3 segments" [ref=e94]:
+          - text: yard_check
+          - generic [ref=e95]: yard_check.json · 3 segments
+      - listitem [ref=e96]:
+        - button "yard_only yard_only.json · 1 segments" [ref=e97]:
+          - text: yard_only
+          - generic [ref=e98]: yard_only.json · 1 segments
+    - button "Dry-Run Check" [ref=e25]
+    - generic [ref=e50]: "NEEDS_REVIEW · 37.358 m 1. EXIT_INDOOR garage · 4 m · charger_lead_unplugged_required 2. DRIVE_RTK yard · 33.358 m ! garage: unplug the charger lead and open the garage door before START"
+    - generic [ref=e60]:
+      - checkbox "I have physically unplugged the charger lead & garage door is open" [active] [ref=e61]
+      - generic [ref=e62]: I have physically unplugged the charger lead & garage door is open
+    - button "START" [disabled] [ref=e26]
+    - generic [ref=e27]:
+      - button "PAUSE" [ref=e28]
+      - button "RESUME" [ref=e29]
+    - button "STOP" [ref=e30]
