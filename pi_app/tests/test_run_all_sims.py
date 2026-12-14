@@ -52,10 +52,13 @@ def test_unknown_suite_exits_2():
     assert caught.value.code == 2
 
 
-def test_default_plan_is_the_five_core_suites():
+def test_default_plan_is_the_five_core_suites(tmp_path: Path):
     repo = Path(__file__).resolve().parents[2]
-    names = selected_names(parse_args([]), repo)
-    assert names[:5] == list(CORE_SUITES)
+    names = selected_names(
+        parse_args(["--recordings-dir", str(tmp_path / "absent")]),
+        repo,
+    )
+    assert names == list(CORE_SUITES)
     assert "recordings" not in names
 
 
@@ -104,7 +107,14 @@ def test_go_when_every_suite_passes(tmp_path: Path):
     json_path = tmp_path / "score.json"
     md_path = tmp_path / "score.md"
     code = main(
-        ["--json-out", str(json_path), "--md-out", str(md_path)],
+        [
+            "--recordings-dir",
+            str(tmp_path / "absent"),
+            "--json-out",
+            str(json_path),
+            "--md-out",
+            str(md_path),
+        ],
         runner=runner,
     )
     assert code == 0
@@ -208,4 +218,7 @@ def test_explicit_recordings_suite_fails_when_missing(tmp_path: Path):
     rows = run_plan(args, repo, _ok("should not run"))
     assert rows[0].passed is False
     assert "not present" in rows[0].metric
-    assert main(["--suite", "recordings"], runner=_ok("nope")) == 1
+    assert main(
+        ["--suite", "recordings", "--recordings-dir", str(tmp_path / "absent")],
+        runner=_ok("nope"),
+    ) == 1
