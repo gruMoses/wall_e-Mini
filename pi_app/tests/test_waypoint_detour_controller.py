@@ -510,3 +510,21 @@ def test_detour_is_never_allowed_outside_waypoint_nav(mode):
     rig.ctrl._mode = mode
     assert rig.ctrl._detour_allowed() is False
     assert mode in controller_mod._DETOUR_FORBIDDEN_SEGMENTS
+
+
+def test_stop_tier_goat_blocks_detour_to_neutral():
+    rig, cells, heights = _engaged_rig()
+    goat = SimpleNamespace(label_name="sheep", z_m=2.0, depth_status="ok")
+    rig.ctrl.set_stop_tier_detections([goat])
+    rig.feed(cells, heights)
+    cmd, _ev, _t = rig.tick()
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert rig.ctrl._detour_status["detour_state"] == "STOP_BLOCKED"
+
+    # Unranged stop-tier animal also blocks (treated as 0 m).
+    unranged = SimpleNamespace(label_name="sheep", z_m=None, depth_status="invalid")
+    rig.ctrl.set_stop_tier_detections([unranged])
+    rig.feed(cells, heights)
+    cmd2, _ev2, _t2 = rig.tick()
+    assert (cmd2.left_byte, cmd2.right_byte) == (N, N)
+    assert rig.ctrl._detour_status["detour_state"] == "STOP_BLOCKED"

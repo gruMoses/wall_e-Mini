@@ -3611,7 +3611,7 @@ class Controller:
         return bev
 
     def _detour_living_ranges(self, bev: dict) -> list:
-        """BEV living ranges plus every person detection. Unranged = 0 m (stop)."""
+        """BEV living ranges plus person & stop-tier animal detections. Unranged = 0 m (stop)."""
         ranges = list(bev.get("living_ranges_m") or ())
         for det in self._person_detections or ():
             try:
@@ -3622,6 +3622,13 @@ class Controller:
                 continue
             ok = getattr(det, "depth_status", "ok") == "ok" and math.isfinite(z) and z > 0.0
             ranges.append(math.hypot(x if math.isfinite(x) else 0.0, z) if ok else 0.0)
+        for sdet in self._stop_tier_dets or ():
+            rng = getattr(sdet, "range_m", None)
+            try:
+                rf = float(rng) if rng is not None else float("nan")
+            except (TypeError, ValueError):
+                rf = float("nan")
+            ranges.append(rf if (math.isfinite(rf) and rf > 0.0) else 0.0)
         return ranges
 
     def _detour_note_motion(self, mono_now: float, heading_deg: Optional[float]) -> None:
