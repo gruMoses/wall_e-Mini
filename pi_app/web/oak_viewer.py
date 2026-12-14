@@ -3763,6 +3763,184 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
 # Background server thread
 # ---------------------------------------------------------------------------
 
+def bridge_depth_wanted(controller) -> bool:
+    """True while a BRIDGE_CROSS leg is current. Same test as the controller's
+    ``_refresh_bridge_verdict``; outside a bridge it costs one attribute read."""
+    if controller is None:
+        return False
+    if getattr(controller, "_mode", None) == BRIDGE_CROSS:
+        return True
+    seg_type = getattr(controller, "_route_segment_type", None)
+    if not callable(seg_type):
+        return False
+    try:
+        return seg_type() == BRIDGE_CROSS
+    except Exception:
+        return False
+
+
+# Beyond this the filtered attitude is not trusted for the deck geometry.
+_BRIDGE_POSE_MAX_TILT_DEG = 45.0
+
+
+def bridge_pose_from_imu(imu_status):
+    """CameraPose from the filtered IMU roll/pitch (complementary filter).
+
+    Never the raw accelerometer: while the robot moves, lateral acceleration
+    reads as false roll. The OAK IMU is in the camera frame (X right, Y down,
+    Z forward) with ``roll = atan2(ax, -ay)`` and ``pitch = atan2(az, -ay)``
+    (pitch positive = nose up), so down = normalize(-tan roll, 1, -tan pitch).
+    No IMU, a stale one, or a non-finite or extreme angle: the level pose.
+    """
+    from pi_app.control.bridge_support import CameraPose, SupportMapConfig, level_pose
+
+    cfg = SupportMapConfig()
+    fallback = level_pose(cfg)
+    if not isinstance(imu_status, dict):
+        return fallback
+    if not imu_status.get("is_available") or imu_status.get("heading_stale"):
+        return fallback
+    try:
+        roll = float(imu_status.get("roll_deg"))
+        pitch = float(imu_status.get("pitch_deg"))
+    except (TypeError, ValueError):
+        return fallback
+    if not (math.isfinite(roll) and math.isfinite(pitch)):
+        return fallback
+    if abs(roll) > _BRIDGE_POSE_MAX_TILT_DEG or abs(pitch) > _BRIDGE_POSE_MAX_TILT_DEG:
+        return fallback
+    dx = -math.tan(math.radians(roll))
+    dz = -math.tan(math.radians(pitch))
+    n = math.sqrt(dx * dx + 1.0 + dz * dz)
+    down = (dx / n, 1.0 / n, dz / n)
+    tilt = math.degrees(math.acos(max(-1.0, min(1.0, down[1]))))
+    return CameraPose(
+        height_m=float(cfg.camera_height_m),
+        down_cam=down,
+        source="imu_filtered",
+        tilt_deg=float(tilt),
+    )
+
+
+class BridgeDepthFeeder:
+    """Forwards live OAK depth to ``controller.set_bridge_depth`` on a bridge leg.
+
+    Each frame keeps its own receive timestamp, so a stalled camera ages out
+    on the controller's ``bridge_depth_max_age_s`` and the leg fails closed.
+    A frame already sent is not sent again. Nothing is sent outside
+    BRIDGE_CROSS. ``pose`` is passed only if ``set_bridge_depth`` takes it.
+    """
+
+    def __init__(self, controller, oak_reader, period_s: float = 1.0 / 15.0) -> None:
+        self._controller = controller
+        self._oak_reader = oak_reader
+        self._period_s = float(period_s)
+        self._last_sent_ts: float | None = None
+        self._intrinsics: dict[tuple[int, int], tuple | None] = {}
+        self._accepts_pose = False
+        setter = getattr(controller, "set_bridge_depth", None)
+        if callable(setter):
+            try:
+                self._accepts_pose = "pose" in inspect.signature(setter).parameters
+            except (TypeError, ValueError):
+                self._accepts_pose = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_err_log = 0.0
+
+    def _intrinsics_for(self, shape: tuple[int, int]):
+        if shape in self._intrinsics:
+            return self._intrinsics[shape]
+        from pi_app.control.bridge_support import (
+            OAK_D_LITE_DEPTH_SHAPE, OAK_D_LITE_INTRINSICS,
+        )
+        h, w = shape
+        intr = None
+        try:
+            vals = tuple(float(v) for v in self._oak_reader.get_intrinsics(w, h))
+            if (len(vals) == 4 and all(math.isfinite(v) for v in vals)
+                    and vals[0] > 0.0 and vals[1] > 0.0):
+                intr = vals
+        except Exception:
+            intr = None
+        if intr is None:
+            if tuple(shape) == tuple(OAK_D_LITE_DEPTH_SHAPE):
+                intr = tuple(OAK_D_LITE_INTRINSICS)
+            else:
+                # The fixed table is for 640x400 only; a wrong scale would
+                # misplace the deck. No frame is sent: the leg fails closed.
+                logger.warning("Bridge depth: no intrinsics for %dx%d; frames skipped", w, h)
+        self._intrinsics[shape] = intr
+        return intr
+
+    def poll_once(self, now: float | None = None) -> bool:
+        """Send the newest frame if a bridge leg is current. True when sent."""
+        controller = self._controller
+        if not bridge_depth_wanted(controller):
+            self._last_sent_ts = None
+            return False
+        try:
+            frame, ts = self._oak_reader.get_latest_depth_frame_with_ts()
+        except Exception:
+            return False
+        if frame is None or getattr(frame, "ndim", 0) != 2 or getattr(frame, "size", 0) == 0:
+            return False
+        try:
+            ts = float(ts)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(ts) or ts <= 0.0:
+            return False
+        if self._last_sent_ts is not None and ts <= self._last_sent_ts:
+            return False
+        now = time.monotonic() if now is None else float(now)
+        try:
+            max_age = float(getattr(controller, "bridge_depth_max_age_s", 0.5))
+        except (TypeError, ValueError):
+            max_age = 0.5
+        age = now - ts
+        if age < 0.0 or age > max_age:
+            return False
+        intr = self._intrinsics_for((int(frame.shape[0]), int(frame.shape[1])))
+        if intr is None:
+            return False
+        kwargs = {"timestamp_s": ts}
+        if self._accepts_pose:
+            imu_status = None
+            get_imu = getattr(controller, "get_imu_status", None)
+            if callable(get_imu):
+                try:
+                    imu_status = get_imu()
+                except Exception:
+                    imu_status = None
+            kwargs["pose"] = bridge_pose_from_imu(imu_status)
+        controller.set_bridge_depth(frame, intr, **kwargs)
+        self._last_sent_ts = ts
+        return True
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._period_s):
+            try:
+                self.poll_once()
+            except Exception:
+                t = time.monotonic()
+                if t - self._last_err_log >= 10.0:
+                    self._last_err_log = t
+                    logger.exception("Bridge depth feed failed; the deck leg fails closed")
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        if not self._accepts_pose:
+            logger.info("Bridge depth feed: set_bridge_depth takes no pose; "
+                        "the analyzer uses its level pose")
+        self._thread = threading.Thread(target=self._loop, name="BridgeDepthFeed", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
 class OakWebViewer:
     """Runs the Flask web viewer on a daemon thread."""
 
@@ -3778,8 +3956,16 @@ class OakWebViewer:
         self._imu_reader = imu_reader
         self._thread: threading.Thread | None = None
         self._teleop_session = None  # set in _run once the Flask app exists
+        self._bridge_feeder: BridgeDepthFeeder | None = None
 
     def start(self) -> None:
+        if (callable(getattr(self._controller, "set_bridge_depth", None))
+                and callable(getattr(self._oak_reader, "get_latest_depth_frame_with_ts", None))):
+            try:
+                self._bridge_feeder = BridgeDepthFeeder(self._controller, self._oak_reader)
+                self._bridge_feeder.start()
+            except Exception:
+                logger.exception("Bridge depth feed failed to start — deck legs fail closed")
         if Flask is None:
             logger.warning("Flask not installed — web viewer disabled")
             return
