@@ -363,6 +363,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <a href="/reports" class="nav-link">Reports</a>
     <a href="/record" class="nav-link">Record</a>
     <a href="/teach" class="nav-link">Teach</a>
+    <a href="/routes" class="nav-link">Routes</a>
     <span id="rec-badge" class="rec-badge rec-idle">IDLE</span>
   </div>
 </header>
@@ -3418,7 +3419,10 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
             app,
             recorder=teach_rec,
             sample_provider=_teach_sample_provider,
+            routes_dir=Path(__file__).resolve().parents[2] / "data" / "routes",
         )
+        from pi_app.web.route_mission_ui import register_route_mission_ui_routes
+        register_route_mission_ui_routes(app)
     except Exception:
         logger.exception("Route teach recorder failed to load — skipping")
 

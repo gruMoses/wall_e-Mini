@@ -149,6 +149,9 @@ class GatePassConfig:
     # BOTH the rows above and below it by rail_contrast, cross rail_min_cover of
     # the lane width between obstacle_min_height_m and obstacle_max_height_m.
     # No RGB: depth-only, unchanged. It can only remove an OPEN, never add one.
+    # Thin welded wire (sheep/goat panels) is a separate check,
+    # detect_cross_gap_mesh: the same one-way OPEN -> CLOSED veto when a
+    # periodic 1 px grid spans the lane. Wires under ~2 cm never become bars.
     rail_check_enabled: bool = True
     rail_min_count: int = 2
     # 0.60 / 0.60: on the 2026-12-12/13 frames every closed gate read OPEN by
@@ -1124,6 +1127,318 @@ def _rail_count(
     return count
 
 
+# Welded-wire / sheep-panel mesh. A bar under ~2 cm is not a rail (the 1 px
+# wire is rejected on purpose in _rail_scale). A shut panel is still a stack
+# of those wires on a regular pitch, horizontal and, when the verticals are
+# in the picture, vertical. Contrast, thinness and the pitch have to agree;
+# grass, a horizon and a tree canopy do not.
+_MESH_CONTRAST = 12.0
+_MESH_BLOCK_PX = 16
+_MESH_BLOCK_COVER = 0.34  # 2-of-5 broken strokes still fill a block
+_MESH_MIN_SCORE = 0.55
+_MESH_MIN_REACH = 0.62
+_MESH_MIN_LINES = 4
+_MESH_MIN_PITCH = 6
+_MESH_MAX_PITCH = 52
+
+
+def _lane_gray_bands(
+    bev: "BevGrid",
+    cfg: GatePassConfig,
+    gate_z_m: float,
+    x_left_m: float,
+    x_right_m: float,
+    far_plane: bool,
+) -> Optional[list[np.ndarray]]:
+    """Gray crops of the lane x the gate height band, one per depth plane.
+
+    Each crop is the band plus 2 rows of margin (the thin-line test looks
+    one pixel up and down). None when the rail check is off, there is no
+    RGB, or the lane is out of view. Same lane inset and height limits as
+    detect_cross_gap_rails.
+    """
+    rgb = bev.rgb_aligned
+    if (
+        not cfg.rail_check_enabled
+        or rgb is None
+        or bev.intrinsics is None
+        or bev.image_shape is None
+        or not (_finite(gate_z_m) and _finite(x_left_m) and _finite(x_right_m))
+        or float(gate_z_m) <= 0.0
+        or float(x_right_m) <= float(x_left_m)
+    ):
+        return None
+    fx, fy, cx, cy = (float(v) for v in bev.intrinsics[:4])
+    dh, dw = int(bev.image_shape[0]), int(bev.image_shape[1])
+    gz = float(gate_z_m)
+    d, f, r = _level_axes(bev.pose)
+    inset = cfg.rail_lane_inset_frac * (float(x_right_m) - float(x_left_m))
+    xs = (float(x_left_m) + inset, float(x_right_m) - inset)
+    hs = (cfg.obstacle_min_height_m, cfg.obstacle_max_height_m)
+
+    def project(x: float, h: float, z: float) -> Optional[tuple[float, float]]:
+        p = (x - cfg.camera_x_offset_m) * r + (bev.pose.height_m - h) * d + z * f
+        if p[2] <= 0.05:
+            return None
+        return cx + fx * float(p[0]) / float(p[2]), cy + fy * float(p[1]) / float(p[2])
+
+    def row_band(z_gate: float) -> Optional[tuple[float, float]]:
+        near_m = min(cfg.rail_near_m, 0.15 * z_gate)
+        vv: list[float] = []
+        for z in (max(cfg.z_min_m, z_gate - near_m), z_gate + 0.3):
+            for x in xs:
+                for hgt in hs:
+                    uv = project(x, hgt, z)
+                    if uv is None:
+                        return None
+                    vv.append(uv[1])
+        return min(vv), max(vv)
+
+    us: list[float] = []
+    for x in xs:
+        for hgt in hs:
+            uv = project(x, hgt, gz)
+            if uv is None:
+                return None
+            us.append(uv[0])
+    planes = sorted({gz, max(gz, cfg.gate_z_max_m)}) if far_plane else [gz]
+    bands = [row_band(z) for z in planes]
+    if any(b is None for b in bands):
+        return None
+    pad = 2
+    u0 = max(0, int(math.ceil(min(us))))
+    u1 = min(dw, int(math.floor(max(us))) + 1)
+    if u1 - u0 < 32:
+        return None
+    ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
+    sx = cw / float(dw)
+    sy = ch / float(dh)
+    out: list[np.ndarray] = []
+    for b_lo, b_hi in bands:
+        v0 = max(pad, int(math.floor(b_lo)))
+        v1 = min(dh - pad, int(math.ceil(b_hi)) + 1)
+        if v1 - v0 < 8:
+            continue
+        rows = np.arange(v0 - pad, v1 + pad)
+        cols = np.arange(u0, u1)
+        if (ch, cw) != (dh, dw):
+            rows = np.clip(np.round(rows * sy).astype(np.intp), 0, ch - 1)
+            cols = np.clip(np.round(cols * sx).astype(np.intp), 0, cw - 1)
+            sub = rgb[np.ix_(rows, cols)]
+        else:
+            sub = rgb[v0 - pad:v1 + pad, u0:u1]
+        g = sub[:, :, :3].astype(np.float32)
+        g = (g[..., 0] + g[..., 1] + g[..., 2]) * np.float32(1.0 / 3.0)
+        out.append(g)
+    return out or None
+
+
+def _hit_pair(g: np.ndarray, contrast: float) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """1 px dark ridges and 1 px bright ridges. Rows are g's rows minus the edge."""
+    if g.shape[0] < 8 or g.shape[1] < 32:
+        return None
+    mid = g[1:-1]
+    up = g[:-2]
+    dn = g[2:]
+    valid = np.isfinite(mid) & np.isfinite(up) & np.isfinite(dn)
+    dark = np.minimum(up - mid, dn - mid)
+    bright = np.minimum(mid - up, mid - dn)
+    return valid & (dark >= np.float32(contrast)), valid & (bright >= np.float32(contrast))
+
+
+def _block_fraction(hit: np.ndarray) -> Optional[np.ndarray]:
+    """Fraction of each 16 px block that is a ridge pixel. Shape (rows, blocks)."""
+    w = int(hit.shape[1])
+    block = _MESH_BLOCK_PX
+    edges = np.arange(0, w + block, block, dtype=np.intp)
+    edges[-1] = w
+    if edges.size >= 3 and int(edges[-1] - edges[-2]) < block // 2:
+        edges = np.delete(edges, -2)
+    widths = np.diff(edges).astype(np.float32)
+    if int(widths.size) < 4:
+        return None
+    counts = np.add.reduceat(hit.astype(np.float32), edges[:-1], axis=1)
+    return counts / widths
+
+
+def _peaks_by_block(frac: np.ndarray) -> list[list[int]]:
+    """Thin ridge rows in each block. A several-pixel bar is not a ridge."""
+    n_rows, n_blocks = frac.shape
+    by: list[list[int]] = [[] for _ in range(n_blocks)]
+    if n_rows < 5:
+        return by
+    core = frac[1:-1]
+    is_peak = (core >= np.float32(_MESH_BLOCK_COVER)) & (core >= frac[:-2]) & (core >= frac[2:])
+    rows, blocks = np.nonzero(is_peak)
+    scored: list[list[tuple[float, int]]] = [[] for _ in range(n_blocks)]
+    for r, b in zip(rows.tolist(), blocks.tolist()):
+        rr = int(r) + 1
+        if rr < 2 or rr + 2 >= n_rows:
+            continue
+        s = float(frac[rr, b])
+        if float(frac[rr - 2, b]) > 0.50 * s or float(frac[rr + 2, b]) > 0.50 * s:
+            continue
+        scored[b].append((s, rr))
+    for b in range(n_blocks):
+        scored[b].sort(reverse=True)
+        by[b] = [rr for _s, rr in scored[b][:12]]
+    return by
+
+
+def _lattice_count(peaks: list[int]) -> int:
+    """How many peaks sit on one pitch in [_MESH_MIN_PITCH, _MESH_MAX_PITCH]."""
+    if len(peaks) < _MESH_MIN_LINES:
+        return 0
+    p = np.asarray(peaks, dtype=np.int32)
+    gaps = np.diff(p)
+    cands = gaps[(gaps >= _MESH_MIN_PITCH) & (gaps <= _MESH_MAX_PITCH)]
+    if cands.size == 0:
+        return 0
+    best = 0
+    for period in np.unique(cands):
+        period_f = float(period)
+        tol = max(2.0, 0.15 * period_f)
+        origin = int(p[0])
+        k = np.rint((p - origin) / period_f)
+        err = np.abs((p - origin) - k * period_f)
+        on = err <= tol
+        n = len(set(int(v) for v in k[on]))
+        if n > best:
+            best = n
+    return best
+
+
+def _wire_rows(frac: np.ndarray, max_slope: float) -> list[int]:
+    """Center-row of each straight thin wire that spans the lane.
+
+    A wire may lean by max_slope (image rows per pixel). The blocks it
+    crosses have to lie on that line, so a clump of leaves does not chain
+    into a wire and a shut panel seen at a roll still does.
+    """
+    by = _peaks_by_block(frac)
+    n_blocks = len(by)
+    if n_blocks < 4:
+        return []
+    step = max(2.0, float(max_slope) * _MESH_BLOCK_PX + 1.0)
+    need = max(4, int(math.ceil(_MESH_MIN_REACH * n_blocks)))
+    found: list[tuple[float, int]] = []
+    start_limit = max(1, int(n_blocks * 0.45))
+    for b0 in range(start_limit):
+        for r0 in by[b0]:
+            picked_b = [b0]
+            picked_r = [float(r0)]
+            for b in range(b0 + 1, n_blocks):
+                choices = by[b]
+                if not choices:
+                    continue
+                # Predict from the line so far. A wide search jumps onto the
+                # next wire once a block misses; the window stays a few pixels.
+                last_b = picked_b[-1]
+                skipped = b - last_b
+                if len(picked_b) >= 2:
+                    slope_est = (picked_r[-1] - picked_r[0]) / (picked_b[-1] - picked_b[0])
+                    slope_est = float(max(-step, min(step, slope_est)))
+                else:
+                    slope_est = 0.0
+                pred = picked_r[-1] + slope_est * skipped
+                window = 2.5 + 1.5 * (skipped - 1)
+                best = None
+                best_d = window
+                for r in choices:
+                    d = abs(float(r) - pred)
+                    if d <= best_d:
+                        best_d = d
+                        best = float(r)
+                if best is None:
+                    continue
+                picked_b.append(b)
+                picked_r.append(best)
+            if len(picked_b) < need:
+                continue
+            if picked_b[-1] - picked_b[0] < need - 1:
+                continue
+            bb = np.asarray(picked_b, dtype=np.float64)
+            rr = np.asarray(picked_r, dtype=np.float64)
+            slope, intercept = np.polyfit(bb, rr, 1)
+            if abs(float(slope)) > step:
+                continue
+            if float(np.max(np.abs(rr - (slope * bb + intercept)))) > 2.5:
+                continue
+            mid_b = 0.5 * float(n_blocks - 1)
+            found.append((float(slope * mid_b + intercept), len(picked_b)))
+    if not found:
+        return []
+    found.sort()
+    rows: list[int] = []
+    for row, _n in found:
+        ir = int(round(row))
+        if rows and ir - rows[-1] < 4:
+            continue
+        rows.append(ir)
+    return rows
+
+
+def _axis_lines(g: np.ndarray, max_slope: float) -> int:
+    """Periodic thin lines across g (horizontal). 0 when there is no grid."""
+    pair = _hit_pair(g, _MESH_CONTRAST)
+    if pair is None:
+        return 0
+    best = 0
+    for hit in pair:
+        frac = _block_fraction(hit)
+        if frac is None:
+            continue
+        best = max(best, _lattice_count(_wire_rows(frac, max_slope)))
+        if best >= _MESH_MIN_LINES:
+            return best
+    return best
+
+
+def _band_is_mesh(g: np.ndarray, max_slope: float) -> bool:
+    """True when this gray band holds a periodic thin-wire grid.
+
+    Four or more evenly spaced horizontal wires are a sheep panel (the
+    verticals in that panel are a pixel wide and often only the frame).
+    Three horizontals still count when the vertical wires repeat too.
+    """
+    h_n = _axis_lines(g, max_slope)
+    if h_n >= _MESH_MIN_LINES:
+        return True
+    if h_n < 3:
+        return False
+    v_n = _axis_lines(np.ascontiguousarray(g.T), max_slope)
+    return v_n >= 3
+
+
+def detect_cross_gap_mesh(
+    bev: "BevGrid",
+    cfg: GatePassConfig,
+    gate_z_m: float,
+    x_left_m: float,
+    x_right_m: float,
+    far_plane: bool = True,
+) -> Optional[bool]:
+    """True when a thin welded-wire grid spans this lane in RGB.
+
+    Sheep and goat panels are 1 px wires on a regular pitch. Stereo drops
+    them, and detect_cross_gap_rails ignores a bar under ~2 cm, so a shut
+    panel reads OPEN. This is the veto for that panel.
+
+    None when there is no RGB, the rail check is off, or the lane is out of
+    view: the caller leaves the depth verdict unchanged. The caller may use
+    True only to turn OPEN into CLOSED (mesh_across_gap). It is not evidence
+    that a lane is open.
+    """
+    bands = _lane_gray_bands(bev, cfg, gate_z_m, x_left_m, x_right_m, far_plane)
+    if not bands:
+        return None
+    slope = float(cfg.rail_max_slope)
+    for g in bands:
+        if _band_is_mesh(g, slope):
+            return True
+    return False
+
+
 def _fit_local_ground_pose(
     depth_u16: np.ndarray,
     valid: np.ndarray,
@@ -1604,6 +1919,18 @@ def analyze_gate_bev(
     if not (_finite(x_l) and _finite(x_r) and _finite(z)) or z < cfg.z_min_m:
         return replace(analysis, rail_count=None)
     rails = detect_cross_gap_rails(bev, cfg, z, x_l, x_r, far_plane=False)
+    # COMMIT keeps the frozen lane. A wire grid there is the same one-way
+    # veto as in survey: OPEN becomes CLOSED, and the rail window trips.
+    # PARTIAL / CLOSED / UNKNOWN are not rewritten.
+    mesh = detect_cross_gap_mesh(bev, cfg, z, x_l, x_r, far_plane=False)
+    if mesh and analysis.status is GateVerdict.OPEN:
+        count = int(cfg.rail_min_count) if rails is None else max(int(rails), int(cfg.rail_min_count))
+        return replace(
+            analysis,
+            status=GateVerdict.CLOSED,
+            blocked_reason="mesh_across_gap",
+            rail_count=count,
+        )
     return replace(analysis, rail_count=rails)
 
 
@@ -1824,9 +2151,21 @@ def _analyze_gate_bev_core(
             # rail_lane).
             rails = None if committing else detect_cross_gap_rails(bev, cfg, gate_z_m, x_l, x_r)
             railed = rails is not None and rails >= int(cfg.rail_min_count)
+            # Welded wire is thinner than a rail. Only an OPEN candidate can
+            # become CLOSED, and only when RGB was actually checked (rails is
+            # a count, including 0). None means no RGB or out of view.
+            meshed = False
+            if not railed and not committing and rails is not None:
+                meshed = detect_cross_gap_mesh(bev, cfg, gate_z_m, x_l, x_r) is True
+            if railed:
+                verdict, why = GateVerdict.CLOSED, "rails_across_gap"
+            elif meshed:
+                verdict, why = GateVerdict.CLOSED, "mesh_across_gap"
+            else:
+                verdict, why = GateVerdict.OPEN, "ok"
             return GateAnalysis(
-                status=GateVerdict.CLOSED if railed else GateVerdict.OPEN,
-                blocked_reason="rails_across_gap" if railed else "ok",
+                status=verdict,
+                blocked_reason=why,
                 gate_z_m=gate_z_m,
                 barrier_score=barrier_score,
                 barrier_x_min_m=barrier_x_min,
@@ -2073,6 +2412,7 @@ REFUSAL_TEXT = {
 GAP_REASON_TEXT = {
     "closed": "gate closed",
     "rails_across_gap": "rails across the gap",
+    "mesh_across_gap": "welded wire across the gap",
     "too_narrow": "too narrow",
     "unknown_hole": "depth hole in the lane",
     "bearing": "opening too far to the side",
@@ -2132,6 +2472,7 @@ EXIT_REASON_TEXT = {
     "survey_no_rgb": "no RGB frame for the rail check in the survey",
     "survey_not_same_gate": "the surveyed opening is not the gate seen closed",
     "rails_across_gap": "rails across the gap (RGB)",
+    "mesh_across_gap": "welded wire across the gap (RGB)",
     "bearing_too_large": "opening too far to the side to aim",
     "margin_too_small": "opening too narrow for the aim and heading budget",
     "commit_too_long": "commit distance over the cap",
@@ -2252,11 +2593,15 @@ def evaluate_survey(
     if span + 1e-9 < cfg.survey_min_span_s:
         return None, "survey_too_few_frames", f"frames span {span:.2f} s, need {cfg.survey_min_span_s:.2f} s"
     rail_min = int(cfg.rail_min_count)
-    railed = sum(
-        1 for f in frames
-        if f.reason == "rails_across_gap" or (f.rail_count is not None and f.rail_count >= rail_min)
-    )
+    railed_frames = [
+        f for f in frames
+        if f.reason in ("rails_across_gap", "mesh_across_gap")
+        or (f.rail_count is not None and f.rail_count >= rail_min)
+    ]
+    railed = len(railed_frames)
     if railed >= int(cfg.survey_rail_veto_frames):
+        if railed_frames and all(f.reason == "mesh_across_gap" for f in railed_frames):
+            return None, "mesh_across_gap", f"welded wire across the gap in {railed} of {n} frames"
         return None, "rails_across_gap", f"rails across the gap in {railed} of {n} frames"
     opens = [
         f for f in frames
