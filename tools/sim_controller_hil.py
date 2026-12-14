@@ -12,6 +12,7 @@ sub-controller) against a simulated plant and simulated hardware:
 * the real ``TeleopSession`` (100 ms heartbeats, injected stalls)
 * the real ``RouteMission``, ``WaypointNavController`` and
   ``GatePassController`` (Survey -> Aim -> Commit)
+* the real indoor, lock-run and bridge legs (Garage -> Barn, eight legs)
 
     python3 tools/sim_controller_hil.py --suite
 
@@ -31,12 +32,18 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Optional, Sequence
 
+import numpy as np
+
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
 from config import config as APP_CFG  # noqa: E402
 from pi_app.app.phone_override import fresh_override_bytes  # noqa: E402
+from pi_app.control.bridge_support import (  # noqa: E402
+    OAK_D_LITE_DEPTH_SHAPE,
+    OAK_D_LITE_INTRINSICS,
+)
 from pi_app.control.controller import Controller, RCInputs  # noqa: E402
 from pi_app.control.gate_pass import (  # noqa: E402
     GatePassState,
@@ -305,6 +312,9 @@ class Hil:
         self.person_dets: list = []
         self.person_triggered = False
         self.history: list[dict] = []
+        self.bridge_hole = False
+        self.force_bridge_depth = False
+        self._deck_cache: dict = {}
 
     def close(self) -> None:
         self._patch.__exit__(None, None, None)
@@ -439,6 +449,12 @@ class Hil:
             "gate_exit": telem.get("gate_pass_exit_reason") or gate.get("exit_reason"),
             "slew_bypassed": telem.get("slew_bypassed"),
             "seen_closed": bool(gate.get("seen_closed")),
+            "segment": route.get("segment_id"),
+            "segment_type": route.get("segment_type"),
+            "awaiting": bool(route.get("awaiting_operator_go")),
+            "completed": list(route.get("completed_segments") or []),
+            "bridge_verdict": telem.get("bridge_verdict"),
+            "displacement_lock_enabled": telem.get("displacement_lock_enabled"),
         })
         return cmd, events, telem
 
@@ -497,7 +513,7 @@ class Hil:
             corridor_rejected=False,
             corridor_valid_pct=80.0,
             stop_det=self.person_dets[0] if self.person_triggered and self.person_dets else None,
-            autonomous=self.ctrl._mode in ("WAYPOINT_NAV", "GATE_PASS", "FOLLOW_ME"),
+            autonomous=self.ctrl._is_autonomous_mode(),
             forward_neutral=False,
         )
         self.ctrl.set_person_stop_hold_active(bool(active))
@@ -544,6 +560,9 @@ class Hil:
             self.ctrl.set_stop_tier_detections([])
             corridor = _corridor(self.plant, boxes)
         self.ctrl.set_obstacle_data(corridor, 0.02)
+        # Indoor and lock-run legs fail closed without a fresh overhead reading.
+        self.ctrl.set_route_bev(3.0, 6.0, 2.5, stamp_mono_s=self.clock.monotonic())
+        self._feed_bridge_depth()
 
     def _integrate(self, cmd, dt: float) -> None:
         self.plant.slew_l = int(cmd.left_byte)
@@ -577,10 +596,35 @@ class Hil:
         dz = rear_z - self.scene.gate_z
         return dx * forward_x + dz * forward_z
 
-    def route(self, segments: list, name: str = "hil") -> None:
-        ok, reason = self.ctrl.start_route_mission({"version": 2, "name": name, "segments": segments})
+    def route(self, segments: list, name: str = "hil", *, charger_lead_unplugged_confirmed: bool = False) -> None:
+        ok, reason = self.ctrl.start_route_mission(
+            {"version": 2, "name": name, "segments": segments},
+            charger_lead_unplugged_confirmed=charger_lead_unplugged_confirmed,
+        )
         if not ok:
             raise AssertionError(f"start_route_mission refused: {reason}")
+
+    def _on_bridge(self) -> bool:
+        if self.force_bridge_depth or self.ctrl._mode == "BRIDGE_CROSS":
+            return True
+        if self.history and self.history[-1].get("segment_type") == "BRIDGE_CROSS":
+            return True
+        return False
+
+    def _feed_bridge_depth(self) -> None:
+        if not self._on_bridge():
+            self.ctrl.set_bridge_depth(None)
+            return
+        self.ctrl.set_bridge_depth(self._deck_depth(self.bridge_hole), OAK_D_LITE_INTRINSICS, dx=0.0)
+
+    def _deck_depth(self, hole: bool) -> np.ndarray:
+        key = "hole" if hole else "flat"
+        cached = self._deck_cache.get(key)
+        if cached is not None:
+            return cached
+        depth = _render_deck(hole=hole)
+        self._deck_cache[key] = depth
+        return depth
 
     def last(self) -> dict:
         if not self.history:
@@ -644,6 +688,90 @@ def _gate_seg(seg_id: str = "red_gate", z: float = GATE_Z, x: float = GATE_X) ->
 def _require(cond: bool, message: str) -> None:
     if not cond:
         raise AssertionError(message)
+
+
+def _render_deck(*, hole: bool) -> np.ndarray:
+    """Level deck in the OAK-D Lite depth frame. A hole is a missing plank."""
+    fx, fy, cx, cy = OAK_D_LITE_INTRINSICS
+    height, width = OAK_D_LITE_DEPTH_SHAPE
+    cam_h = 0.489
+    u = np.arange(width, dtype=np.float64)
+    v = np.arange(height, dtype=np.float64)
+    xn = (u - cx) / fx
+    yn = ((v - cy) / fy)[:, np.newaxis]
+    xn = xn[np.newaxis, :]
+    looking = yn > 0.02
+    t = np.full((height, width), np.inf, dtype=np.float64)
+    t_deck = cam_h / yn
+    x = t_deck * xn
+    z = t_deck
+    on = looking & (x >= -3.0) & (x <= 3.0) & (z >= 0.0) & (z <= 8.0)
+    if hole:
+        on = on & ~((x >= -0.70) & (x <= 0.70) & (z >= 1.95) & (z <= 2.40))
+    t = np.where(on, t_deck, t)
+    if hole:
+        pit = looking & (x >= -0.70) & (x <= 0.70) & (z >= 1.95) & (z <= 2.40)
+        t_low = (cam_h - (-0.50)) / yn
+        t = np.where(pit, t_low, t)
+    mm = np.zeros((height, width), dtype=np.uint16)
+    ok = np.isfinite(t) & (t >= 0.35) & (t <= 6.4)
+    mm[ok] = np.rint(t[ok] * 1000.0).astype(np.uint16)
+    return mm
+
+
+def _indoor_seg(seg_id: str, kind: str, distance_m: float, heading_deg: float = 0.0) -> dict:
+    return {
+        "id": seg_id,
+        "type": kind,
+        "distance_m": distance_m,
+        "heading_deg": heading_deg,
+    }
+
+
+def _bridge_seg(seg_id: str = "bridge", distance_m: float = 1.5) -> dict:
+    return {
+        "id": seg_id,
+        "type": "BRIDGE_CROSS",
+        "distance_m": distance_m,
+        "detour_allowed": False,
+        "allow_in_place_pivot": False,
+    }
+
+
+def _garage_to_barn_segments() -> list:
+    """Eight legs: garage, lock, yard, red gate, pasture, bridge, wire gate, barn."""
+    return [
+        _indoor_seg("garage", "EXIT_INDOOR", 0.8),
+        {"id": "outdoor", "type": "LOCK_RUN", "displacement_lock_enabled": False},
+        _drive_seg("yard", 5.0, arrival=0.8, speed=36),
+        _gate_seg("red_gate", 7.4, GATE_X),
+        # Past the red gate the robot sits a little right of the centreline and
+        # a few degrees off +Z. The pasture point stays on that heading so the
+        # leg does not pivot, and the barn plan uses the same heading.
+        _drive_xy("pasture", 1.6, 22.0, arrival=1.0, speed=36),
+        _bridge_seg("bridge", 1.5),
+        _wire_gate_seg("wire_gate"),
+        _indoor_seg("barn", "ENTER_INDOOR", 0.8, heading_deg=5.0),
+    ]
+
+
+def _drive_xy(seg_id: str, x: float, z: float, *, arrival: Optional[float] = None, speed: Optional[int] = None) -> dict:
+    lat, lon = _ll(x, z)
+    return {
+        "id": seg_id,
+        "type": "DRIVE_RTK",
+        "waypoints": [{"lat": lat, "lon": lon, "name": seg_id}],
+        "arrive_heading_deg": None,
+        "max_speed_byte": speed,
+        "arrival_radius_m": arrival,
+    }
+
+
+def _wire_gate_seg(seg_id: str) -> dict:
+    seg = _gate_seg(seg_id, 20.0, GATE_X)
+    seg["start_mode"] = "operator"
+    seg["gate_kind"] = "wire"
+    return seg
 
 
 # --------------------------------------------------------------------------
@@ -1097,6 +1225,130 @@ def rtk_fix_dropout_cog() -> str:
     return "COG lock on fix 4; quality 5 and dropout hold (126, 126); lock stays"
 
 
+def _running_manual_hops(hil: Hil) -> int:
+    return sum(
+        1 for row in hil.history
+        if row["route_state"] == RouteMissionState.RUNNING.value and row["mode"] == "MANUAL"
+    )
+
+
+def garage_to_barn_eight_legs() -> str:
+    """All eight Garage -> Barn legs through Controller.process(). No MANUAL hop."""
+    with Hil(aligner=True) as hil:
+        hil.attach_gate(gate_z=7.4, gate_x=GATE_X, closed=False, seed=2)
+        hil._ensure_closed_rails()
+        hil.arm_rc()
+        hil.settle(0.7)
+        hil.route(
+            _garage_to_barn_segments(),
+            name="garage_to_barn",
+            charger_lead_unplugged_confirmed=True,
+        )
+        wire_go = False
+        wire_world = False
+        moved = False
+        lock_displacement = False
+        for _ in range(int(160.0 / DT)):
+            hil.tick()
+            row = hil.last()
+            moved = moved or (row["left"] > N + DEADBAND and row["right"] > N + DEADBAND)
+            if row["displacement_lock_enabled"] is True:
+                lock_displacement = True
+            if row["segment"] == "red_gate" and row["seen_closed"]:
+                hil.drop_rails()
+            if row["segment"] == "wire_gate" and row["awaiting"] and not wire_world:
+                # The working red-gate survey sat about 3.2 m short of the pipe.
+                ahead = 3.2
+                hdg = hil.plant.heading
+                z = hil.plant.z + ahead * math.cos(hdg)
+                x = hil.plant.x + ahead * math.sin(hdg)
+                hil.attach_gate(gate_z=z, gate_x=x, closed=False, seed=5)
+                hil._ensure_closed_rails()
+                hil.saw_rails = False
+                wire_world = True
+            if wire_world and row["segment"] == "wire_gate" and row["seen_closed"]:
+                hil.drop_rails()
+            if row["segment"] == "wire_gate" and row["awaiting"] and not wire_go:
+                ok, why = hil.ctrl.operator_go_route_mission()
+                _require(ok, f"operator go refused: {why}")
+                wire_go = True
+            if row["route_state"] in (
+                RouteMissionState.COMPLETE.value,
+                RouteMissionState.ABORTED.value,
+                RouteMissionState.PAUSED.value,
+            ):
+                break
+        row = hil.last()
+        _require(moved, "eight-leg route never put a forward byte on both tracks")
+        _require(not lock_displacement, "LOCK_RUN enabled the displacement lock")
+        _require(_running_manual_hops(hil) == 0, "MANUAL hop between autonomous legs")
+        _require(
+            row["route_state"] == RouteMissionState.COMPLETE.value,
+            f"route {row['route_state']} pause={row['route_pause']} abort={row['route_abort']} "
+            f"segment={row['segment']} mode={row['mode']} bridge={row['bridge_verdict']}",
+        )
+        _require(
+            row["completed"] == [
+                "garage", "outdoor", "yard", "red_gate", "pasture", "bridge", "wire_gate", "barn",
+            ],
+            f"completed {row['completed']}",
+        )
+        _require(row["mode"] == "MANUAL", f"finished in {row['mode']}")
+    return "Garage -> Barn, 8 legs, forward bytes, 0 MANUAL hops"
+
+
+def charger_lead_unconfirmed_refuses_exit() -> str:
+    with Hil() as hil:
+        hil.arm_rc()
+        hil.settle(0.6)
+        hil.route(
+            [_indoor_seg("garage", "EXIT_INDOOR", 1.0)],
+            name="charger_lead",
+            charger_lead_unplugged_confirmed=False,
+        )
+        cmd, _, _telem = hil.tick()
+        row = hil.last()
+        _require((cmd.left_byte, cmd.right_byte) == (N, N), f"unconfirmed lead drove {(cmd.left_byte, cmd.right_byte)}")
+        _require(row["route_state"] == RouteMissionState.PAUSED.value, f"route {row['route_state']}")
+        _require(
+            row["route_pause"] == "start_refused:charger_lead_unplugged_not_confirmed",
+            f"pause {row['route_pause']}",
+        )
+        _require(hil.ctrl._local_path is None, "EXIT_INDOOR started without the charger confirmation")
+        for _ in range(3):
+            hil.tick()
+            _require(_neutral(hil.last()), f"later tick drove {_bytes(hil.last())}")
+            _require(hil.last()["route_state"] == RouteMissionState.PAUSED.value, "route left PAUSED")
+    return "unconfirmed charger lead: EXIT_INDOOR refused, motors (126, 126)"
+
+
+def bridge_stop_hole_cuts_motors() -> str:
+    with Hil(aligner=True) as hil:
+        hil.arm_rc()
+        hil.settle(0.6)
+        hil.force_bridge_depth = True
+        hil.route([_bridge_seg("deck", 4.0)], name="deck", charger_lead_unplugged_confirmed=True)
+        drove = False
+        for _ in range(40):
+            hil.tick()
+            row = hil.last()
+            if row["mode"] == "BRIDGE_CROSS" and row["left"] > N + DEADBAND and row["right"] > N + DEADBAND:
+                drove = True
+                break
+            if row["route_state"] in (RouteMissionState.PAUSED.value, RouteMissionState.ABORTED.value):
+                break
+        _require(drove, f"bridge never drove ({hil.last()['route_state']} {hil.last()['route_pause']} {hil.last()['bridge_verdict']})")
+        hil.bridge_hole = True
+        hil._deck_cache.pop("hole", None)
+        cmd, _, _telem = hil.tick()
+        row = hil.last()
+        _require((cmd.left_byte, cmd.right_byte) == (N, N), f"STOP_HOLE left {(cmd.left_byte, cmd.right_byte)}")
+        _require(row["route_state"] == RouteMissionState.PAUSED.value, f"route {row['route_state']}")
+        _require(row["route_pause"] == "STOP_HOLE", f"pause {row['route_pause']} verdict {row['bridge_verdict']}")
+        _require(_neutral(row), "history byte was not neutral")
+    return "STOP_HOLE: motors (126, 126) and the bridge leg paused"
+
+
 SCENARIOS = {
     "wifi_lossy_pixel": wifi_lossy_pixel,
     "charger_plug_pauses_route": charger_plug_pauses_route,
@@ -1109,6 +1361,9 @@ SCENARIOS = {
     "closed_pipe_rgb_veto": closed_pipe_rgb_veto,
     "open_pipe_commit": open_pipe_commit,
     "rtk_fix_dropout_cog": rtk_fix_dropout_cog,
+    "garage_to_barn_eight_legs": garage_to_barn_eight_legs,
+    "charger_lead_unconfirmed_refuses_exit": charger_lead_unconfirmed_refuses_exit,
+    "bridge_stop_hole_cuts_motors": bridge_stop_hole_cuts_motors,
 }
 
 

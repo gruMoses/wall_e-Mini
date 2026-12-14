@@ -12,6 +12,7 @@ Runs on a background daemon thread — does not block the main control loop.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -32,11 +33,28 @@ import sys
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from config import OakWebViewerConfig
-from pi_app.control.route_schema import RouteSchemaError, parse_route_v2
+from pi_app.control.route_mission import (
+    RouteMission,
+    RouteMissionInput,
+    RouteMissionRequest,
+    RouteMissionState,
+)
+from pi_app.control.route_schema import (
+    BRIDGE_CROSS,
+    DRIVE_RTK,
+    ENTER_INDOOR,
+    EXIT_INDOOR,
+    GATE_PASS,
+    LOCK_RUN,
+    RouteSchemaError,
+    parse_route_v2,
+)
 from pi_app.web.peer_guard import local_peer_required
 
 # Saved route_v2 files. Same directory the legacy waypoint page uses.
 _ROUTE_DIR = Path(__file__).resolve().parents[2] / "data" / "routes"
+_CHARGER_LEAD_CONFIRM = "charger_lead_unplugged_confirmed"
+_EARTH_RADIUS_M = 6_371_000.0
 
 
 # ---------------------------------------------------------------------------
@@ -2410,6 +2428,264 @@ def _stream_cap_response(kind: str, cap: int) -> "Response":
 # Flask app factory
 # ---------------------------------------------------------------------------
 
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle metres. Both points are already schema-validated."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlmb = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlmb / 2.0) ** 2
+    return 2.0 * _EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _path_xy_length_m(points) -> float:
+    total = 0.0
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        total += math.hypot(x1 - x0, y1 - y0)
+    return total
+
+
+def _segment_distance_m(seg) -> float:
+    """Planned length of one leg. Missing geometry is 0, not a guess."""
+    if seg.type == DRIVE_RTK:
+        pts = seg.waypoints
+        return sum(
+            _haversine_m(pts[i].lat, pts[i].lon, pts[i + 1].lat, pts[i + 1].lon)
+            for i in range(len(pts) - 1)
+        )
+    if (
+        seg.type == GATE_PASS
+        and seg.clear_lat is not None
+        and seg.clear_lon is not None
+        and seg.stage_lat is not None
+        and seg.stage_lon is not None
+    ):
+        return _haversine_m(seg.stage_lat, seg.stage_lon, seg.clear_lat, seg.clear_lon)
+    if seg.distance_m is not None:
+        return float(seg.distance_m)
+    if seg.path_xy:
+        return _path_xy_length_m(seg.path_xy)
+    return 0.0
+
+
+def _safety_flags(seg) -> list[str]:
+    flags: list[str] = []
+    if seg.type == EXIT_INDOOR:
+        flags.append("charger_lead_unplugged_required")
+    if seg.type in (EXIT_INDOOR, ENTER_INDOOR) and seg.distance_m is None:
+        flags.append("missing_distance_m")
+    if seg.type == GATE_PASS and seg.start_mode == "operator":
+        flags.append("operator_go_required")
+    if seg.type == LOCK_RUN:
+        flags.append("displacement_lock_forced_off")
+    if seg.type == BRIDGE_CROSS:
+        flags.append("no_detour")
+        flags.append("no_in_place_pivot")
+        if seg.distance_m is None and not seg.waypoints:
+            flags.append("missing_bridge_geometry")
+    return flags
+
+
+def _review_warnings(seg) -> list[str]:
+    """Human review items. A forced-off safety lock is not one of them."""
+    warnings: list[str] = []
+    if seg.type == EXIT_INDOOR:
+        warnings.append(
+            f"{seg.id}: unplug the charger lead and open the garage door before START"
+        )
+    if seg.type in (EXIT_INDOOR, ENTER_INDOOR) and seg.distance_m is None:
+        warnings.append(f"{seg.id}: indoor leg has no distance_m")
+    if seg.type == GATE_PASS and seg.start_mode == "operator":
+        warnings.append(f"{seg.id}: gate waits for an operator GO")
+    if seg.type == BRIDGE_CROSS and seg.distance_m is None and not seg.waypoints:
+        warnings.append(f"{seg.id}: bridge has no distance_m and no waypoints")
+    return warnings
+
+
+def _round_m(metres: float) -> float:
+    return round(float(metres), 3)
+
+
+def _dry_run_advance_input(seg, now: float, *, awaiting: bool) -> RouteMissionInput:
+    """One offline tick. Completes the current leg, or sends the gate GO."""
+    common = dict(
+        now=now,
+        armed=True,
+        rc_live=True,
+        sticks_neutral=True,
+        charger_lead_unplugged_confirmed=True,
+    )
+    if awaiting:
+        return RouteMissionInput(request=RouteMissionRequest.OPERATOR_GO, **common)
+    if seg.type == DRIVE_RTK:
+        return RouteMissionInput(
+            active_mode="WAYPOINT_NAV", waypoint_completed=True, **common
+        )
+    if seg.type == GATE_PASS:
+        return RouteMissionInput(
+            active_mode="GATE_PASS",
+            gate_pass_state="COMPLETE",
+            gate_pass_exit_reason="complete",
+            **common,
+        )
+    if seg.type in (EXIT_INDOOR, ENTER_INDOOR):
+        return RouteMissionInput(
+            active_mode=seg.type, local_path_state="COMPLETE", **common
+        )
+    if seg.type == LOCK_RUN:
+        return RouteMissionInput(
+            active_mode="LOCK_RUN",
+            lock_run_state="COMPLETE",
+            lock_run_heading_locked=True,
+            displacement_lock_enabled=False,
+            **common,
+        )
+    if seg.type == BRIDGE_CROSS:
+        return RouteMissionInput(
+            active_mode="BRIDGE_CROSS",
+            bridge_verdict="SAFE",
+            bridge_completed=True,
+            **common,
+        )
+    return RouteMissionInput(**common)
+
+
+def dry_run_route(route) -> dict:
+    """Offline preflight. Ticks RouteMission only. No controller, no motors.
+
+    A leg the supervisor can walk is still ``NEEDS_REVIEW`` when a person has
+    to unplug the charger, open a gate, or the file is missing a length.
+    """
+    mission = RouteMission(route)
+    now = 0.0
+    out = mission.tick(RouteMissionInput(
+        now=now,
+        request=RouteMissionRequest.START,
+        armed=True,
+        rc_live=True,
+        sticks_neutral=True,
+        charger_lead_unplugged_confirmed=True,
+    ))
+    legs: list[dict] = []
+    recorded: set[int] = set()
+
+    def note(tick_out) -> None:
+        idx = mission.segment_index
+        if idx in recorded or not (0 <= idx < len(route.segments)):
+            return
+        recorded.add(idx)
+        seg = route.segments[idx]
+        legs.append({
+            "index": idx,
+            "id": seg.id,
+            "type": seg.type,
+            "distance_m": _round_m(_segment_distance_m(seg)),
+            "action": tick_out.action,
+            "safety_flags": _safety_flags(seg),
+        })
+
+    note(out)
+    steps = 0
+    limit = max(8, len(route.segments) * 6)
+    while mission.state is RouteMissionState.RUNNING and steps < limit:
+        steps += 1
+        idx = mission.segment_index
+        if not (0 <= idx < len(route.segments)):
+            break
+        now += 0.1
+        out = mission.tick(_dry_run_advance_input(
+            route.segments[idx], now, awaiting=bool(mission.awaiting_operator_go),
+        ))
+        note(out)
+
+    warnings: list[str] = []
+    for seg in route.segments:
+        warnings.extend(_review_warnings(seg))
+    snap = mission.snapshot()
+    if snap.get("state") != RouteMissionState.COMPLETE.value:
+        warnings.append(
+            "dry_run_stopped: "
+            + str(snap.get("pause_reason") or snap.get("abort_reason") or snap.get("state"))
+        )
+    elif len(recorded) != len(route.segments):
+        warnings.append("dry_run_stopped: did_not_walk_every_leg")
+
+    total = _round_m(sum(_segment_distance_m(seg) for seg in route.segments))
+    return {
+        "ok": True,
+        "name": route.name,
+        "legs": legs,
+        "segment_sequence": [seg.type for seg in route.segments],
+        "total_distance_m": total,
+        "counts": {
+            "indoor": sum(1 for seg in route.segments if seg.type in (EXIT_INDOOR, ENTER_INDOOR)),
+            "bridge": sum(1 for seg in route.segments if seg.type == BRIDGE_CROSS),
+            "gate": sum(1 for seg in route.segments if seg.type == GATE_PASS),
+        },
+        "warnings": warnings,
+        "verdict": "NEEDS_REVIEW" if warnings else "READY",
+    }
+
+
+def _route_json_path(filename) -> Path | None:
+    """A single ``*.json`` file inside ``_ROUTE_DIR``, or None.
+
+    The original string has to be the filename. ``..``, a slash, or a
+    symlink that resolves outside the directory is rejected.
+    """
+    if not isinstance(filename, str) or not filename or filename != Path(filename).name:
+        return None
+    if filename in (".", "..") or ".." in filename or "/" in filename or "\\" in filename:
+        return None
+    if not filename.endswith(".json") or filename == ".json":
+        return None
+    root = _ROUTE_DIR.resolve()
+    path = (root / filename).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return None
+    return path
+
+
+def _parse_route_target(target):
+    """Validated route, or None when the target is not a readable route_v2."""
+    try:
+        if isinstance(target, Path):
+            return parse_route_v2(json.loads(target.read_text()))
+        if isinstance(target, dict):
+            return parse_route_v2(target)
+    except (OSError, json.JSONDecodeError, RouteSchemaError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _invoke_start_route_mission(controller, target, confirmed: bool):
+    """Forward the confirm flag only when this controller accepts it.
+
+    The control-thread worker may not have the kwarg yet. A ``TypeError``
+    from passing it falls back to the one-argument call.
+    """
+    fn = controller.start_route_mission
+    pass_kw = False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = None
+    if params is None:
+        pass_kw = True
+    else:
+        pass_kw = _CHARGER_LEAD_CONFIRM in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    if pass_kw:
+        try:
+            return fn(target, **{_CHARGER_LEAD_CONFIRM: confirmed})
+        except TypeError:
+            return fn(target)
+    return fn(target)
+
+
 def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader=None,
                estop_check=None, charge_manager=None) -> Flask:  # recorder may be None
     """Create the Flask app wired to the given OakRecorder and Controller instances.
@@ -3056,6 +3332,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                     "file": path.name,
                     "name": route.name,
                     "segments": len(route),
+                    "has_exit_indoor": any(seg.type == EXIT_INDOOR for seg in route.segments),
                 })
         return Response(json.dumps({"ok": True, "routes": routes}),
                         content_type="application/json")
@@ -3075,22 +3352,75 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
     @app.route("/api/route/start", methods=["POST"])
     @local_peer_required
     def api_route_start():
-        """Start a route_v2 object, or {"name": "<file stem>"} from data/routes."""
+        """Start a route_v2 object, or {"name": "<file stem>"} from data/routes.
+
+        ``charger_lead_unplugged_confirmed`` counts only when it is exactly
+        true. A route with an EXIT_INDOOR leg is refused (400) without it.
+        The flag is forwarded when ``start_route_mission`` accepts it.
+        """
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return Response(json.dumps({"ok": False, "error": "JSON object required"}),
                             status=400, content_type="application/json")
-        if "name" in payload and "version" not in payload and "route" not in payload:
-            path = _route_file(str(payload.get("name") or ""))
+        confirmed = payload.get(_CHARGER_LEAD_CONFIRM) is True
+        body = {k: v for k, v in payload.items() if k != _CHARGER_LEAD_CONFIRM}
+        if "name" in body and "version" not in body and "route" not in body:
+            path = _route_file(str(body.get("name") or ""))
             if path is None or not path.is_file():
                 return Response(json.dumps({"ok": False, "reason": "route not found"}),
                                 status=404, content_type="application/json")
             target = path
-        elif isinstance(payload.get("route"), dict):
-            target = payload["route"]
+        elif isinstance(body.get("route"), dict):
+            target = body["route"]
         else:
-            target = payload
-        return _route_post(lambda: controller.start_route_mission(target))
+            target = body
+        parsed = _parse_route_target(target)
+        if parsed is not None and any(seg.type == EXIT_INDOOR for seg in parsed.segments):
+            if confirmed is not True:
+                return Response(
+                    json.dumps({"ok": False, "error": "charger_lead_unplugged_confirm_required"}),
+                    status=400, content_type="application/json")
+        return _route_post(lambda: _invoke_start_route_mission(controller, target, confirmed))
+
+    @app.route("/api/route/dry_run", methods=["POST"])
+    @local_peer_required
+    def api_route_dry_run():
+        """Offline preflight of one saved route. Does not touch the controller.
+
+        Body is ``{"route": "<filename>.json"}``. The filename has to be a
+        single path segment inside ``data/routes``.
+        """
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return Response(json.dumps({"ok": False, "error": "JSON object required"}),
+                            status=400, content_type="application/json")
+        path = _route_json_path(payload.get("route"))
+        if path is None:
+            return Response(json.dumps({"ok": False, "error": "path_rejected"}),
+                            status=400, content_type="application/json")
+        if not path.is_file():
+            return Response(json.dumps({"ok": False, "error": "route not found"}),
+                            status=404, content_type="application/json")
+        try:
+            raw = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            return Response(json.dumps({"ok": False, "error": "invalid_json"}),
+                            status=400, content_type="application/json")
+        except OSError as exc:
+            return Response(json.dumps({"ok": False, "error": str(exc)}),
+                            status=400, content_type="application/json")
+        try:
+            route = parse_route_v2(raw)
+        except (RouteSchemaError, TypeError, ValueError) as exc:
+            return Response(json.dumps({"ok": False, "error": str(exc)}),
+                            status=400, content_type="application/json")
+        try:
+            summary = dry_run_route(route)
+        except Exception as exc:
+            return Response(json.dumps({"ok": False, "error": str(exc)}),
+                            status=500, content_type="application/json")
+        summary["file"] = path.name
+        return Response(json.dumps(summary), content_type="application/json")
 
     @app.route("/api/route/pause", methods=["POST"])
     @local_peer_required

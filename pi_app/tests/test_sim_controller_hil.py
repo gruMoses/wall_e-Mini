@@ -25,6 +25,9 @@ def test_suite_covers_the_production_loop():
         "gate_stick_nudge_slew",
         "closed_pipe_rgb_veto",
         "open_pipe_commit",
+        "garage_to_barn_eight_legs",
+        "charger_lead_unconfirmed_refuses_exit",
+        "bridge_stop_hole_cuts_motors",
     ):
         assert required in names
 

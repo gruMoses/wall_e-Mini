@@ -56,6 +56,12 @@ the boolean, not a truthy stand-in); otherwise the mission pauses with
 if a caller reports it true. ``BRIDGE_CROSS`` emits ``START_BRIDGE_CROSS``
 with ``detour_allowed`` false and ``allow_in_place_pivot`` false, and pauses
 on the same tick a stop verdict, a detour, or an in-place pivot is reported.
+A bridge with no positive ``distance_m`` pauses at once
+(``bridge_missing_distance``) instead of creeping with no end.
+
+``FOLLOW_ME`` is not a route mode. A hop into it is ``autonomy_lost`` and
+the mission pauses. The controller also refuses to start follow-me while a
+route is running or paused.
 """
 
 from __future__ import annotations
@@ -79,10 +85,11 @@ from pi_app.control.route_schema import (
 # Modes in which the protections are the full autonomous set. The indoor,
 # lock-run and bridge legs are autonomous too: a hop through MANUAL between
 # them is the failure this supervisor exists to prevent.
+# FOLLOW_ME is not here. It is the operator's other autonomy. Entering it
+# mid-route is autonomy_lost and the mission pauses to neutral.
 AUTONOMOUS_MODES: tuple[str, ...] = (
     "WAYPOINT_NAV",
     "GATE_PASS",
-    "FOLLOW_ME",
     "EXIT_INDOOR",
     "ENTER_INDOOR",
     "LOCK_RUN",
@@ -703,6 +710,21 @@ class RouteMission:
             return self._pause("lock_run_start_refused")
         return self._out()
 
+    def _bridge_distance_fault(self, seg: Optional[RouteSegment]) -> Optional[str]:
+        """A deck leg with no positive length would creep until something else stops it."""
+        if seg is None or seg.type != BRIDGE_CROSS:
+            return None
+        dist = seg.distance_m
+        if dist is None:
+            return "bridge_missing_distance"
+        try:
+            value = float(dist)
+        except (TypeError, ValueError):
+            return "bridge_missing_distance"
+        if not math.isfinite(value) or value <= 0.0:
+            return "bridge_missing_distance"
+        return None
+
     def _bridge_fault(self, inp: RouteMissionInput) -> Optional[str]:
         verdict = str(inp.bridge_verdict or "").upper()
         if verdict in _BRIDGE_STOP_VERDICTS:
@@ -716,12 +738,18 @@ class RouteMission:
         return None
 
     def _begin_bridge(self, inp: RouteMissionInput, seg: RouteSegment) -> RouteMissionOutput:
+        missing = self._bridge_distance_fault(seg)
+        if missing is not None:
+            return self._pause(missing)
         fault = self._bridge_fault(inp)
         if fault is not None:
             return self._pause(fault)
         return self._out(ACTION_START_BRIDGE_CROSS, self._bridge_payload(seg))
 
     def _run_bridge(self, inp: RouteMissionInput) -> RouteMissionOutput:
+        missing = self._bridge_distance_fault(self._segment())
+        if missing is not None:
+            return self._pause(missing)
         fault = self._bridge_fault(inp)
         if fault is not None:
             return self._pause(fault)
