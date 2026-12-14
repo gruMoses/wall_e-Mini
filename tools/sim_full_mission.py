@@ -3,7 +3,8 @@
 
 Ticks the real controllers together. Nothing here talks to hardware:
 
-* ``RouteMission`` supervises every DRIVE_RTK and GATE_PASS run
+* ``RouteMission`` supervises every leg, including the indoor paths, the
+  lock run and the bridge
 * ``WaypointNavController`` drives the yard and the pasture
 * ``GatePassController`` does Survey, Aim, and Commit (16 ft clear rollout)
 * ``LocalPathController`` exits the garage and enters the barn
@@ -11,10 +12,8 @@ Ticks the real controllers together. Nothing here talks to hardware:
 * ``BridgeSupportAnalyzer`` and its ``RollingSupportMap`` guard the deck
 * ``PersonStopHold`` is the person latch on the drive legs
 
-``BRIDGE_CROSS``, ``EXIT_INDOOR``, ``ENTER_INDOOR`` and ``LOCK_RUN`` still
-pause a RouteMission (Phase 1 fail-closed). This harness runs those legs
-on their own controllers and does not drop the mode through MANUAL while
-it switches. A MANUAL mode is only the state before start and after the
+The harness does what the supervisor asks. It does not hop through MANUAL
+between legs. A MANUAL mode is only the state before start and after the
 mission has finished or aborted.
 
     python3 tools/sim_full_mission.py --suite
@@ -59,8 +58,6 @@ from pi_app.control.gate_pass import (
     rotate_opening,
 )
 from pi_app.control.local_path import (
-    EXIT_INDOOR,
-    ENTER_INDOOR,
     LegRequest,
     LocalPathConfig,
     LocalPathController,
@@ -73,14 +70,25 @@ from pi_app.control.local_path import (
 )
 from pi_app.control.person_stop_hold import PersonStopHold
 from pi_app.control.route_mission import (
+    ACTION_SEND_GATE_GO,
+    ACTION_START_BRIDGE_CROSS,
+    ACTION_START_GATE_ALREADY_OPEN,
+    ACTION_START_GATE_WATCH,
+    ACTION_START_LOCAL_PATH,
+    ACTION_START_LOCK_RUN,
+    ACTION_START_WAYPOINT_NAV,
     RouteMission,
     RouteMissionInput,
     RouteMissionRequest,
     RouteMissionState,
 )
 from pi_app.control.route_schema import (
+    BRIDGE_CROSS,
     DRIVE_RTK,
+    ENTER_INDOOR,
+    EXIT_INDOOR,
     GATE_PASS,
+    LOCK_RUN,
     parse_route_v2,
 )
 from pi_app.control.waypoint_nav import (
@@ -275,7 +283,7 @@ def farm_route_obj() -> dict:
         "version": 2,
         "name": "garage_to_barn",
         "segments": [
-            {"id": "garage", "type": "EXIT_INDOOR"},
+            {"id": "garage", "type": "EXIT_INDOOR", "distance_m": 2.0},
             {"id": "outdoor", "type": "LOCK_RUN"},
             {"id": "yard", "type": "DRIVE_RTK", "waypoints": [dict(wp)]},
             {"id": "red_gate", "type": "GATE_PASS", "gate_kind": "farm",
@@ -284,7 +292,7 @@ def farm_route_obj() -> dict:
             {"id": "bridge", "type": "BRIDGE_CROSS"},
             {"id": "wire_gate", "type": "GATE_PASS", "gate_kind": "wire",
              "start_mode": "operator", **stage},
-            {"id": "barn", "type": "ENTER_INDOOR"},
+            {"id": "barn", "type": "ENTER_INDOOR", "distance_m": 2.0},
         ],
     }
 
@@ -366,9 +374,21 @@ class FarmSim:
         self.full_route = parse_route_v2(farm_route_obj())
         if len(self.full_route.segments) != 8:
             raise RuntimeError("farm route is not 8 legs")
-        # Constructed so a full-route file still parses. Phase 1 pauses on
-        # the garage leg; the harness runs that leg on LocalPathController.
-        self._full_mission = RouteMission(self.full_route)
+        self.mission = RouteMission(self.full_route)
+        self._local: Optional[LocalPathController] = None
+        self._local_out = None
+        self._lock_out = None
+        self._lock_epochs = 0
+        self._bridge_verdict: Optional[str] = None
+        self._bridge_done = False
+        self._bridge_travel = 0.0
+        self._bridge_pending = 0.0
+        self._bridge_odom0: Optional[float] = None
+        self._bridge_east0 = 0.0
+        self._edge_shift = 0.0
+        self._yard_odom: Optional[float] = None
+        self._await_ticks = 0
+        self._rtk_at = 0.0
         self._gate_leg_id = ""
         self._saw_survey_while_closed = False
         self._commit_travel: Optional[float] = None
@@ -524,24 +544,460 @@ class FarmSim:
     # --------------------------------------------------------------- legs
 
     def run(self) -> ScenarioResult:
-        self.run_exit()
-        if self.finished:
-            return self._finish_result()
-        self.run_lock()
-        if self.finished:
-            return self._finish_result()
-        self.run_route_group(("yard", "red_gate", "pasture"))
-        if self.finished:
-            return self._finish_result()
-        self.run_bridge()
-        if self.finished:
-            return self._finish_result()
-        self.run_route_group(("wire_gate",))
-        if self.finished:
-            return self._finish_result()
-        self.run_barn()
-        if self.finished:
-            return self._finish_result()
+        """One RouteMission, eight legs. The controllers only move when it says so."""
+        mission = self.mission
+        pending: Optional[RouteMissionRequest] = RouteMissionRequest.START
+        gate_req: Optional[GatePassRequest] = None
+        limit = int(500 / DT)
+        ticks = 0
+        while ticks < limit and not self.finished:
+            ticks += 1
+            self._script_before_tick(mission_running=True)
+            if self._gate_leg_id == "red_gate" and not self.gate_open:
+                if "SURVEY" in self.gate_states:
+                    self._saw_survey_while_closed = True
+            gout = self.gate.update(self.gate_input(gate_req))
+            gate_req = None
+            self._note_gate(gout)
+
+            open_flag = pending is RouteMissionRequest.OPERATOR_GO
+            local_state = "IDLE"
+            local_exit = None
+            if self._local_out is not None:
+                local_state = self._local_out.state.value
+                local_exit = self._local_out.exit_reason
+            lock_state = "IDLE"
+            lock_exit = None
+            lock_disp = None
+            if self._lock_out is not None:
+                lock_state = self._lock_out.state.value
+                lock_exit = self._lock_out.exit_reason
+                lock_disp = self._lock_out.displacement_lock_enabled
+            out = mission.tick(RouteMissionInput(
+                now=self.t,
+                request=pending,
+                armed=self.armed,
+                rc_live=True,
+                sticks_neutral=True,
+                person_hold_active=bool(self.person.active),
+                active_mode=self.modes[-1],
+                waypoint_completed=bool(self.nav.completed),
+                waypoint_timed_out_reason=self.nav.timed_out_reason,
+                gate_pass_state=gout.state.value,
+                gate_pass_exit_reason=gout.exit_reason,
+                gate_pass_open_and_clear=open_flag or bool(gout.status.get("open_and_clear")),
+                charger_lead_unplugged_confirmed=self.profile.charger_confirmed is True,
+                local_path_state=local_state,
+                local_path_exit_reason=local_exit,
+                lock_run_state=lock_state,
+                lock_run_exit_reason=lock_exit,
+                lock_run_heading_locked=self.heading_locked,
+                displacement_lock_enabled=lock_disp,
+                bridge_verdict=self._bridge_verdict,
+                bridge_completed=self._bridge_done,
+                bridge_pivot=False,
+                bridge_detour=False,
+            ))
+            pending = None
+            self._sync_completed(out)
+
+            if out.awaiting_operator_go:
+                self._awaited_operator = True
+                self.set_mode("GATE_PASS")
+                self.freeze()
+                self._await_ticks += 1
+                if not self._operator_go_sent and self._await_ticks > 4:
+                    pending = RouteMissionRequest.OPERATOR_GO
+                    self._operator_go_sent = True
+                self.t += DT
+                continue
+
+            if out.state is RouteMissionState.ABORTED:
+                self.set_mode("MANUAL")
+                self._on_route_abort(mission, out.abort_reason or "")
+                return self._finish_result()
+
+            if out.state is RouteMissionState.PAUSED:
+                self.freeze()
+                resume = self._on_mission_pause(out.pause_reason or "")
+                if self.finished:
+                    return self._finish_result()
+                if resume:
+                    pending = RouteMissionRequest.RESUME
+                self.t += DT
+                continue
+
+            if out.state is RouteMissionState.COMPLETE:
+                return self._finish_nominal()
+
+            if self.finished:
+                return self._finish_result()
+
+            gate_req = self._apply_mission_action(out, gate_req)
+            if self.finished:
+                return self._finish_result()
+            self._guard_red_gate(out, gout)
+            if self.finished:
+                return self._finish_result()
+            self._progress_leg(out, gout)
+            if self.finished:
+                return self._finish_result()
+            self.t += DT
+
+        if not self.finished:
+            snap = mission.snapshot()
+            self.fail(
+                f"mission timed out in {mission.state.value} "
+                f"seg={snap.get('segment_id')} pause={snap.get('pause_reason')} "
+                f"gate={self.gate.state.value} "
+                f"gate_exit={self.gate.snapshot().get('exit_reason')}"
+            )
+        return self._finish_result()
+
+    def _sync_completed(self, out) -> None:
+        for seg_id in out.status.get("completed_segments") or []:
+            if seg_id not in self.completed:
+                self.completed.append(seg_id)
+                if seg_id == "outdoor" and self._lock_epochs < 6:
+                    self.fail(f"lock completed with {self._lock_epochs} COG epochs")
+
+    def _apply_mission_action(self, out, gate_req: Optional[GatePassRequest]):
+        action = out.action
+        payload = out.action_payload or {}
+        if action == ACTION_START_LOCAL_PATH:
+            self._arm_local(payload)
+        elif action == ACTION_START_LOCK_RUN:
+            if payload.get("displacement_lock_enabled") is not False:
+                self.fail("lock run displacement lock was not forced off")
+                return gate_req
+            self._arm_lock()
+        elif action == ACTION_START_BRIDGE_CROSS:
+            if payload.get("detour_allowed") is not False:
+                self.fail("bridge cross allowed a detour")
+                return gate_req
+            if payload.get("allow_in_place_pivot") is not False:
+                self.fail("bridge cross allowed an in-place pivot")
+                return gate_req
+            self._arm_bridge()
+        elif action == ACTION_START_WAYPOINT_NAV:
+            self.nav.set_waypoints([self.waypoint_ahead(AHEAD_M)])
+            self.set_mode("WAYPOINT_NAV")
+            if out.segment_id == "yard":
+                self._yard_odom = self.odom
+                self.probe["yard_odom"] = self.odom
+        elif action == ACTION_START_GATE_WATCH:
+            gate_req = GatePassRequest.WATCH
+            self._arm_gate(out.segment_id or "")
+        elif action == ACTION_START_GATE_ALREADY_OPEN:
+            gate_req = GatePassRequest.ALREADY_OPEN
+            self._arm_gate(out.segment_id or "")
+            self.gate_open = True
+        elif action == ACTION_SEND_GATE_GO:
+            gate_req = GatePassRequest.GO
+            self.set_mode("GATE_PASS")
+        return gate_req
+
+    def _arm_gate(self, seg_id: str) -> None:
+        self._gate_leg_id = seg_id
+        self.gate_heading0 = self.heading
+        self.gate_open = seg_id != "red_gate"
+        if seg_id == "red_gate":
+            self.probe["red_closed_until"] = self.t + self.profile.red_gate_closed_s
+            self.gate_open = False
+        self.set_mode("GATE_PASS")
+
+    def _arm_local(self, payload: dict) -> None:
+        kind = str(payload.get("kind") or "")
+        dist = payload.get("distance_m")
+        if kind not in (EXIT_INDOOR, ENTER_INDOOR) or dist is None:
+            self.fail(f"local path payload missing kind or distance: {payload}")
+            return
+        heading = payload.get("heading_deg")
+        if heading is None:
+            heading = self.heading
+        path = tuple((float(p[0]), float(p[1])) for p in (payload.get("path_xy") or []))
+        self._local = LocalPathController(
+            LocalPathPlan(kind=kind, distance_m=float(dist), heading_deg=float(heading), waypoints=path),
+            LocalPathConfig(),
+        )
+        self._local_out = None
+        self.set_mode(kind)
+
+    def _arm_lock(self) -> None:
+        self.set_mode("LOCK_RUN")
+        self.heading_locked = False
+        self.epoch = 0.0
+        self.last_epoch_t = -1.0
+        self.fix_quality = 0
+        self.gps_fresh = False
+        self._rtk_at = self.t + 0.40
+
+    def _arm_bridge(self) -> None:
+        self.set_mode("BRIDGE_CROSS")
+        self._bridge_done = False
+        self._bridge_travel = 0.0
+        self._bridge_pending = 0.0
+        self._bridge_verdict = None
+        self._bridge_odom0 = self.odom
+        self._bridge_east0 = self.east
+        self._edge_shift = 0.0
+
+    def _guard_red_gate(self, out, gout) -> None:
+        if out.segment_id != "red_gate":
+            return
+        closed_until = self.probe.get("red_closed_until", 0.0)
+        self.gate_open = self.t >= closed_until
+        if not self.gate_open and gout.state in (
+            GatePassState.SURVEY, GatePassState.AIM, GatePassState.COMMITTING,
+        ):
+            self.fail("red gate entered the pass while the bars were still across it")
+
+    def _progress_leg(self, out, gout) -> None:
+        seg_type = out.segment_type
+        if seg_type in (EXIT_INDOOR, ENTER_INDOOR):
+            self._tick_local(out.action == ACTION_START_LOCAL_PATH)
+        elif seg_type == LOCK_RUN:
+            self._tick_lock(out.action == ACTION_START_LOCK_RUN)
+        elif seg_type == DRIVE_RTK:
+            self._tick_drive(out)
+        elif seg_type == GATE_PASS:
+            self._tick_gate(gout)
+        elif seg_type == BRIDGE_CROSS:
+            self._tick_bridge()
+        else:
+            self.freeze()
+
+    def _tick_local(self, start: bool) -> None:
+        if self._local is None:
+            self.fail("local path leg running with no controller")
+            return
+        bev = self.bev()
+        if self.modes[-1] == ENTER_INDOOR:
+            bev["free_lane_m"] = 2.40
+            bev["overhead_clearance_m"] = 3.0
+        out = self._local.tick(LocalPathInput(
+            now=self.t,
+            request=LegRequest.START if start else None,
+            charger_lead_unplugged_confirmed=self.profile.charger_confirmed is True,
+            odom_distance_m=self.odom,
+            odom_stamp=self.t,
+            heading_deg=self.heading,
+            heading_fresh=True,
+            **bev,
+        ))
+        self._local_out = out
+        if out.state is LocalPathState.RUNNING and out.v_cmd > 0.0:
+            self.integrate(out.v_cmd, 0.0)
+        else:
+            self.freeze()
+
+    def _tick_lock(self, start: bool) -> None:
+        if self.t >= self._rtk_at:
+            self.fix_quality = 4
+            self.gps_fresh = True
+        if self.lock.state is LockRunState.DRIVING and self.t - self.last_epoch_t >= 0.20:
+            self.epoch += 1.0
+            self.last_epoch_t = self.t
+        out = self.lock.tick(LockRunInput(
+            now=self.t,
+            request=LegRequest.START if start else None,
+            rtk_fix=self.fix_quality,
+            gps_fresh=self.gps_fresh,
+            gps_epoch=self.epoch if self.epoch else None,
+            gps_speed_mps=0.40 if self.lock.state is LockRunState.DRIVING else 0.0,
+            gps_cog_deg=self.heading,
+            heading_locked=self.heading_locked,
+            odom_distance_m=self.odom,
+            odom_stamp=self.t,
+            heading_deg=self.heading,
+            heading_fresh=True,
+            **self.bev(),
+        ))
+        self._lock_out = out
+        self._lock_epochs = int(out.status.get("cog_epochs_fed") or 0)
+        if out.displacement_lock_enabled is not False:
+            self.fail("lock run enabled the displacement lock")
+            return
+        if out.cog_window_ready:
+            self.heading_locked = True
+        if out.state is LockRunState.DRIVING and out.v_cmd > 0.0:
+            self.integrate(out.v_cmd, 0.0)
+        else:
+            self.freeze()
+
+    def _tick_drive(self, out) -> None:
+        self.set_mode("WAYPOINT_NAV")
+        v_cmd, yaw_cmd, _st = self.nav.compute(
+            self.lat(), self.lon(), self.fix_quality, 0.1, self.heading, now_s=self.t,
+        )
+        if self.nav.timed_out_reason or self.person.active or not self.armed:
+            self.freeze()
+        else:
+            self._drive_waypoint(v_cmd, yaw_cmd)
+        if out.segment_id == "yard":
+            self._maybe_fault_on_yard(self._yard_odom)
+
+    def _tick_gate(self, gout) -> None:
+        self.set_mode("GATE_PASS")
+        if gout.drive and gout.v_cmd > 0.0:
+            self.integrate(gout.v_cmd, 0.0)
+        elif gout.drive and abs(gout.yaw_cmd) > 1e-6:
+            self.integrate(0.0, gout.yaw_cmd)
+        else:
+            self.freeze()
+
+    def _tick_bridge(self) -> None:
+        prof = self.profile
+        pose = CameraPose(height_m=0.489)
+        if prof.hole:
+            depth = render_deck(low_rects=((-0.70, 0.70, 1.95, 2.40, -0.50),))
+            _grid, report = self.bridge.step(
+                depth, OAK_D_LITE_INTRINSICS, pose, dx=0.0, dy=0.0, dyaw=0.0,
+            )
+            self._bridge_verdict = report.verdict.value
+            if report.verdict is SupportVerdict.STOP_HOLE:
+                self._hole_z = report.nearest_hole_z_m
+            self.freeze()
+            return
+        if prof.edge:
+            depth = render_deck(
+                deck=(-0.90 + self._edge_shift, 0.90 + self._edge_shift, 0.0, 8.0),
+                low_h=-0.60,
+            )
+            _grid, report = self.bridge.step(
+                depth, OAK_D_LITE_INTRINSICS, pose, dx=0.0, dy=0.0, dyaw=0.0,
+            )
+            self._bridge_verdict = report.verdict.value
+            if report.verdict is SupportVerdict.SAFE:
+                self._edge_shift += 0.04
+                self.east += 0.04
+            elif report.verdict is SupportVerdict.STOP_EDGE:
+                left = report.min_left_edge_m
+                right = report.min_right_edge_m
+                self._edge_clearance = left if (left or 99) < (right or 99) else right
+            elif report.verdict is not SupportVerdict.SAFE:
+                self.fail(f"edge approach verdict {report.verdict.value}")
+            self.freeze()
+            return
+        flat = render_deck()
+        cell = float(self.bridge.cfg.cell_m)
+        self._bridge_pending += 0.30 * DT
+        dx = self._bridge_pending if self._bridge_pending >= cell else 0.0
+        if dx:
+            self._bridge_pending = 0.0
+        grid, report = self.bridge.step(
+            flat, OAK_D_LITE_INTRINSICS, pose, dx=dx, dy=0.0, dyaw=0.0,
+        )
+        self._bridge_verdict = report.verdict.value
+        if report.verdict is not SupportVerdict.SAFE:
+            self.fail(
+                f"bridge nominal verdict {report.verdict.value} "
+                f"at {self._bridge_travel:.2f} m (hole {report.nearest_hole_z_m})"
+            )
+            return
+        step = 0.30 * DT
+        self._bridge_travel += step
+        self.integrate(0.30, 0.0)
+        z_c = grid.z_centers()
+        x_c = grid.x_centers()
+        blind = (z_c >= 0.60) & (z_c <= 1.00)
+        centre = np.abs(x_c) <= 0.30
+        if blind.any() and centre.any():
+            patch = grid.cells[np.ix_(blind, centre)]
+            if patch.size and float(np.mean(patch == np.uint8(SupportCell.SUPPORTED))) > 0.5:
+                self._blind_supported = True
+        if self._bridge_travel >= 3.0 and self._blind_supported:
+            self._bridge_done = True
+
+    def _on_mission_pause(self, reason: str) -> bool:
+        """Terminal fault scenarios succeed here. Drive faults return True to RESUME."""
+        prof = self.profile
+        if prof.charger_confirmed is not True:
+            if (
+                reason == "start_refused:charger_lead_unplugged_not_confirmed"
+                and self.odom < 0.02
+            ):
+                self.succeed("EXIT_INDOOR refused, robot stayed parked")
+            else:
+                self.fail(f"expected charger refusal, got {reason} at {self.odom:.2f} m")
+            return False
+        if prof.lane_m < 1.25:
+            if reason == "start_refused:lane_too_narrow" and self.odom < 0.02:
+                self.succeed(f"narrow door {prof.lane_m:.2f} m refused, no motion")
+            else:
+                self.fail(f"expected lane_too_narrow, got {reason} at {self.odom:.2f} m")
+            return False
+        if prof.overhead_at_m is not None:
+            if reason == "overhead_blocked" and self.odom < prof.overhead_at_m + 0.40:
+                self.succeed(
+                    f"overhead {prof.overhead_drop_to_m:.2f} m aborted at {self.odom:.2f} m"
+                )
+            else:
+                self.fail(
+                    f"expected overhead_blocked near the branch, got {reason} at {self.odom:.2f} m"
+                )
+            return False
+        if prof.hole:
+            return self._finish_hole(reason)
+        if prof.edge:
+            return self._finish_edge(reason)
+        return self._on_route_pause(reason)
+
+    def _finish_hole(self, reason: str) -> bool:
+        if reason != "STOP_HOLE":
+            self.fail(f"expected STOP_HOLE, got {reason}")
+            return False
+        hole_z = self._hole_z
+        if hole_z is None or hole_z <= FRONT_AXLE_Z_M:
+            self.fail(f"STOP_HOLE with the hole at {hole_z} m, axle at {FRONT_AXLE_Z_M} m")
+            return False
+        odom_at = self.odom
+        for _ in range(20):
+            self.t += DT
+            self.freeze()
+        if abs(self.odom - odom_at) > 1e-6:
+            self.fail("robot rolled after STOP_HOLE")
+            return False
+        if self._bridge_odom0 is not None and abs(self.odom - self._bridge_odom0) > 1e-6:
+            self.fail("robot rolled toward the hole")
+            return False
+        gap = hole_z - FRONT_AXLE_Z_M
+        self.succeed(
+            f"STOP_HOLE at {hole_z:.2f} m, {gap:.2f} m before the front axle"
+        )
+        return False
+
+    def _finish_edge(self, reason: str) -> bool:
+        if reason != "STOP_EDGE":
+            self.fail(f"expected STOP_EDGE, got {reason}")
+            return False
+        cfg = SupportMapConfig()
+        near = self._edge_clearance
+        if near is None or near <= cfg.half_track_m:
+            self.fail(f"STOP_EDGE with a wheel already off the deck ({near})")
+            return False
+        if near >= cfg.half_corridor_m:
+            self.fail(f"STOP_EDGE but clearance {near:.2f} m is outside the margin")
+            return False
+        frozen = self.east
+        odom_at = self.odom
+        for _ in range(15):
+            self.freeze()
+            self.t += DT
+        if abs(self.east - frozen) > 1e-9 or self.odom != odom_at:
+            self.fail("robot kept drifting after STOP_EDGE")
+            return False
+        if self._bridge_odom0 is not None and self.odom != self._bridge_odom0:
+            self.fail("robot rolled on the deck during the edge approach")
+            return False
+        drifted = self.east - self._bridge_east0
+        self.succeed(
+            f"STOP_EDGE after {drifted:.2f} m of drift, "
+            f"{near:.2f} m of deck still under the near wheel"
+        )
+        return False
+
+    def _finish_nominal(self) -> ScenarioResult:
         if self.profile.expect != "complete":
             self.fail("mission ran to the barn; the fault never fired")
             return self._finish_result()
@@ -569,9 +1025,7 @@ class FarmSim:
         if hops:
             self.fail(f"{hops} MANUAL hops between legs")
             return self._finish_result()
-        self.succeed(
-            f"8/8 legs, 0 MANUAL hops, clear rollout {rollout:.2f} m"
-        )
+        self.succeed(f"8/8 legs, 0 MANUAL hops, clear rollout {rollout:.2f} m")
         return self._finish_result()
 
     def _finish_result(self) -> ScenarioResult:
@@ -580,304 +1034,6 @@ class FarmSim:
             result.passed = False
             result.note = f"{result.manual_hops} MANUAL hops; {result.note}"
         return result
-
-    def run_exit(self) -> None:
-        self.set_mode("EXIT_INDOOR")
-        plan = LocalPathPlan(
-            kind=EXIT_INDOOR, distance_m=2.0, heading_deg=self.heading,
-        )
-        ctrl = LocalPathController(plan, LocalPathConfig())
-        started = False
-        odom0 = self.odom
-        for _ in range(int(40 / DT)):
-            req = None if started else LegRequest.START
-            started = True
-            out = ctrl.tick(LocalPathInput(
-                now=self.t,
-                request=req,
-                charger_lead_unplugged_confirmed=self.profile.charger_confirmed is True,
-                odom_distance_m=self.odom,
-                odom_stamp=self.t,
-                heading_deg=self.heading,
-                heading_fresh=True,
-                **self.bev(),
-            ))
-            if out.state is LocalPathState.ABORTED:
-                self.freeze()
-                self._after_exit_abort(out.exit_reason or "", odom0, self.odom)
-                return
-            if out.state is LocalPathState.RUNNING and out.v_cmd > 0.0:
-                self.integrate(out.v_cmd, 0.0)
-            else:
-                self.freeze()
-            self.t += DT
-            if out.state is LocalPathState.COMPLETE:
-                self.completed.append("garage")
-                return
-        self.fail(f"garage exit did not finish ({ctrl.state})")
-
-    def _after_exit_abort(self, reason: str, odom0: float, odom_at_abort: float) -> None:
-        # A few more ticks: an abort stays stopped and does not restart itself.
-        for _ in range(10):
-            self.t += DT
-        if self.odom - odom_at_abort > 1e-6:
-            self.fail(f"garage abort {reason} still rolled")
-            return
-        prof = self.profile
-        if prof.charger_confirmed is not True:
-            if reason == "start_refused:charger_lead_unplugged_not_confirmed" and odom_at_abort < 0.02:
-                self.succeed("EXIT_INDOOR refused, robot stayed parked")
-            else:
-                self.fail(f"expected charger refusal, got {reason} at {odom_at_abort:.2f} m")
-            return
-        if prof.lane_m < 1.25:
-            if reason == "start_refused:lane_too_narrow" and odom_at_abort < 0.02:
-                self.succeed(f"narrow door {prof.lane_m:.2f} m refused, no motion")
-            else:
-                self.fail(f"expected lane_too_narrow, got {reason} at {odom_at_abort:.2f} m")
-            return
-        if prof.overhead_at_m is not None:
-            if reason == "overhead_blocked" and self.odom < prof.overhead_at_m + 0.40:
-                self.succeed(
-                    f"overhead {prof.overhead_drop_to_m:.2f} m aborted at "
-                    f"{self.odom:.2f} m"
-                )
-            else:
-                self.fail(f"expected overhead_blocked near the branch, got {reason} at {self.odom:.2f} m")
-            return
-        self.fail(f"garage aborted: {reason}")
-
-    def run_lock(self) -> None:
-        self.set_mode("LOCK_RUN")
-        self.heading_locked = False
-        self.epoch = 0.0
-        self.last_epoch_t = -1.0
-        self.fix_quality = 0
-        self.gps_fresh = False
-        rtk_at = self.t + 0.40
-        started = False
-        for _ in range(int(30 / DT)):
-            if self.t >= rtk_at:
-                self.fix_quality = 4
-                self.gps_fresh = True
-            if self.lock.state is LockRunState.DRIVING and self.t - self.last_epoch_t >= 0.20:
-                self.epoch += 1.0
-                self.last_epoch_t = self.t
-            req = None if started else LegRequest.START
-            started = True
-            out = self.lock.tick(LockRunInput(
-                now=self.t,
-                request=req,
-                rtk_fix=self.fix_quality,
-                gps_fresh=self.gps_fresh,
-                gps_epoch=self.epoch if self.epoch else None,
-                gps_speed_mps=0.40 if self.lock.state is LockRunState.DRIVING else 0.0,
-                gps_cog_deg=self.heading,
-                heading_locked=self.heading_locked,
-                odom_distance_m=self.odom,
-                odom_stamp=self.t,
-                heading_deg=self.heading,
-                heading_fresh=True,
-                **self.bev(),
-            ))
-            if out.cog_window_ready and out.displacement_lock_enabled is False:
-                self.heading_locked = True
-            if out.state is LockRunState.ABORTED:
-                self.fail(f"lock run aborted: {out.exit_reason}")
-                return
-            if out.state is LockRunState.DRIVING and out.v_cmd > 0.0:
-                self.integrate(out.v_cmd, 0.0)
-            else:
-                self.freeze()
-            self.t += DT
-            if out.state is LockRunState.COMPLETE:
-                if self.lock.state is not LockRunState.COMPLETE:
-                    self.fail("lock complete flag did not stick")
-                    return
-                fed = out.status.get("cog_epochs_fed", 0)
-                if fed < 6 and out.exit_reason != "already_locked":
-                    self.fail(f"lock completed with {fed} COG epochs")
-                    return
-                self.completed.append("outdoor")
-                self.fix_quality = 4
-                self.gps_fresh = True
-                return
-        self.fail(f"lock run did not finish ({self.lock.state})")
-
-    def run_barn(self) -> None:
-        self.set_mode("ENTER_INDOOR")
-        plan = LocalPathPlan(
-            kind=ENTER_INDOOR, distance_m=2.0, heading_deg=self.heading,
-        )
-        ctrl = LocalPathController(plan, LocalPathConfig())
-        started = False
-        for _ in range(int(40 / DT)):
-            req = None if started else LegRequest.START
-            started = True
-            bev = self.bev()
-            bev["free_lane_m"] = 2.40
-            bev["overhead_clearance_m"] = 3.0
-            out = ctrl.tick(LocalPathInput(
-                now=self.t,
-                request=req,
-                charger_lead_unplugged_confirmed=False,
-                odom_distance_m=self.odom,
-                odom_stamp=self.t,
-                heading_deg=self.heading,
-                heading_fresh=True,
-                **bev,
-            ))
-            if out.state is LocalPathState.ABORTED:
-                self.fail(f"barn entry aborted: {out.exit_reason}")
-                return
-            if out.state is LocalPathState.RUNNING and out.v_cmd > 0.0:
-                self.integrate(out.v_cmd, 0.0)
-            else:
-                self.freeze()
-            self.t += DT
-            if out.state is LocalPathState.COMPLETE:
-                self.completed.append("barn")
-                return
-        self.fail("barn entry did not finish")
-
-    # ------------------------------------------------------- route group
-
-    def run_route_group(self, ids: tuple[str, ...]) -> None:
-        by_id = {seg.id: seg for seg in self.full_route.segments}
-        segments = [by_id[i].to_json() for i in ids]
-        # Taught points are placeholders. The leg starts from wherever the
-        # gate rollout left the robot; set_waypoints aims 8 m along heading.
-        route = parse_route_v2({
-            "version": 2,
-            "name": "garage_to_barn",
-            "segments": segments,
-        })
-        mission = RouteMission(route)
-        pending: Optional[RouteMissionRequest] = RouteMissionRequest.START
-        gate_req: Optional[GatePassRequest] = None
-        yard_start_odom: Optional[float] = None
-        ticks = 0
-        limit = int(240 / DT)
-        while ticks < limit:
-            ticks += 1
-            self._script_before_tick(mission_running=True)
-            if self._gate_leg_id == "red_gate" and not self.gate_open:
-                if "SURVEY" in self.gate_states:
-                    self._saw_survey_while_closed = True
-            gout = self.gate.update(self.gate_input(gate_req))
-            gate_req = None
-            self._note_gate(gout)
-            # Operator GO means the operator has looked: the wire gate is open,
-            # so the mission starts ALREADY_OPEN instead of a 120 s watch.
-            open_flag = pending is RouteMissionRequest.OPERATOR_GO
-            out = mission.tick(RouteMissionInput(
-                now=self.t,
-                request=pending,
-                armed=self.armed,
-                rc_live=True,
-                sticks_neutral=True,
-                person_hold_active=bool(self.person.active),
-                active_mode=self.modes[-1] if self.modes[-1] in ("WAYPOINT_NAV", "GATE_PASS") else "WAYPOINT_NAV",
-                waypoint_completed=bool(self.nav.completed),
-                waypoint_timed_out_reason=self.nav.timed_out_reason,
-                gate_pass_state=gout.state.value,
-                gate_pass_exit_reason=gout.exit_reason,
-                gate_pass_open_and_clear=open_flag or bool(gout.status.get("open_and_clear")),
-            ))
-            pending = None
-            if out.awaiting_operator_go:
-                self._awaited_operator = True
-                self.set_mode("GATE_PASS")
-                self.freeze()
-                if not self._operator_go_sent and ticks > 4:
-                    pending = RouteMissionRequest.OPERATOR_GO
-                    self._operator_go_sent = True
-                self.t += DT
-                continue
-            if out.state is RouteMissionState.ABORTED:
-                self.set_mode("MANUAL")
-                self._on_route_abort(mission, out.abort_reason or "")
-                return
-            if out.state is RouteMissionState.PAUSED:
-                self.freeze()
-                resume = self._on_route_pause(out.pause_reason or "")
-                if self.finished:
-                    return
-                if resume:
-                    pending = RouteMissionRequest.RESUME
-                self.t += DT
-                continue
-            if out.state is RouteMissionState.COMPLETE:
-                for seg_id in ids:
-                    if seg_id not in self.completed:
-                        self.completed.append(seg_id)
-                return
-            if out.action == "START_WAYPOINT_NAV":
-                self.nav.set_waypoints([self.waypoint_ahead(AHEAD_M)])
-                self.set_mode("WAYPOINT_NAV")
-                if out.segment_id == "yard":
-                    yard_start_odom = self.odom
-                    self.probe["yard_odom"] = self.odom
-            elif out.action == "START_GATE_WATCH":
-                gate_req = GatePassRequest.WATCH
-                self._gate_leg_id = out.segment_id or ""
-                self.gate_heading0 = self.heading
-                self.gate_open = self._gate_leg_id != "red_gate"
-                if self._gate_leg_id == "red_gate":
-                    self.probe["red_closed_until"] = self.t + self.profile.red_gate_closed_s
-                    self.gate_open = False
-                self.set_mode("GATE_PASS")
-            elif out.action == "START_GATE_ALREADY_OPEN":
-                gate_req = GatePassRequest.ALREADY_OPEN
-                self._gate_leg_id = out.segment_id or ""
-                self.gate_heading0 = self.heading
-                self.gate_open = True
-                self.set_mode("GATE_PASS")
-            elif out.action == "SEND_GATE_GO":
-                gate_req = GatePassRequest.GO
-                self.set_mode("GATE_PASS")
-
-            if out.segment_id == "red_gate":
-                closed_until = self.probe.get("red_closed_until", 0.0)
-                self.gate_open = self.t >= closed_until
-                if not self.gate_open and gout.state in (
-                    GatePassState.SURVEY, GatePassState.AIM, GatePassState.COMMITTING,
-                ):
-                    self.fail("red gate entered the pass while the bars were still across it")
-                    return
-
-            if out.segment_type == DRIVE_RTK:
-                self.set_mode("WAYPOINT_NAV")
-                v_cmd, yaw_cmd, _st = self.nav.compute(
-                    self.lat(), self.lon(), self.fix_quality, 0.1, self.heading,
-                    now_s=self.t,
-                )
-                if self.nav.timed_out_reason or self.person.active or not self.armed:
-                    self.freeze()
-                else:
-                    self._drive_waypoint(v_cmd, yaw_cmd)
-                if out.segment_id == "yard":
-                    self._maybe_fault_on_yard(yard_start_odom)
-                    if self.finished:
-                        return
-            elif out.segment_type == GATE_PASS:
-                self.set_mode("GATE_PASS")
-                if gout.drive and gout.v_cmd > 0.0:
-                    self.integrate(gout.v_cmd, 0.0)
-                elif gout.drive and abs(gout.yaw_cmd) > 1e-6:
-                    self.integrate(0.0, gout.yaw_cmd)
-                else:
-                    self.freeze()
-            else:
-                self.freeze()
-            self.t += DT
-        self.fail(
-            f"route group {ids} timed out in {mission.state.value} "
-            f"seg={mission.segment_index} gate={self.gate.state.value} "
-            f"pause={mission.snapshot().get('pause_reason')} "
-            f"gate_exit={self.gate.snapshot().get('exit_reason')} "
-            f"{self.gate.snapshot().get('exit_detail')}"
-        )
 
     def _drive_waypoint(self, v_cmd: float, yaw_cmd: float) -> None:
         """Normalized nav command, plus the IMU hold toward the GPS bearing."""
@@ -1071,140 +1227,6 @@ class FarmSim:
                     "person hold paused immediately, no auto-drive after they left, "
                     "drove only after RESUME"
                 )
-
-    # The drive loop calls _check_resume_progress via _maybe after integrate.
-    # Wired below by wrapping _maybe_fault — see run_route_group.
-
-    def run_bridge(self) -> None:
-        self.set_mode("BRIDGE_CROSS")
-        if self.profile.hole:
-            self._run_hole()
-            return
-        if self.profile.edge:
-            self._run_edge()
-            return
-        flat = render_deck()
-        pose = CameraPose(height_m=0.489)
-        travel = 0.0
-        pending = 0.0
-        cell = float(self.bridge.cfg.cell_m)
-        for _ in range(int(20 / DT)):
-            # Sub-cell steps quantize back onto the same cell, so the blind
-            # zone never inherits the deck. Warp once the step covers a cell.
-            pending += 0.30 * DT
-            dx = pending if pending >= cell else 0.0
-            if dx:
-                pending = 0.0
-            grid, report = self.bridge.step(
-                flat, OAK_D_LITE_INTRINSICS, pose, dx=dx, dy=0.0, dyaw=0.0,
-            )
-            if report.verdict is not SupportVerdict.SAFE:
-                self.fail(
-                    f"bridge nominal verdict {report.verdict.value} "
-                    f"at {travel:.2f} m (hole {report.nearest_hole_z_m})"
-                )
-                return
-            step = 0.30 * DT
-            travel += step
-            self.integrate(0.30, 0.0)
-            self.t += DT
-            z_c = grid.z_centers()
-            x_c = grid.x_centers()
-            blind = (z_c >= 0.60) & (z_c <= 1.00)
-            centre = np.abs(x_c) <= 0.30
-            if blind.any() and centre.any():
-                patch = grid.cells[np.ix_(blind, centre)]
-                if patch.size and float(np.mean(patch == np.uint8(SupportCell.SUPPORTED))) > 0.5:
-                    self._blind_supported = True
-            if travel >= 3.0 and self._blind_supported:
-                self.completed.append("bridge")
-                return
-        self.fail("bridge crossing did not stay SAFE for 3 m")
-
-    def _run_hole(self) -> None:
-        depth = render_deck(low_rects=((-0.70, 0.70, 1.95, 2.40, -0.50),))
-        pose = CameraPose(height_m=0.489)
-        odom0 = self.odom
-        stopped = False
-        for _ in range(4):
-            _grid, report = self.bridge.step(
-                depth, OAK_D_LITE_INTRINSICS, pose, dx=0.0, dy=0.0, dyaw=0.0,
-            )
-            self.t += DT
-            if report.verdict is SupportVerdict.STOP_HOLE:
-                hole_z = report.nearest_hole_z_m
-                if hole_z is None or hole_z <= FRONT_AXLE_Z_M:
-                    self.fail(f"STOP_HOLE with the hole at {hole_z} m, axle at {FRONT_AXLE_Z_M} m")
-                    return
-                self._hole_z = hole_z
-                stopped = True
-                break
-        if not stopped:
-            self.fail(f"missing plank did not STOP_HOLE ({report.verdict.value})")
-            return
-        for _ in range(20):
-            self.t += DT
-            self.freeze()
-        if self.odom - odom0 > 1e-6:
-            self.fail("robot rolled after STOP_HOLE")
-            return
-        # Front axle is FRONT_AXLE_Z_M ahead of the camera. The hole is at
-        # nearest_hole_z in that same frame, and we never drove toward it.
-        gap = self._hole_z - FRONT_AXLE_Z_M
-        self.succeed(
-            f"STOP_HOLE at {self._hole_z:.2f} m, {gap:.2f} m before the front axle"
-        )
-
-    def _run_edge(self) -> None:
-        pose = CameraPose(height_m=0.489)
-        cfg = SupportMapConfig()
-        shift = 0.0
-        verdict = None
-        report = None
-        odom0 = self.odom
-        east0 = self.east
-        for _ in range(40):
-            depth = render_deck(
-                deck=(-0.90 + shift, 0.90 + shift, 0.0, 8.0),
-                low_h=-0.60,
-            )
-            _grid, report = self.bridge.step(
-                depth, OAK_D_LITE_INTRINSICS, pose, dx=0.0, dy=0.0, dyaw=0.0,
-            )
-            verdict = report.verdict
-            self.t += DT
-            if verdict is SupportVerdict.STOP_EDGE:
-                break
-            if verdict is not SupportVerdict.SAFE:
-                self.fail(f"edge approach verdict {verdict.value}")
-                return
-            shift += 0.04
-            self.east += 0.04
-        if verdict is not SupportVerdict.STOP_EDGE or report is None:
-            self.fail("lateral drift never produced STOP_EDGE")
-            return
-        left = report.min_left_edge_m
-        right = report.min_right_edge_m
-        near = left if (left or 99) < (right or 99) else right
-        if near is None or near <= cfg.half_track_m:
-            self.fail(f"STOP_EDGE with a wheel already off the deck ({near})")
-            return
-        if near >= cfg.half_corridor_m:
-            self.fail(f"STOP_EDGE but clearance {near:.2f} m is outside the margin")
-            return
-        self._edge_clearance = near
-        frozen = self.east
-        for _ in range(15):
-            self.freeze()
-            self.t += DT
-        if abs(self.east - frozen) > 1e-9 or self.odom != odom0:
-            self.fail("robot kept drifting after STOP_EDGE")
-            return
-        drifted = self.east - east0
-        self.succeed(
-            f"STOP_EDGE after {drifted:.2f} m of drift, "
-            f"{near:.2f} m of deck still under the near wheel"
-        )
 
 
 def _profiles() -> list[Profile]:
