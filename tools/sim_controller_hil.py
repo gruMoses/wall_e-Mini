@@ -54,6 +54,13 @@ from pi_app.control.gate_pass import (  # noqa: E402
 )
 from pi_app.control.gps_heading_align import GpsHeadingAligner  # noqa: E402
 from pi_app.control.imu_steering import ImuSteeringCompensator  # noqa: E402
+from pi_app.control.local_detour import (  # noqa: E402
+    ROBOT_WIDTH_M,
+    DetourCell,
+    make_grid,
+    make_heights,
+    stamp_rect,
+)
 from pi_app.control.mapping import CENTER_OUTPUT_VALUE  # noqa: E402
 from pi_app.control.person_stop_hold import PersonStopHold  # noqa: E402
 from pi_app.control.route_mission import RouteMissionState  # noqa: E402
@@ -315,6 +322,10 @@ class Hil:
         self.bridge_hole = False
         self.force_bridge_depth = False
         self._deck_cache: dict = {}
+        # Yard obstacles for the live detour: world-frame boxes. None keeps
+        # the plain BEV (no detour grid), as in every older scenario.
+        self.yard: Optional[list[YardBox]] = None
+        self.yard_min_gap_m = float("inf")
 
     def close(self) -> None:
         self._patch.__exit__(None, None, None)
@@ -455,6 +466,11 @@ class Hil:
             "completed": list(route.get("completed_segments") or []),
             "bridge_verdict": telem.get("bridge_verdict"),
             "displacement_lock_enabled": telem.get("displacement_lock_enabled"),
+            "detour_state": telem.get("detour_state"),
+            "detour_reason": telem.get("detour_reason"),
+            "detour_offset_m": telem.get("detour_offset_m"),
+            "x": float(self.plant.x),
+            "z": float(self.plant.z),
         })
         return cmd, events, telem
 
@@ -560,9 +576,42 @@ class Hil:
             self.ctrl.set_stop_tier_detections([])
             corridor = _corridor(self.plant, boxes)
         self.ctrl.set_obstacle_data(corridor, 0.02)
+        if self.yard is not None:
+            corridor = min(corridor, _yard_corridor(self.plant, self.yard))
+            self.ctrl.set_obstacle_data(corridor, 0.02)
+            self._feed_yard_grid()
+            self._feed_bridge_depth()
+            return
         # Indoor and lock-run legs fail closed without a fresh overhead reading.
         self.ctrl.set_route_bev(3.0, 6.0, 2.5, stamp_mono_s=self.clock.monotonic())
         self._feed_bridge_depth()
+
+    def _feed_yard_grid(self) -> None:
+        """Ground-truth rolling map in the corridor frame (centerline x = 0).
+
+        Rows run along the corridor from the camera, behind the lens too, as
+        a rolling map keeps them. ``robot_cross_m`` is the camera's x.
+        """
+        cfg = self.ctrl.detour_grid_config
+        cells = make_grid(cfg, DetourCell.FREE)
+        heights = make_heights(cfg)
+        living = []
+        for box in self.yard:
+            stamp_rect(
+                cells, cfg,
+                x_m=box.x, z_m=box.z - self.plant.z,
+                width_m=box.w, depth_m=box.d, height_m=box.h,
+                kind="living" if box.living else "solid",
+                heights_m=heights,
+            )
+            if box.living:
+                living.append(math.hypot(box.x - self.plant.x, box.z - self.plant.z))
+        self.ctrl.set_route_bev(
+            3.0, 6.0, 2.5, stamp_mono_s=self.clock.monotonic(),
+            detour_cells=cells, detour_heights_m=heights,
+            living_ranges_m=tuple(r for r in living if r <= 6.0),
+            robot_cross_m=float(self.plant.x),
+        )
 
     def _integrate(self, cmd, dt: float) -> None:
         self.plant.slew_l = int(cmd.left_byte)
@@ -574,6 +623,11 @@ class Hil:
                 boxes, segs = self.world.collision_geom()
                 clearance = prism_clearance(self.plant, boxes, segs)
                 if clearance.collision:
+                    self.collided = True
+            if self.yard is not None:
+                gap = _yard_gap(self.plant, self.yard)
+                self.yard_min_gap_m = min(self.yard_min_gap_m, gap)
+                if gap <= 0.0:
                     self.collided = True
         if _near(cmd.left_byte) and _near(cmd.right_byte):
             # A coasting stop must not trip watch / survey robot_moved.
@@ -630,6 +684,55 @@ class Hil:
         if not self.history:
             raise AssertionError("no ticks")
         return self.history[-1]
+
+
+@dataclass(frozen=True)
+class YardBox:
+    """World-frame obstacle (x right, z north), metres. Living never detours."""
+
+    x: float
+    z: float
+    w: float
+    d: float
+    h: float
+    living: bool = False
+
+
+def _footprint_points(plant: WallePlant) -> list[tuple[float, float]]:
+    """Chassis outline samples: lens at the front, rear bumper 1.13 m aft."""
+    sh, ch = math.sin(plant.heading), math.cos(plant.heading)
+    half = 0.5 * ROBOT_WIDTH_M
+    pts = []
+    for a in np.linspace(-CAMERA_TO_REAR_M, 0.05, 12):
+        for s in np.linspace(-half, half, 5):
+            pts.append((plant.x + a * sh + s * ch, plant.z + a * ch - s * sh))
+    return pts
+
+
+def _yard_gap(plant: WallePlant, yard: Sequence[YardBox]) -> float:
+    """Smallest distance from the chassis to a yard box; <= 0 is a hit."""
+    best = float("inf")
+    for px, pz in _footprint_points(plant):
+        for b in yard:
+            dx = max(abs(px - b.x) - 0.5 * b.w, 0.0)
+            dz = max(abs(pz - b.z) - 0.5 * b.d, 0.0)
+            inside = abs(px - b.x) <= 0.5 * b.w and abs(pz - b.z) <= 0.5 * b.d
+            best = min(best, -1.0 if inside else math.hypot(dx, dz))
+    return best
+
+
+def _yard_corridor(plant: WallePlant, yard: Sequence[YardBox]) -> float:
+    """Depth corridor range to the nearest box straight ahead of the chassis."""
+    corridor = 8.0
+    sh, ch = math.sin(plant.heading), math.cos(plant.heading)
+    for b in yard:
+        dx = b.x - plant.x
+        dz = b.z - plant.z
+        ahead = dx * sh + dz * ch - 0.5 * b.d
+        side = dx * ch - dz * sh
+        if 0.3 < ahead < corridor and abs(side) < 0.5 * (WIDTH_M + b.w) + 0.05:
+            corridor = ahead
+    return corridor
 
 
 def _corridor(plant: WallePlant, boxes: Sequence[Box]) -> float:
@@ -1349,6 +1452,87 @@ def bridge_stop_hole_cuts_motors() -> str:
     return "STOP_HOLE: motors (126, 126) and the bridge leg paused"
 
 
+def waypoint_yard_detour_wheelbarrow() -> str:
+    """A wheelbarrow on the line: the leg goes round it and finishes."""
+    with Hil() as hil:
+        hil.yard = [YardBox(x=0.0, z=7.0, w=0.70, d=1.40, h=0.80)]
+        hil.arm_rc()
+        hil.settle(0.6)
+        hil.route([_drive_seg("yard", 16.0, arrival=1.0, speed=40)], name="detour")
+        states: set = set()
+        peak_x = 0.0
+        detour_bytes = []
+        for _ in range(900):
+            hil.tick()
+            row = hil.last()
+            states.add(row["detour_state"])
+            peak_x = max(peak_x, abs(row["x"]))
+            if row["detour_state"] in ("DETOUR_LEFT", "DETOUR_RIGHT"):
+                detour_bytes.append(0.5 * (row["left"] + row["right"]) - N)
+            if row["route_state"] == RouteMissionState.COMPLETE.value:
+                break
+        row = hil.last()
+        _require(not hil.collided, f"hit the wheelbarrow (gap {hil.yard_min_gap_m:.2f} m)")
+        _require(
+            states & {"DETOUR_LEFT", "DETOUR_RIGHT"},
+            f"never detoured: {sorted(s for s in states if s)}",
+        )
+        _require("STOP_BLOCKED" not in states, "stopped instead of detouring")
+        _require(hil.yard_min_gap_m >= 0.15, f"passed {hil.yard_min_gap_m:.2f} m from the box")
+        _require(peak_x <= 1.6, f"left the 1.5 m corridor: {peak_x:.2f} m")
+        _require(detour_bytes and max(detour_bytes) <= 40, f"detour ran above creep: {max(detour_bytes or [0])}")
+        _require(
+            row["route_state"] == RouteMissionState.COMPLETE.value,
+            f"route {row['route_state']} pause={row['route_pause']} at z={row['z']:.1f}",
+        )
+        _require(abs(row["x"]) <= 0.6, f"finished {row['x']:.2f} m off the line")
+    return (
+        f"detoured {peak_x:.2f} m, gap {hil.yard_min_gap_m:.2f} m, "
+        f"finished x={row['x']:+.2f} m"
+    )
+
+
+def waypoint_blocked_person_no_detour() -> str:
+    """A person on the line: neutral, no weave, route pauses on the timeout."""
+    with Hil() as hil:
+        hil.yard = [YardBox(x=0.0, z=9.0, w=0.5, d=0.4, h=1.7, living=True)]
+        hil.arm_rc()
+        hil.settle(0.6)
+        hil.route([_drive_seg("yard", 16.0, arrival=1.0, speed=40)], name="person_line")
+        drove = False
+        stopped_at = None
+        states: set = set()
+        for _ in range(300):
+            hil.tick()
+            row = hil.last()
+            states.add(row["detour_state"])
+            if not _neutral(row):
+                drove = True
+                _require(stopped_at is None, f"moved again after STOP_BLOCKED: {_bytes(row)}")
+            if row["detour_state"] == "STOP_BLOCKED" and stopped_at is None:
+                stopped_at = row["z"]
+                _require(
+                    str(row["detour_reason"]).startswith("living"),
+                    f"stop reason {row['detour_reason']}",
+                )
+            if stopped_at is not None:
+                _require(_neutral(row) or row["route_state"] != RouteMissionState.RUNNING.value,
+                         f"STOP_BLOCKED left {_bytes(row)}")
+            if row["route_state"] == RouteMissionState.PAUSED.value:
+                break
+        row = hil.last()
+        _require(drove, "leg never drove before the person came into view")
+        _require(stopped_at is not None, "never reported STOP_BLOCKED")
+        _require(not states & {"DETOUR_LEFT", "DETOUR_RIGHT", "RETURNING"}, f"weaved: {states}")
+        _require(abs(row["x"]) <= 0.05, f"drifted sideways {row['x']:.2f} m")
+        gap = 9.0 - 0.2 - row["z"]
+        _require(gap >= 2.5, f"stopped {gap:.2f} m from the person")
+        _require(row["route_state"] == RouteMissionState.PAUSED.value, f"route {row['route_state']}")
+        _require(row["route_pause"] == "waypoint_timeout:blocked", f"pause {row['route_pause']}")
+        _require(_neutral(row), f"paused route left {_bytes(row)}")
+    return f"STOP_BLOCKED {gap:.1f} m short, no weave, paused on blocked timeout"
+
+
 SCENARIOS = {
     "wifi_lossy_pixel": wifi_lossy_pixel,
     "charger_plug_pauses_route": charger_plug_pauses_route,
@@ -1364,6 +1548,8 @@ SCENARIOS = {
     "garage_to_barn_eight_legs": garage_to_barn_eight_legs,
     "charger_lead_unconfirmed_refuses_exit": charger_lead_unconfirmed_refuses_exit,
     "bridge_stop_hole_cuts_motors": bridge_stop_hole_cuts_motors,
+    "waypoint_yard_detour_wheelbarrow": waypoint_yard_detour_wheelbarrow,
+    "waypoint_blocked_person_no_detour": waypoint_blocked_person_no_detour,
 }
 
 
