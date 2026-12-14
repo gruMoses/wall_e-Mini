@@ -9,6 +9,8 @@ GATE_PASS and MANUAL appears only when the route is finished or aborted.
 from __future__ import annotations
 
 import json
+import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -217,11 +219,11 @@ class Rig:
         self.ctrl._gate_pass_result = {"frame_ts": 1e12, "analysis": {}}
         self.ch3 = 1900
 
-    def tick(self, *, quality=4, lat=HERE[0], lon=HERE[1]):
+    def tick(self, *, quality=4, lat=HERE[0], lon=HERE[1], ch4_us=1000):
         import time
         self.ctrl._gps_reading = _gps(lat, lon, quality)
         rc = RCInputs(
-            ch1_us=1500, ch2_us=1500, ch3_us=self.ch3, ch4_us=1000, ch5_us=1000,
+            ch1_us=1500, ch2_us=1500, ch3_us=self.ch3, ch4_us=ch4_us, ch5_us=1000,
             last_update_mono_s=time.monotonic(),
         )
         return self.ctrl.process(rc)
@@ -664,3 +666,237 @@ def test_start_route_mission_refuses_a_live_route():
     rig.tick()
     assert rig.ctrl.get_route_mission_status()["route"] == "second_route"
     assert rig.ctrl.get_route_mission_status()["state"] == "RUNNING"
+
+
+# ------------------------------------------------- wave 4 safety review
+
+
+def _pivot(left, right) -> bool:
+    return (int(left) - CENTER_OUTPUT_VALUE) * (int(right) - CENTER_OUTPUT_VALUE) < 0
+
+
+class _SafeDeck:
+    """Bridge analyzer double. ``allow`` False means a stale frame must not be read."""
+
+    def __init__(self):
+        self.allow = True
+        self.calls = 0
+
+    def step(self, *_a, **_k):
+        self.calls += 1
+        if not self.allow:
+            return None, SimpleNamespace(verdict=SimpleNamespace(value="SAFE"))
+        return None, SimpleNamespace(verdict=SimpleNamespace(value="SAFE"))
+
+
+def _feed_deck(ctrl, *, age_s: float = 0.0):
+    import time
+    if not isinstance(getattr(ctrl, "_bridge_analyzer", None), _SafeDeck):
+        ctrl._bridge_analyzer = _SafeDeck()
+    ctrl.set_bridge_depth(object(), timestamp_s=time.monotonic() - age_s)
+
+
+def _arm_follow(ctrl):
+    from config import FollowMeConfig
+    from pi_app.control.follow_me import FollowMeController, PersonDetection
+    ctrl._follow_me = FollowMeController(FollowMeConfig())
+    ctrl.set_person_detections([
+        PersonDetection(0.0, 3.0, 0.9, (0.4, 0.2, 0.6, 0.8)),
+    ])
+
+
+class _Gesture:
+    phase_name = "IDLE"
+    is_active = False
+
+    def update(self, _hand):
+        from pi_app.control.gesture_control import GestureEvent
+        return GestureEvent.ACTIVATE
+
+    def get_status(self):
+        return {"event": "ACTIVATE"}
+
+    def notify_external_deactivation(self):
+        pass
+
+
+def _assert_follow_blocked(rig, mode: str):
+    """ch4, the web start, and the gesture all leave the leg alone."""
+    _arm_follow(rig.ctrl)
+    rig.ctrl._gesture = _Gesture()
+    _cmd, _events, telem = rig.tick(ch4_us=1900)
+    assert rig.ctrl._mode == mode
+    assert rig.ctrl._mode != "FOLLOW_ME"
+    assert rig.ctrl._safety_state.follow_me_active is False
+    assert telem.get("follow_me_activation_blocked") in ("route_mission", "route_leg")
+    assert rig.ctrl.activate_follow_me() is False
+    assert rig.ctrl._mode == mode
+    _cmd, _events, telem = rig.tick()
+    gesture = telem.get("gesture") or {}
+    assert gesture.get("event_reason") == "blocked_route"
+    assert rig.ctrl._mode == mode
+    assert rig.ctrl._mode != "FOLLOW_ME"
+
+
+def test_follow_me_cannot_hijack_an_active_route_leg():
+    """BRIDGE_CROSS, the indoor local path, and LOCK_RUN stay the route's."""
+    bridge = Rig()
+    _feed_deck(bridge.ctrl)
+    assert bridge.ctrl.start_route_mission(_route([
+        {"id": "deck", "type": "BRIDGE_CROSS", "distance_m": 4.0},
+    ]))[0]
+    bridge.tick()
+    assert bridge.ctrl._mode == "BRIDGE_CROSS"
+    assert bridge.ctrl.get_route_mission_status()["state"] == "RUNNING"
+    _feed_deck(bridge.ctrl)
+    _assert_follow_blocked(bridge, "BRIDGE_CROSS")
+    assert bridge.ctrl.get_route_mission_status()["state"] == "RUNNING"
+
+    indoor = Rig()
+    import time
+    indoor.ctrl.set_route_bev(3.0, 6.0, 2.5, stamp_mono_s=time.monotonic())
+    assert indoor.ctrl.start_route_mission(
+        _route([{"id": "garage", "type": "EXIT_INDOOR", "distance_m": 2.0, "heading_deg": 0.0}]),
+        charger_lead_unplugged_confirmed=True,
+    )[0]
+    indoor.tick()
+    assert indoor.ctrl._mode == "EXIT_INDOOR"
+    assert indoor.ctrl.get_route_mission_status()["state"] == "RUNNING"
+    indoor.ctrl.set_route_bev(3.0, 6.0, 2.5, stamp_mono_s=time.monotonic())
+    _assert_follow_blocked(indoor, "EXIT_INDOOR")
+
+    lock = Rig()
+    assert lock.ctrl.start_route_mission(_route([
+        {"id": "outdoor", "type": "LOCK_RUN"},
+    ]))[0]
+    lock.tick()
+    assert lock.ctrl._mode == "LOCK_RUN"
+    assert lock.ctrl.get_route_mission_status()["state"] == "RUNNING"
+    _assert_follow_blocked(lock, "LOCK_RUN")
+
+    # The mode string itself is enough when no mission object is installed.
+    bare = Rig()
+    _arm_follow(bare.ctrl)
+    bare.ctrl._mode = "LOCAL_PATH"
+    assert bare.ctrl.activate_follow_me() is False
+    assert bare.ctrl._mode == "LOCAL_PATH"
+
+
+def test_stale_bridge_depth_fails_closed_and_drop_clears_it():
+    import time
+    rig = Rig()
+    ctrl = rig.ctrl
+    assert type(ctrl._sense_lock) is type(threading.Lock())
+    before = time.monotonic()
+    ctrl.set_bridge_depth("frame")
+    after = time.monotonic()
+    assert before <= ctrl._bridge_depth_ts <= after
+    assert not ctrl._bridge_depth_is_stale(100.0, 100.5)
+    assert ctrl._bridge_depth_is_stale(100.0, 100.5 + 1e-9)
+    ctrl.set_route_bev(1.0, 2.0, 3.0, stamp_mono_s=4.0)
+    assert ctrl._route_bev_tuple()[0] == 4.0
+
+    _feed_deck(ctrl)
+    assert ctrl.start_route_mission(_route([
+        {"id": "deck", "type": "BRIDGE_CROSS", "distance_m": 4.0},
+    ]))[0]
+    rig.tick()
+    assert ctrl._mode == "BRIDGE_CROSS"
+    _feed_deck(ctrl)
+    _cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "RUNNING"
+    assert ctrl._bridge_verdict == "SAFE"
+    calls = ctrl._bridge_analyzer.calls
+    ctrl._bridge_analyzer.allow = False
+    ctrl.set_bridge_depth(object(), timestamp_s=time.monotonic() - 1.0)
+    cmd, _events, telem = rig.tick()
+    assert ctrl._bridge_analyzer.calls == calls
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert telem["route_mission"]["pause_reason"] == "STOP_UNSUPPORTED"
+    assert (cmd.left_byte, cmd.right_byte) == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+    assert rig.motor.commands[-1] == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+    assert ctrl._bridge_depth is None
+    assert ctrl._bridge_depth_ts is None
+    assert ctrl._bridge_verdict is None
+
+    ctrl.set_bridge_depth(object(), timestamp_s=time.monotonic())
+    ctrl._bridge_verdict = "SAFE"
+    ctrl._drop_route_legs()
+    assert ctrl._bridge_depth is None
+    assert ctrl._bridge_depth_ts is None
+    assert ctrl._bridge_verdict is None
+
+
+def test_bridge_cross_post_slew_cannot_emit_an_opposite_track_pivot():
+    """A pivot already in the slew state must not reach the motors on the deck."""
+    import time
+    rig = Rig()
+    ctrl = rig.ctrl
+    ctrl._slew_last_left = 40
+    ctrl._slew_last_right = 210
+    ctrl._slew_initialized = True
+    ctrl._slew_seen_non_neutral = True
+    ctrl._slew_last_update = time.monotonic()
+    assert _pivot(40, 210)
+    _feed_deck(ctrl)
+    assert ctrl.start_route_mission(_route([
+        {"id": "deck", "type": "BRIDGE_CROSS", "distance_m": 4.0},
+    ]))[0]
+    cmd, _events, telem = rig.tick()
+    assert telem["mode"] == "BRIDGE_CROSS"
+    assert not _pivot(cmd.left_byte, cmd.right_byte)
+    assert not _pivot(*rig.motor.commands[-1])
+    assert (cmd.left_byte, cmd.right_byte) != (40, 210)
+
+    # Already on the deck: the limiter still holds the opposite pair (dt ~ 0)
+    # and the post-slew strip is what the motors see.
+    ctrl._slew_last_left = 40
+    ctrl._slew_last_right = 210
+    ctrl._slew_initialized = True
+    ctrl._slew_seen_non_neutral = True
+    ctrl._slew_last_update = time.monotonic()
+    _feed_deck(ctrl)
+    cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "RUNNING"
+    assert not _pivot(cmd.left_byte, cmd.right_byte)
+    assert not _pivot(ctrl._slew_last_left, ctrl._slew_last_right)
+    assert rig.motor.commands[-1] == (cmd.left_byte, cmd.right_byte)
+    assert cmd.left_byte >= CENTER_OUTPUT_VALUE
+    assert cmd.right_byte > CENTER_OUTPUT_VALUE
+
+
+def test_bridge_cross_without_distance_holds_neutral():
+    rig = Rig()
+    assert rig.ctrl.start_route_mission(_route([
+        {"id": "deck", "type": "BRIDGE_CROSS"},
+    ]))[0]
+    cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert telem["route_mission"]["pause_reason"] == "bridge_missing_distance"
+    assert (cmd.left_byte, cmd.right_byte) == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+    assert rig.motor.commands[-1] == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+    cmd, _events, telem = rig.tick()
+    assert telem["route_mission"]["state"] == "PAUSED"
+    assert (cmd.left_byte, cmd.right_byte) == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+
+    # The leg controller also refuses a creep if a bad length is installed
+    # under it without the supervisor's pause.
+    rig.ctrl._route_mission = None
+    rig.ctrl._route_force_hold = False
+    rig.ctrl._mode = "BRIDGE_CROSS"
+    rig.ctrl._bridge_distance_m = None
+    rig.ctrl._bridge_verdict = "SAFE"
+    rig.ctrl._bridge_contract_ok = True
+    rig.ctrl._bridge_completed = False
+    rig.ctrl._slew_last_left = CENTER_OUTPUT_VALUE
+    rig.ctrl._slew_last_right = CENTER_OUTPUT_VALUE
+    cmd, _events, _telem = rig.tick()
+    assert (cmd.left_byte, cmd.right_byte) == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
+
+    rig.ctrl._mode = "BRIDGE_CROSS"
+    rig.ctrl._route_force_hold = False
+    rig.ctrl._bridge_distance_m = 0.0
+    rig.ctrl._bridge_verdict = "SAFE"
+    rig.ctrl._bridge_contract_ok = True
+    cmd, _events, _telem = rig.tick()
+    assert (cmd.left_byte, cmd.right_byte) == (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)

@@ -49,6 +49,7 @@ from pi_app.control.route_schema import (
     EXIT_INDOOR,
     LOCK_RUN,
     RouteSchemaError,
+    RouteSegment,
     RouteV2,
     dump_route_v2,
     load_route_v2,
@@ -908,7 +909,7 @@ def test_lock_run_pauses_if_the_displacement_lock_comes_back_on():
 
 def test_bridge_cross_starts_with_no_detour_and_no_pivot_and_completes_when_clear():
     mission = RouteMission(parse_route_v2(route_obj([
-        {"id": "bridge", "type": "BRIDGE_CROSS",
+        {"id": "bridge", "type": "BRIDGE_CROSS", "distance_m": 6.0,
          "waypoints": [{"lat": 44.05, "lon": -123.1, "name": ""}],
          "detour_allowed": False, "allow_in_place_pivot": False},
     ])))
@@ -937,7 +938,9 @@ def test_bridge_cross_starts_with_no_detour_and_no_pivot_and_completes_when_clea
 
 @pytest.mark.parametrize("verdict", ["STOP_HOLE", "STOP_EDGE", "STOP_OBSTACLE", "STOP_UNSUPPORTED"])
 def test_bridge_cross_pauses_immediately_on_a_stop_verdict(verdict):
-    mission = RouteMission(parse_route_v2(route_obj([{"id": "bridge", "type": "BRIDGE_CROSS"}])))
+    mission = RouteMission(parse_route_v2(route_obj([
+        {"id": "bridge", "type": "BRIDGE_CROSS", "distance_m": 4.0},
+    ])))
     rig = Rig()
     rig.tick(mission, request=RouteMissionRequest.START)
     out = rig.tick(mission, active_mode="BRIDGE_CROSS", bridge_verdict="SAFE")
@@ -958,7 +961,9 @@ def test_bridge_cross_pauses_immediately_on_a_stop_verdict(verdict):
 
 
 def test_bridge_cross_refuses_to_start_onto_a_hole():
-    mission = RouteMission(parse_route_v2(route_obj([{"id": "bridge", "type": "BRIDGE_CROSS"}])))
+    mission = RouteMission(parse_route_v2(route_obj([
+        {"id": "bridge", "type": "BRIDGE_CROSS", "distance_m": 4.0},
+    ])))
     rig = Rig()
     out = rig.tick(
         mission,
@@ -970,8 +975,33 @@ def test_bridge_cross_refuses_to_start_onto_a_hole():
     assert ACTION_START_BRIDGE_CROSS not in rig.actions
 
 
-def test_bridge_cross_pauses_on_an_in_place_pivot_or_a_detour():
+def test_bridge_cross_without_a_positive_distance_pauses():
+    """No length, or a non-positive length, never starts a creep."""
     mission = RouteMission(parse_route_v2(route_obj([{"id": "bridge", "type": "BRIDGE_CROSS"}])))
+    rig = Rig()
+    out = rig.tick(
+        mission, request=RouteMissionRequest.START, bridge_verdict="SAFE",
+    )
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == "bridge_missing_distance"
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+    assert ACTION_START_BRIDGE_CROSS not in rig.actions
+
+    zero = RouteMission(RouteV2(
+        name="deck",
+        segments=(RouteSegment(id="bridge", type=BRIDGE_CROSS, distance_m=0.0),),
+    ))
+    rig = Rig()
+    out = rig.tick(zero, request=RouteMissionRequest.START, bridge_verdict="SAFE")
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == "bridge_missing_distance"
+    assert ACTION_START_BRIDGE_CROSS not in rig.actions
+
+
+def test_bridge_cross_pauses_on_an_in_place_pivot_or_a_detour():
+    mission = RouteMission(parse_route_v2(route_obj([
+        {"id": "bridge", "type": "BRIDGE_CROSS", "distance_m": 4.0},
+    ])))
     rig = Rig()
     rig.tick(mission, request=RouteMissionRequest.START)
     out = rig.tick(
@@ -983,7 +1013,9 @@ def test_bridge_cross_pauses_on_an_in_place_pivot_or_a_detour():
     assert out.state is RouteMissionState.PAUSED
     assert out.pause_reason == "bridge_pivot"
 
-    mission = RouteMission(parse_route_v2(route_obj([{"id": "bridge", "type": "BRIDGE_CROSS"}])))
+    mission = RouteMission(parse_route_v2(route_obj([
+        {"id": "bridge", "type": "BRIDGE_CROSS", "distance_m": 4.0},
+    ])))
     rig = Rig()
     rig.tick(mission, request=RouteMissionRequest.START)
     out = rig.tick(
@@ -1026,7 +1058,7 @@ def test_eight_leg_route_never_hops_through_manual():
         drive_seg("yard", n=1),
         gate_seg("red_gate", "watch"),
         drive_seg("pasture", n=1),
-        {"id": "bridge", "type": "BRIDGE_CROSS"},
+        {"id": "bridge", "type": "BRIDGE_CROSS", "distance_m": 8.0},
         gate_seg("wire_gate", "operator"),
         indoor_seg("barn", "ENTER_INDOOR"),
     ]))
@@ -1128,9 +1160,14 @@ def test_a_gate_that_never_starts_pauses():
 
 
 def test_autonomy_lost_mid_leg_pauses():
+    """FOLLOW_ME is not a route mode. MANUAL is not either."""
     mission, rig = _running_drive_mission()
     out = rig.tick(mission, active_mode="FOLLOW_ME")
-    assert out.state is RouteMissionState.RUNNING   # still autonomous
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == "autonomy_lost:FOLLOW_ME"
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+
+    mission, rig = _running_drive_mission()
     out = rig.tick(mission, active_mode="MANUAL")
     assert out.state is RouteMissionState.PAUSED
     assert out.pause_reason == "autonomy_lost:MANUAL"

@@ -91,6 +91,16 @@ ROUTE_LEG_BLOCKED_TIMEOUT_S = 15.0
 # Indoor, lock-run and bridge legs. Same strings RouteMission treats as
 # autonomous, so a segment boundary never has to pass through MANUAL.
 _ROUTE_LEG_MODES = (EXIT_INDOOR, ENTER_INDOOR, LOCK_RUN, BRIDGE_CROSS)
+# FOLLOW_ME must not take these. GATE_PASS is refused on its own path
+# (a standalone pass ends). A running route is refused as well, including
+# while the mode is still WAYPOINT_NAV.
+_FOLLOW_ME_BLOCKED_LEG_MODES = frozenset({
+    "LOCAL_PATH",
+    EXIT_INDOOR,
+    ENTER_INDOOR,
+    LOCK_RUN,
+    BRIDGE_CROSS,
+})
 # Straight creep on the deck. No yaw: an in-place pivot is not available.
 _BRIDGE_CREEP_MPS = 0.30
 _BRIDGE_ARRIVE_M = 0.05
@@ -551,7 +561,14 @@ class Controller:
         self._lock_out = None
         self._lock_displacement_violation = False
         self._bridge_analyzer: Optional[BridgeSupportAnalyzer] = None
+        # Vision thread writes BEV and bridge depth. The control thread reads
+        # them. Not _route_lock: that lock is held around the mission object.
+        self._sense_lock = threading.Lock()
         self._bridge_depth: Optional[dict] = None
+        self._bridge_depth_ts: Optional[float] = None
+        # A deck frame older than this is not a SAFE deck. The control tick
+        # passes its own clock so a simulated monotonic clock stays consistent.
+        self.bridge_depth_max_age_s = 0.5
         self._bridge_verdict: Optional[str] = None
         self._bridge_completed = False
         self._bridge_travelled = 0.0
@@ -1087,6 +1104,28 @@ class Controller:
             return False
         return bool(self._person_detections)
 
+    def _follow_me_route_block(self) -> Optional[str]:
+        """Why FOLLOW_ME must not start, or None.
+
+        A live route (RUNNING or PAUSED) owns the robot. So does a local-path,
+        lock-run or bridge leg, even if the mission object is already gone.
+        GATE_PASS is handled by the caller: a standalone pass ends instead of
+        becoming follow-me.
+        """
+        if self._route_owns_mode():
+            return "route_mission"
+        if self._mode in _FOLLOW_ME_BLOCKED_LEG_MODES:
+            return "route_leg"
+        return None
+
+    def _refuse_follow_me_start(self, reason: str, telemetry: dict, mono_now: float) -> None:
+        """Stay in the current mode. A refused ch4 edge still latches."""
+        self._safety_state.set_follow_me_active(False)
+        self._mark_follow_me_ended()
+        telemetry["follow_me_activation_blocked"] = reason
+        self._note_follow_me_refusal(reason, mono_now)
+        _logger.warning("FOLLOW_ME start refused: %s", reason)
+
     def activate_follow_me(self) -> bool:
         """Enter FOLLOW_ME mode from web UI. Returns True if activated."""
         if (
@@ -1094,6 +1133,10 @@ class Controller:
             and self._safety_state.is_armed
             and self._follow_me_target_present()
         ):
+            route_block = self._follow_me_route_block()
+            if route_block is not None:
+                _logger.warning("FOLLOW_ME start refused: %s", route_block)
+                return False
             if self._operator_estop_latched():
                 _logger.warning("FOLLOW_ME start refused: phone E-STOP latched")
                 return False
@@ -1773,28 +1816,51 @@ class Controller:
             stamp = float(time.monotonic() if stamp_mono_s is None else stamp_mono_s)
         except (TypeError, ValueError):
             stamp = float("nan")
-        self._route_bev = {
+        sample = {
             "free_lane_m": free_lane_m,
             "forward_clear_m": forward_clear_m,
             "overhead_clearance_m": overhead_clearance_m,
             "stamp": stamp,
         }
+        with self._sense_lock:
+            self._route_bev = sample
 
-    def set_bridge_depth(self, depth_u16, intrinsics=None, dx: float = 0.0) -> None:
+    def set_bridge_depth(
+        self,
+        depth_u16,
+        intrinsics=None,
+        dx: float = 0.0,
+        timestamp_s: Optional[float] = None,
+    ) -> None:
         """Latest depth frame for BridgeSupportAnalyzer. None clears it.
 
-        The analyzer judges the deck. It does not command the tracks.
+        ``timestamp_s`` defaults to ``time.monotonic()``. The control tick
+        compares it with its own clock. A frame older than
+        ``bridge_depth_max_age_s`` is not reused. The analyzer judges the
+        deck. It does not command the tracks.
         """
-        if depth_u16 is None:
-            self._bridge_depth = None
-            if self._mode != BRIDGE_CROSS:
+        if timestamp_s is None:
+            stamp = time.monotonic()
+        else:
+            try:
+                stamp = float(timestamp_s)
+            except (TypeError, ValueError):
+                stamp = float("nan")
+        with self._sense_lock:
+            if depth_u16 is None:
+                self._bridge_depth = None
+                self._bridge_depth_ts = None
+                # Drop the verdict with the frame. A later tick must not
+                # keep driving on a SAFE that no longer has a sample.
                 self._bridge_verdict = None
-            return
-        self._bridge_depth = {
-            "depth": depth_u16,
-            "intrinsics": intrinsics,
-            "dx": dx,
-        }
+                return
+            self._bridge_depth_ts = stamp
+            self._bridge_depth = {
+                "depth": depth_u16,
+                "intrinsics": intrinsics,
+                "dx": dx,
+                "timestamp_s": stamp,
+            }
 
     def _route_segment_type(self) -> Optional[str]:
         mission = self._route_mission
@@ -1865,7 +1931,9 @@ class Controller:
         return gps.fix_quality, fresh, epoch, cog, sog
 
     def _route_bev_tuple(self) -> tuple:
-        bev = self._route_bev if isinstance(self._route_bev, dict) else {}
+        with self._sense_lock:
+            bev = self._route_bev if isinstance(self._route_bev, dict) else {}
+            bev = dict(bev)
         return (
             bev.get("stamp"),
             bev.get("free_lane_m"),
@@ -1873,17 +1941,44 @@ class Controller:
             bev.get("overhead_clearance_m"),
         )
 
-    def _refresh_bridge_verdict(self) -> None:
-        """Run the analyzer when a bridge leg is current. Fail closed."""
+    def _bridge_depth_is_stale(self, ts: Optional[float], now: float) -> bool:
+        """True when ``ts`` is not a fresh sample on the control tick's clock."""
+        try:
+            stamp = float(ts)
+            current = float(now)
+            limit = float(self.bridge_depth_max_age_s)
+        except (TypeError, ValueError):
+            return True
+        if not math.isfinite(stamp) or not math.isfinite(current) or not math.isfinite(limit):
+            return True
+        age = current - stamp
+        if age < 0.0:
+            return True
+        return age > limit
+
+    def _refresh_bridge_verdict(self, now: float) -> None:
+        """Run the analyzer when a bridge leg is current. Fail closed.
+
+        ``now`` is the control tick's clock (``time.monotonic()`` in
+        ``process``, or the simulated clock when that is patched). A stored
+        frame older than ``bridge_depth_max_age_s`` becomes
+        ``STOP_UNSUPPORTED``. It is not analyzed and its old SAFE is not kept.
+        """
         on_bridge = self._mode == BRIDGE_CROSS or self._route_segment_type() == BRIDGE_CROSS
-        frame = self._bridge_depth
+        with self._sense_lock:
+            frame = self._bridge_depth
+            ts = self._bridge_depth_ts
+            if isinstance(frame, dict):
+                frame = dict(frame)
         if not on_bridge or not isinstance(frame, dict):
-            if self._mode != BRIDGE_CROSS:
+            # No sample. Do not keep a previous SAFE.
+            with self._sense_lock:
                 self._bridge_verdict = None
             return
         depth = frame.get("depth")
-        if depth is None:
-            self._bridge_verdict = "STOP_UNSUPPORTED"
+        if depth is None or self._bridge_depth_is_stale(ts, now):
+            with self._sense_lock:
+                self._bridge_verdict = "STOP_UNSUPPORTED"
             return
         if self._bridge_analyzer is None:
             self._bridge_analyzer = BridgeSupportAnalyzer()
@@ -1897,10 +1992,12 @@ class Controller:
                 depth, intr, dx=dx, dy=0.0, dyaw=0.0,
             )
             verdict = getattr(report, "verdict", None)
-            self._bridge_verdict = verdict.value if hasattr(verdict, "value") else str(verdict or "")
+            verdict_s = verdict.value if hasattr(verdict, "value") else str(verdict or "")
         except Exception:
             _logger.exception("bridge support analyzer failed; stopping the deck leg")
-            self._bridge_verdict = "STOP_UNSUPPORTED"
+            verdict_s = "STOP_UNSUPPORTED"
+        with self._sense_lock:
+            self._bridge_verdict = verdict_s
 
     def _advance_route_legs(self, mono_now: float) -> None:
         """Tick a leg that is already running. A START ticks itself once."""
@@ -1971,6 +2068,17 @@ class Controller:
             _logger.exception("lock run tick failed")
             self._lock_out = None
 
+    def _clear_bridge_sense(self) -> None:
+        """Drop the deck frame and its verdict.
+
+        Called when a bridge leg starts, ends, pauses or aborts, and whenever
+        the other route legs are dropped. The next tick needs a new frame.
+        """
+        with self._sense_lock:
+            self._bridge_depth = None
+            self._bridge_depth_ts = None
+            self._bridge_verdict = None
+
     def _drop_route_legs(self) -> None:
         self._local_path = None
         self._local_out = None
@@ -1981,9 +2089,11 @@ class Controller:
         self._bridge_distance_m = None
         self._bridge_heading = None
         self._bridge_contract_ok = True
+        self._clear_bridge_sense()
 
     def _route_start_local(self, payload: dict, mono_now: float) -> None:
         """Install one indoor leg and enter its mode. No motor bytes."""
+        self._clear_bridge_sense()
         kind = str(payload.get("kind") or "")
         self._lock_run = None
         self._lock_out = None
@@ -2012,6 +2122,7 @@ class Controller:
 
     def _route_start_lock(self, payload: dict, mono_now: float) -> None:
         """Install the lock run. Displacement lock stays off. No motor bytes."""
+        self._clear_bridge_sense()
         self._local_path = None
         self._local_out = None
         self._route_nav_live = False
@@ -2023,8 +2134,18 @@ class Controller:
         self._mode = LOCK_RUN
         self._tick_lock(mono_now, LegRequest.START)
 
+    def _bridge_distance_ok(self) -> bool:
+        """True only for a finite length the deck creep is allowed to finish."""
+        dist = self._bridge_distance_m
+        try:
+            value = float(dist)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(value) and value > 0.0
+
     def _route_start_bridge(self, payload: dict, mono_now: float) -> None:
         """Enter BRIDGE_CROSS. Detour and in-place pivot stay off."""
+        entered = self._mode != BRIDGE_CROSS
         self._local_path = None
         self._local_out = None
         self._lock_run = None
@@ -2033,6 +2154,9 @@ class Controller:
         self._bridge_completed = False
         self._bridge_travelled = 0.0
         self._bridge_heading = None
+        # The frame that justified the start is not kept. The next tick needs
+        # a new one, so a SAFE from the previous leg cannot creep this one.
+        self._clear_bridge_sense()
         dist = payload.get("distance_m")
         try:
             self._bridge_distance_m = float(dist) if dist is not None else None
@@ -2050,12 +2174,18 @@ class Controller:
         if fresh:
             self._bridge_heading = heading
         self._mode = BRIDGE_CROSS
+        if entered:
+            # The previous leg may have been an opposite-track slew. Pin
+            # neutral before this tick's limiter so that pivot cannot ramp
+            # onto the deck. The release still ramps (seen_non_neutral).
+            self._hold_slew_at_neutral(mono_now)
 
     def _apply_route_action(self, action: Optional[str], payload: dict, mono_now: float) -> None:
         """Carry out one supervisor action. No motor bytes."""
         if action == ACTION_HOLD_AUTONOMOUS:
             self._route_force_hold = True
             self._route_nav_live = False
+            self._clear_bridge_sense()
             if self._route_hold_allowed() and self._mode == "MANUAL":
                 self._mode = "GATE_PASS"
             return
@@ -2123,7 +2253,7 @@ class Controller:
                 dist = self._bridge_distance_m
                 if dist is not None and self._bridge_travelled >= float(dist) - _BRIDGE_ARRIVE_M:
                     self._bridge_completed = True
-            self._refresh_bridge_verdict()
+            self._refresh_bridge_verdict(mono_now)
             self._advance_route_legs(mono_now)
             nav = self._waypoint_nav
             gp_status = self._gate_pass_status if isinstance(self._gate_pass_status, dict) else {}
@@ -3334,6 +3464,8 @@ class Controller:
         if self._mode == LOCK_RUN and self._lock_out is not None:
             return float(self._lock_out.v_cmd), self._lock_out.target_heading_deg
         if self._mode == BRIDGE_CROSS:
+            if not self._bridge_distance_ok():
+                return 0.0, self._bridge_heading
             if not self._bridge_contract_ok or self._bridge_verdict != "SAFE":
                 return 0.0, self._bridge_heading
             if self._bridge_completed:
@@ -4419,7 +4551,11 @@ class Controller:
         gate_pass_mode_change = False
         for ev in events:
             if ev is SafetyEvent.FOLLOW_ME_ENTERED:
-                if self._mode == "GATE_PASS":
+                route_block = self._follow_me_route_block()
+                if route_block is not None:
+                    # Do not leave the route leg. A ch4 edge is not a hijack.
+                    self._refuse_follow_me_start(route_block, telemetry, mono_now)
+                elif self._mode == "GATE_PASS":
                     # A ch4 flip during a pass ends the pass (mode_change, to
                     # MANUAL); it does not start FOLLOW_ME. A restart needs
                     # ch4 low and a new edge, as after any refusal.
@@ -4488,6 +4624,10 @@ class Controller:
                     gesture_event = None  # cannot activate
                     gesture_status["event"] = None
                     gesture_status["event_reason"] = "blocked_disarmed"
+                elif self._follow_me_route_block() is not None:
+                    gesture_event = None
+                    gesture_status["event"] = None
+                    gesture_status["event_reason"] = "blocked_route"
                 elif (
                     self._follow_me is None
                     or not self._follow_me_target_present()
@@ -5155,6 +5295,13 @@ class Controller:
 
             if pack_limit_b is not None:
                 left, right = self._apply_pack_limit(left, right, pack_limit_b, pack_prev, mono_now)
+            if self._mode == BRIDGE_CROSS:
+                # After the limiter. A ramp from an opposite-track slew can
+                # still be a pivot even when the target was stripped. The
+                # bytes stored for the next tick are the ones the motors get.
+                left, right = self._bridge_strip_pivot(int(left), int(right))
+                self._slew_last_left = int(left)
+                self._slew_last_right = int(right)
             if left > MAX_OUTPUT:
                 left = MAX_OUTPUT
             if right > MAX_OUTPUT:

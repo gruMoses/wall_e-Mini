@@ -289,7 +289,7 @@ def farm_route_obj() -> dict:
             {"id": "red_gate", "type": "GATE_PASS", "gate_kind": "farm",
              "start_mode": "watch", **stage},
             {"id": "pasture", "type": "DRIVE_RTK", "waypoints": [dict(wp)]},
-            {"id": "bridge", "type": "BRIDGE_CROSS"},
+            {"id": "bridge", "type": "BRIDGE_CROSS", "distance_m": 4.0},
             {"id": "wire_gate", "type": "GATE_PASS", "gate_kind": "wire",
              "start_mode": "operator", **stage},
             {"id": "barn", "type": "ENTER_INDOOR", "distance_m": 2.0},
