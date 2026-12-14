@@ -1,9 +1,11 @@
 """Phone page for a saved route_v2 mission.
 
 ``GET /routes`` (local-peer only) lists ``GET /api/route/list`` and posts to
-``/api/route/start|pause|resume|stop``. Live state comes from
-``GET /api/route/status`` once a second. The page does not own the mission;
-those endpoints already do.
+``/api/route/start|pause|resume|stop`` plus ``POST /api/route/dry_run``.
+Live state comes from ``GET /api/route/status`` once a second. The page does
+not own the mission; those endpoints already do. A route with an
+``EXIT_INDOOR`` leg keeps START disabled until the charger-lead checkbox is
+checked. Dry-run never commands the robot.
 """
 
 from __future__ import annotations
@@ -57,7 +59,20 @@ ROUTES_HTML = r"""<!DOCTYPE html>
        padding: 10px 14px; }
   ul#routes button.pick small { display: block; font-size: 14px; font-weight: 700; color: #b7c3d6; margin-top: 4px; }
   ul#routes button.pick.on { border-color: #3ddc84; background: #0d3d22; }
-  #go, #pause, #resume, #stop { border: none; border-radius: 16px; color: #fff; font-weight: 900; letter-spacing: 0.3px; }
+  #go, #pause, #resume, #stop, #dry { border: none; border-radius: 16px; color: #fff; font-weight: 900; letter-spacing: 0.3px; }
+  #dry { width: 100%; min-height: 72px; font-size: 22px; background: #243044; color: #fff;
+         border: 3px solid #7db2ff; margin-bottom: 10px; }
+  #dry-out { white-space: pre-wrap; font-size: 16px; font-weight: 800; line-height: 1.4;
+             background: #12151c; border: 3px solid #2c3344; border-radius: 14px;
+             padding: 12px; margin-bottom: 10px; min-height: 0; }
+  #dry-out:empty { display: none; }
+  #dry-out.ok { border-color: #3ddc84; color: #d9ffe8; }
+  #dry-out.bad { border-color: #ff5a6a; color: #ffe1e4; background: #2a1014; }
+  #unplug { display: flex; align-items: flex-start; gap: 14px; background: #ffe14a; color: #111;
+            border: 4px solid #fff; border-radius: 14px; padding: 14px; font-size: 18px;
+            font-weight: 900; line-height: 1.3; margin-bottom: 10px; }
+  #unplug[hidden] { display: none; }
+  #unplug input { width: 32px; height: 32px; flex: 0 0 auto; margin-top: 2px; }
   #go { width: 100%; min-height: 112px; font-size: 28px; background: #148a3c; margin-bottom: 10px; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
   #pause, #resume, #stop { min-height: 84px; font-size: 22px; }
@@ -84,6 +99,12 @@ ROUTES_HTML = r"""<!DOCTYPE html>
   </div>
   <h2>Saved routes</h2>
   <ul id="routes"></ul>
+  <button id="dry" disabled>Dry-Run Check</button>
+  <div id="dry-out"></div>
+  <label id="unplug" hidden>
+    <input id="unplug-box" type="checkbox">
+    <span>I have physically unplugged the charger lead & garage door is open</span>
+  </label>
   <button id="go" disabled>START</button>
   <div class="row">
     <button id="pause">PAUSE</button>
@@ -93,7 +114,7 @@ ROUTES_HTML = r"""<!DOCTYPE html>
   <div id="msg"></div>
 </main>
 <script>
-let busy = false, selected = '';
+let busy = false, selected = '', selectedFile = '', needsUnplug = false;
 const $ = id => document.getElementById(id);
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
@@ -117,23 +138,48 @@ function renderStatus(st) {
   const estop = st && st.phone_estop_latched ? ' · PHONE E-STOP' : '';
   $('detail').textContent = seg + ' · mode ' + mode + (reason ? ' · ' + reason : '') + estop;
 }
+function syncGo() {
+  const box = $('unplug-box');
+  if (!needsUnplug && box.checked) box.checked = false;
+  $('unplug').hidden = !needsUnplug;
+  const confirmed = !needsUnplug || box.checked;
+  $('go').disabled = !selected || !confirmed;
+  $('dry').disabled = !selected;
+}
 function renderList(routes) {
+  let still = false;
   $('routes').innerHTML = routes.length ? routes.map(row => {
     const file = row.file || '';
     const name = stem(file);
     const on = name && name === selected ? ' on' : '';
+    if (on) {
+      still = true;
+      needsUnplug = row.has_exit_indoor === true;
+      selectedFile = file;
+    }
     const count = row.segments == null ? '?' : row.segments;
-    return '<li><button class="pick' + on + '" data-name="' + esc(name) + '">'
+    const exit = row.has_exit_indoor === true ? '1' : '0';
+    return '<li><button class="pick' + on + '" data-name="' + esc(name) + '" data-file="'
+      + esc(file) + '" data-exit="' + exit + '">'
       + esc(row.name || name) + '<small>' + esc(file) + ' · ' + esc(count) + ' segments</small></button></li>';
   }).join('') : '<li>No routes yet. Compile one on Teach.</li>';
+  if (!still) {
+    selected = '';
+    selectedFile = '';
+    needsUnplug = false;
+  }
   document.querySelectorAll('button.pick').forEach(btn => {
     btn.onclick = () => {
       selected = btn.getAttribute('data-name') || '';
-      $('go').disabled = !selected;
+      selectedFile = btn.getAttribute('data-file') || '';
+      needsUnplug = btn.getAttribute('data-exit') === '1';
+      $('dry-out').textContent = '';
+      $('dry-out').className = '';
       document.querySelectorAll('button.pick').forEach(b => b.classList.toggle('on', b === btn));
+      syncGo();
     };
   });
-  $('go').disabled = !selected;
+  syncGo();
 }
 async function poll() {
   try {
@@ -176,7 +222,57 @@ async function post(url, body) {
     poll();
   }
 }
-$('go').onclick = () => { if (selected) post('/api/route/start', {name: selected}); };
+function renderDry(j) {
+  const box = $('dry-out');
+  if (!j || !j.ok) {
+    box.className = 'bad';
+    box.textContent = (j && (j.error || j.reason)) || 'dry-run failed';
+    return;
+  }
+  if ((j.legs || []).some(leg => leg && leg.type === 'EXIT_INDOOR')) {
+    needsUnplug = true;
+    syncGo();
+  }
+  const lines = [j.verdict + ' · ' + j.total_distance_m + ' m'];
+  (j.legs || []).forEach(leg => {
+    const flags = (leg.safety_flags || []).join(', ');
+    lines.push((leg.index + 1) + '. ' + leg.type + ' ' + (leg.id || '')
+      + ' · ' + leg.distance_m + ' m' + (flags ? ' · ' + flags : ''));
+  });
+  (j.warnings || []).forEach(w => lines.push('! ' + w));
+  box.className = j.verdict === 'READY' ? 'ok' : 'bad';
+  box.textContent = lines.join('\n');
+}
+async function dryRun() {
+  if (!selectedFile || busy) return;
+  busy = true;
+  $('msg').textContent = '';
+  try {
+    const r = await fetch('/api/route/dry_run', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({route: selectedFile})});
+    const j = await r.json();
+    renderDry(j);
+    if (!j.ok) $('msg').textContent = j.error || j.reason || 'dry-run failed';
+  } catch (e) {
+    $('dry-out').className = 'bad';
+    $('dry-out').textContent = 'network error';
+    $('msg').textContent = 'network error';
+  } finally {
+    busy = false;
+  }
+}
+$('unplug-box').onchange = syncGo;
+$('dry').onclick = dryRun;
+$('go').onclick = () => {
+  if (!selected) return;
+  const body = {name: selected};
+  if (needsUnplug) {
+    if (!$('unplug-box').checked) return;
+    body.charger_lead_unplugged_confirmed = true;
+  }
+  post('/api/route/start', body);
+};
 $('pause').onclick = () => post('/api/route/pause', {reason: 'operator_pause'});
 $('resume').onclick = () => post('/api/route/resume', {});
 $('stop').onclick = () => post('/api/route/stop', {});
