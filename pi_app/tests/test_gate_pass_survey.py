@@ -746,9 +746,9 @@ def test_1557_dual_opening_jitter_is_refused_parked():
 # ---------------------------------------------------------------- 7 real snapshots
 
 
-def _snapshot(name):
+def _snapshot(name, folder=None):
     cv2 = pytest.importorskip("cv2")
-    path = SNAPS / name
+    path = (folder or SNAPS) / name
     if not path.exists():
         pytest.skip(f"{path} missing")
     d = np.load(path, allow_pickle=False)
@@ -805,6 +805,36 @@ def test_open_red_gate_snapshot_aims_left_parked():
     assert out.state is GatePassState.AIM
     assert out.yaw_cmd < 0.0 and out.v_cmd == 0.0
     assert _parked(outs[:-1])
+
+
+# Not in SNAPS: tools/preflight_sim.py wants every open gate there to read
+# OPEN without the operator's word.
+EVENING = SNAPS.parent / "gate_snapshots_evening"
+
+
+def _survey(name, folder=None, **kw):
+    depth, rgb, intr, pose = _snapshot(name, folder)
+    cfg = GatePassConfig(require_rgb_in_survey=True)
+    a = analyze_gate_bev(build_bev(depth, intr, pose, cfg, rgb_frame=rgb, **kw), cfg)
+    return a, evaluate_survey(_frames([a] * 23), cfg)
+
+
+def test_evening_sky_blocks_until_the_operator_says_nothing_hangs_above():
+    """Field, 2026-12-15 17:12: an open 2.8 m gate, the post distance smeared
+    over the sky and between treetop twigs at 1.4-1.5 m."""
+    a, (_res, code, _d) = _survey("evening_sky_20261215_open.npz", EVENING)
+    assert a.status is not GateVerdict.OPEN and code == "survey_not_open"
+    a, (res, code, detail) = _survey("evening_sky_20261215_open.npz", EVENING, overhead_clear=True)
+    assert a.status is GateVerdict.OPEN and code is None, (code, detail)
+    assert 2.4 <= a.clear_width_m <= 3.0 and res.side_margin_m >= 0.20
+
+
+@pytest.mark.parametrize("name", [
+    "closed_gate_151953.npz", "gate_snap.npz", "gate_partial.npz", "red_gate_rec0045_closed.npz",
+])
+def test_closed_gates_stay_refused_with_nothing_above(name):
+    _a, (_res, code, _d) = _survey(name, overhead_clear=True)
+    assert code is not None, name
 
 
 # ---------------------------------------------------------------- closed loop on rendered frames

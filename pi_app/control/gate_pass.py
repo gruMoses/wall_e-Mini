@@ -130,6 +130,15 @@ class GatePassConfig:
     sky_max_sat: float = 60.0
     sky_max_grad: float = 4.0
     sky_top_border_min_frac: float = 0.05
+    # Operator statement "no wire, rope or branch above" (build_bev
+    # overhead_clear, 2026-12-15): stereo smears the depth of the gate posts
+    # over blank sky and between treetop twigs, at the height of the mast.
+    # Only with that statement, a return at or above this height and within
+    # this window of masked sky is not an obstacle. Below it nothing changes.
+    # Never automatic: some of Kevin's gates have a wire there, and a thin
+    # wire is invisible in an overexposed sky.
+    overhead_clear_min_height_m: float = 1.20
+    overhead_clear_window_px: int = 15
     # BEV 3x3 isolated-speckle filter (2026-12-13): drops single isolated 5 cm
     # OCCUPIED cells with 0 occupied 8-neighbors AND fewer than keep_px depth
     # pixels, preserving all real posts, bars, wires, and standalone thin poles.
@@ -840,6 +849,20 @@ class BevGrid:
 
     def z_center_m(self, iz: int) -> float:
         return self.z_min_m + (int(iz) + 0.5) * self.cell_m
+
+
+def _box_any(mask: np.ndarray, size: int) -> np.ndarray:
+    """True where a size x size window (size odd) around a pixel has a True."""
+    half = max(0, int(size) // 2)
+    out = mask.astype(np.int32)
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (half + 1, half)
+        c = np.cumsum(np.pad(out, pad, mode="constant"), axis=axis)
+        n = mask.shape[axis]
+        out = (np.take(c, np.arange(2 * half + 1, 2 * half + 1 + n), axis=axis)
+               - np.take(c, np.arange(n), axis=axis) > 0).astype(np.int32)
+    return out.astype(bool)
 
 
 def compute_textureless_sky_mask(
@@ -1566,8 +1589,15 @@ def build_bev(
     *,
     rgb_frame: Any = None,
     confidence_map: Any = None,
+    overhead_clear: bool = False,
 ) -> BevGrid:
-    """Robot-frame three-state BEV from one depth frame. Does not modify inputs."""
+    """Robot-frame three-state BEV from one depth frame. Does not modify inputs.
+
+    ``overhead_clear`` True: the operator looked and said that nothing hangs
+    across the opening at mast height. Returns next to masked sky, at or above
+    ``overhead_clear_min_height_m``, then are neither an obstacle nor proof of
+    free space. Needs the RGB sky mask; without it nothing changes.
+    """
     fx, fy, cx, cy = (float(intrinsics[0]), float(intrinsics[1]), float(intrinsics[2]), float(intrinsics[3]))
     edge = max(0, int(cfg.edge_mask_px))
     # Half-FOVs after the edge mask; unknown until we know W.
@@ -1604,6 +1634,7 @@ def build_bev(
             valid &= cm_ok
             far_valid &= cm_ok
     sky_total_px = 0
+    sky_mask = None
     if rgb_frame is not None and cfg.sky_filter_enabled:
         sky_mask = compute_textureless_sky_mask((h_px, w_px), rgb_frame, cfg)
         if sky_mask is not None:
@@ -1659,6 +1690,13 @@ def build_bev(
         env = (h <= max_h) | (h_chassis <= max_h)
     else:
         env = h <= max_h
+    if overhead_clear is True and sky_mask is not None:
+        near_sky = np.zeros((h_px, w_px), dtype=bool)
+        near_sky[:sky_mask.shape[0], :] = _box_any(sky_mask, int(cfg.overhead_clear_window_px) | 1)
+        ignore = near_sky.ravel()[idx] & (h >= np.float32(cfg.overhead_clear_min_height_m))
+        if pose.source == "local_ground":
+            ignore &= h_chassis >= np.float32(cfg.overhead_clear_min_height_m)
+        env = env & ~ignore
     gz = (zf - np.float32(cfg.z_min_m)) * inv_cell
     gx = (x_cam + np.float32(cfg.camera_x_offset_m - cfg.x_min_m)) * inv_cell
 

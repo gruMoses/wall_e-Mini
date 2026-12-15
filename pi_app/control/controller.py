@@ -548,6 +548,12 @@ class Controller:
         self._gate_pass_deadband = int(getattr(_gp_app_cfg, "motor_deadband_byte", 12))
         self._gate_pass_lock = threading.Lock()
         self._gate_pass_pending: Optional[GatePassRequest] = None
+        # "ALREADY OPEN, NO WIRE ABOVE" (2026-12-15): the operator's word for
+        # one pass. Queued with that request only, latched when the request
+        # starts, dropped when the module is back in IDLE. WATCH and route
+        # gates never carry it: nobody looked at that moment.
+        self._gate_pass_pending_overhead = False
+        self._gate_pass_overhead_clear = False
         # A start request waits (warming) until the reader has published an
         # analysis of a frame received after the request: the BEV only runs
         # while asked for, so the first tick would otherwise see no analysis.
@@ -1722,6 +1728,7 @@ class Controller:
             if self._gate_pass_pending is GatePassRequest.CANCEL and req is not GatePassRequest.CANCEL:
                 return
             self._gate_pass_pending = req
+            self._gate_pass_pending_overhead = False
 
     def _route_start_waypoint(self, payload: dict) -> Optional[str]:
         """Install one DRIVE_RTK leg and enter WAYPOINT_NAV. Block reason or None.
@@ -2463,6 +2470,7 @@ class Controller:
             "last_result": None,
             "go_allowed": False,
             "warming": False,
+            "overhead_clear": False,
             "pose_source": None,
             "pose_tilt_deg": None,
             "bev_ms": None,
@@ -2490,12 +2498,15 @@ class Controller:
             return "busy"
         return None
 
-    def _gate_pass_queue(self, req: GatePassRequest) -> tuple[bool, str]:
+    def _gate_pass_queue(self, req: GatePassRequest, overhead_clear: bool = False) -> tuple[bool, str]:
         with self._gate_pass_lock:
             # A queued CANCEL is never overwritten by a later request.
             if self._gate_pass_pending is GatePassRequest.CANCEL and req is not GatePassRequest.CANCEL:
                 return False, "cancel_pending"
             self._gate_pass_pending = req
+            self._gate_pass_pending_overhead = (
+                req is GatePassRequest.ALREADY_OPEN and overhead_clear is True
+            )
         return True, "queued"
 
     def request_gate_pass_watch(self) -> tuple[bool, str]:
@@ -2509,12 +2520,17 @@ class Controller:
             return False, reason
         return self._gate_pass_queue(GatePassRequest.WATCH)
 
-    def request_gate_pass_already_open(self) -> tuple[bool, str]:
-        """ALREADY OPEN, step 1 of 2: CONFIRM_OPEN. Never drives by itself."""
+    def request_gate_pass_already_open(self, overhead_clear: bool = False) -> tuple[bool, str]:
+        """ALREADY OPEN, step 1 of 2: CONFIRM_OPEN. Never drives by itself.
+
+        ``overhead_clear`` exactly True: the operator looked, and no wire,
+        rope or branch hangs across the opening at mast height. For this pass
+        only, sky smear above ``overhead_clear_min_height_m`` does not block.
+        """
         reason = self._gate_pass_start_refusal()
         if reason is not None:
             return False, reason
-        return self._gate_pass_queue(GatePassRequest.ALREADY_OPEN)
+        return self._gate_pass_queue(GatePassRequest.ALREADY_OPEN, overhead_clear)
 
     def request_gate_pass_confirm_open(self) -> tuple[bool, str]:
         """GO, step 2 of 2: honoured only in CONFIRM_OPEN with the gap OPEN
@@ -2595,6 +2611,14 @@ class Controller:
         (OakDepthReader.set_gate_pass_request rail_lane, main.py)."""
         return self._gate_pass.commit_rail_lane
 
+    @property
+    def gate_pass_overhead_clear(self) -> bool:
+        """The operator's "no wire above" for the running pass (main.py)."""
+        return self._gate_pass_overhead_clear and (
+            self._gate_pass_start_req is GatePassRequest.ALREADY_OPEN
+            or self._gate_pass.state is not GatePassState.IDLE
+        )
+
     def gate_pass_reader_request(self) -> tuple[bool, Optional[float], Optional[float]]:
         """(active, search_hint_m, committed_distance_m) for
         OakDepthReader.set_gate_pass_request, written every tick by main.py.
@@ -2644,6 +2668,7 @@ class Controller:
         the caller decides how the slew stops."""
         had_start = self._gate_pass_start_req is not None
         self._gate_pass_start_req = None
+        self._gate_pass_overhead_clear = False
         self._gate_pass_warming_since = None
         ended = self._gate_pass.force_abort(reason)
         if self._mode == "GATE_PASS":
@@ -2784,7 +2809,9 @@ class Controller:
 
         with self._gate_pass_lock:
             req = self._gate_pass_pending
+            overhead = self._gate_pass_pending_overhead is True
             self._gate_pass_pending = None
+            self._gate_pass_pending_overhead = False
         gp = self._gate_pass
 
         if req in (GatePassRequest.WATCH, GatePassRequest.ALREADY_OPEN):
@@ -2792,7 +2819,12 @@ class Controller:
                 # Start the BEV first; the request reaches the module with
                 # an analysis of a frame received after it (or after the
                 # warm-up, when the module refuses it as depth_stale).
+                # The operator's word first, then the request it belongs to:
+                # every start sets it, so none inherits it from the last pass.
+                self._gate_pass_overhead_clear = overhead and req is GatePassRequest.ALREADY_OPEN
                 self._gate_pass_start_req = req
+                if self._gate_pass_overhead_clear:
+                    _logger.warning("GATE_PASS: operator says no wire, rope or branch above (this pass only)")
                 self._gate_pass_warming_since = mono_now
                 self._gate_pass_refused = None
                 self._gate_pass_refused_detail = None
@@ -2802,6 +2834,7 @@ class Controller:
             req = None
         elif req is GatePassRequest.CANCEL and self._gate_pass_start_req is not None:
             self._gate_pass_start_req = None
+            self._gate_pass_overhead_clear = False
             self._gate_pass_warming_since = None
             self._gate_pass_refused = None
             self._gate_pass_refused_detail = None
@@ -2827,6 +2860,8 @@ class Controller:
             # Idle: no update, no BEV. GATE_PASS cannot outlive its module.
             # A route HOLD / watch handoff is the exception: the mode stays
             # autonomous so PersonStopHold does not drop between legs.
+            if self._gate_pass_start_req is None:
+                self._gate_pass_overhead_clear = False
             if self._mode == "GATE_PASS" and not self._route_owns_mode():
                 self._mode = "MANUAL"
             return None
@@ -2947,6 +2982,7 @@ class Controller:
                 "to": state.value,
                 "exit_reason": out.exit_reason if out is not None else "mode_change",
                 "analysis": out.status if out is not None else None,
+                "overhead_clear": self.gate_pass_overhead_clear,
             }
             if state not in (GatePassState.IDLE,):
                 _logger.info("GATE_PASS state %s -> %s", self._gate_pass_last_state.value, state.value)
@@ -2979,6 +3015,7 @@ class Controller:
             refused=self._gate_pass_refused,
             refused_detail=self._gate_pass_refused_detail if self._gate_pass_refused else None,
             warming=self._gate_pass_start_req is not None,
+            overhead_clear=self.gate_pass_overhead_clear,
             go_allowed=bool(
                 state is GatePassState.CONFIRM_OPEN
                 and status.get("open_and_clear")

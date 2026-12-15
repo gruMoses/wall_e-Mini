@@ -1483,6 +1483,7 @@ class OakDepthReader:
         self._gate_pass_hint_m: Optional[float] = None
         self._gate_pass_committed_m: Optional[float] = None
         self._gate_pass_rail_lane: Optional[tuple] = None
+        self._gate_pass_overhead_clear = False
         self._gate_pass_result: Optional[dict] = None
         self._gate_pass_module_cfg = None
         self._gate_pass_gravity_enabled = True
@@ -1832,7 +1833,8 @@ class OakDepthReader:
 
     def set_gate_pass_request(self, active: bool, search_hint_m: Optional[float] = None,
                               committed_distance_m: Optional[float] = None,
-                              rail_lane: Optional[tuple] = None) -> None:
+                              rail_lane: Optional[tuple] = None,
+                              overhead_clear: bool = False) -> None:
         """Control-loop request, written every tick (a level, not an event).
 
         ``active``: run build_bev + analyze_gate_bev on each new depth frame.
@@ -1840,6 +1842,8 @@ class OakDepthReader:
         ``committed_distance_m``: remaining commit travel (COMMITTING).
         ``rail_lane``: GatePassController.commit_rail_lane (COMMITTING): the
         RGB rail check runs on that frozen lane.
+        ``overhead_clear``: GatePassController's operator said that no wire,
+        rope or branch hangs across above (build_bev overhead_clear).
         False drops the last analysis, so a stale one is never served to the
         next pass. A new activation re-latches the camera pose.
         """
@@ -1853,6 +1857,7 @@ class OakDepthReader:
             self._gate_pass_hint_m = search_hint_m if active else None
             self._gate_pass_committed_m = committed_distance_m if active else None
             self._gate_pass_rail_lane = rail_lane if active else None
+            self._gate_pass_overhead_clear = active and overhead_clear is True
 
     def get_gate_pass_analysis(self) -> Optional[dict]:
         """Latest gate-pass result or None. Thread-safe.
@@ -1933,6 +1938,7 @@ class OakDepthReader:
             hint = self._gate_pass_hint_m
             committed = self._gate_pass_committed_m
             rail_lane = getattr(self, "_gate_pass_rail_lane", None)
+            overhead_clear = getattr(self, "_gate_pass_overhead_clear", False) is True
             session = self._gate_pass_session
             cfg = self._gate_pass_module_cfg
             gravity_enabled = self._gate_pass_gravity_enabled
@@ -1976,6 +1982,7 @@ class OakDepthReader:
                     frame, intr, pose, cfg,
                     rgb_frame=rgb_for_gp,
                     confidence_map=conf_for_gp,
+                    overhead_clear=overhead_clear,
                 )
                 t1 = time.perf_counter()
                 analysis = analyze_gate_bev(

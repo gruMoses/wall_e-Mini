@@ -1633,3 +1633,68 @@ def test_local_ground_fit_handles_rut_tilt_and_preserves_all_safety_guards():
     assert an_tilt.status is GateVerdict.UNKNOWN and an_tilt.blocked_reason == "tilt"
 
 
+# ---------------------------------------------------------------------------
+# Operator statement "no wire, rope or branch above" (overhead_clear, 2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+def _twig_sky():
+    """Overcast sky with dark twigs at treetop height and a smear of close
+    depth over it (1.33-1.49 m high at 2.85 m), as at sunset on 2026-12-15."""
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    depth = render_scene(open_gate(gap_m=1.8, z=2.9), pose=pose, cfg=cfg)
+    depth[25:65, 100:540] = 2850
+    rgb = _make_overcast_rgb(480, 640)
+    rgb[40:135, 0:640:5, :] = 60  # a 1 px twig every 5 px: no textureless patch
+    rgb[40:62, :, :] = 246        # blank sky above the twigs
+    return cfg, pose, depth, rgb
+
+
+def test_overhead_clear_is_off_by_default_and_needs_exactly_true():
+    cfg, pose, depth, rgb = _twig_sky()
+    for kw in ({}, {"overhead_clear": False}, {"overhead_clear": 1}, {"overhead_clear": "true"}):
+        an = analyze_gate_bev(build_bev(depth, K, pose, cfg, rgb_frame=rgb, **kw), cfg)
+        assert an.status is not GateVerdict.OPEN, kw
+
+
+def test_overhead_clear_without_rgb_changes_nothing():
+    cfg, pose, depth, _rgb = _twig_sky()
+    a = build_bev(depth, K, pose, cfg)
+    b = build_bev(depth, K, pose, cfg, overhead_clear=True)
+    assert np.array_equal(a.cells, b.cells)
+
+
+def test_overhead_clear_only_touches_returns_above_its_height_next_to_sky():
+    cfg = _cfg()
+    pose = _level_pose(cfg)
+    rgb = _make_overcast_rgb(480, 640)
+    fy, cy = K[1], K[3]
+    for height, blocked in ((0.5, True), (0.9, True), (1.15, True), (1.18, True), (1.30, False), (1.45, False)):
+        depth = render_scene(open_gate(gap_m=1.8, z=2.9), pose=pose, cfg=cfg)
+        r = int(round(cy - (height - cfg.camera_height_m) / 2.85 * fy))
+        depth[r - 3:r + 4, 80:560] = 2850  # a bar across the opening
+        frame = rgb.copy()
+        frame[40 + r - 3:40 + r + 4, 80:560, :] = 60
+        strict = analyze_gate_bev(build_bev(depth, K, pose, cfg, rgb_frame=frame), cfg)
+        assert strict.status is GateVerdict.CLOSED, height
+        told = analyze_gate_bev(build_bev(depth, K, pose, cfg, rgb_frame=frame, overhead_clear=True), cfg)
+        assert (told.status is GateVerdict.CLOSED) is blocked, height
+
+
+def test_overhead_clear_keeps_the_depth_quality_number():
+    cfg, pose, depth, rgb = _twig_sky()
+    a = build_bev(depth, K, pose, cfg, rgb_frame=rgb)
+    b = build_bev(depth, K, pose, cfg, rgb_frame=rgb, overhead_clear=True)
+    assert a.valid_frac == b.valid_frac and a.ground_fit_frac == b.ground_fit_frac
+
+
+def test_box_any_matches_brute_force():
+    from pi_app.control.gate_pass import _box_any
+    rng = np.random.default_rng(3)
+    m = rng.random((40, 57)) < 0.01
+    for size in (1, 3, 9, 15):
+        half = size // 2
+        want = np.array([[m[max(0, r - half):r + half + 1, max(0, c - half):c + half + 1].any()
+                          for c in range(m.shape[1])] for r in range(m.shape[0])])
+        assert np.array_equal(_box_any(m, size), want), size

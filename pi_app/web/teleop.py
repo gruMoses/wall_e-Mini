@@ -1863,9 +1863,10 @@ body.more-open .sticks,body.more-open .spd-seg{display:none;}
       <button type="button" class="mbtn wide go" id="m-gp-watch">WATCH GATE</button>
       <button type="button" class="mbtn" id="m-gp-open">ALREADY OPEN</button>
       <button type="button" class="mbtn go" id="m-gp-go" disabled>ALREADY OPEN: GO</button>
+      <button type="button" class="mbtn wide" id="m-gp-nowire">ALREADY OPEN, NO WIRE ABOVE</button>
       <button type="button" class="mbtn wide stop" id="m-gp-cancel">STOP / CANCEL</button>
     </div>
-    <div class="mhint" id="m-gp-hint">Park 2-4 m in front of the gate, armed, sticks still, and stand BEHIND the robot. WATCH GATE starts by itself once the gate is seen closed, then open and clear. ALREADY OPEN, then GO when it reads OPEN. Any stick, the E-STOP or STOP / CANCEL ends it.</div>
+    <div class="mhint" id="m-gp-hint">Park 2-4 m in front of the gate, armed, sticks still, and stand BEHIND the robot. WATCH GATE starts by itself once the gate is seen closed, then open and clear. ALREADY OPEN, then GO when it reads OPEN. Any stick, the E-STOP or STOP / CANCEL ends it. Reads too narrow at an open gate in the evening: it can be the sky. Use NO WIRE ABOVE only after you looked.</div>
   </div>
   <div class="mcard">
     <h3>NETTING MUTE <span class="mb" id="m-net-badge">&mdash;</span></h3>
@@ -2795,6 +2796,7 @@ connect();
       if (g.gate_z_m != null) l.push('gate ' + num(g.gate_z_m, 2) + ' m ahead');
       if (g.blocked_reason && g.blocked_reason !== 'ok') l.push(g.blocked_reason);
       if (g.state === 'WATCHING_OPEN' && g.open_and_clear) l.push('waiting for clear: stand behind the robot');
+      if (g.overhead_clear) l.push('you said: no wire above');
       if (g.pose_source) l.push('pose ' + g.pose_source);
       if (g.travel_m != null && g.commit_d_m != null) l.push(num(g.travel_m, 2) + ' / ' + num(g.commit_d_m, 2) + ' m');
     } else {
@@ -2806,6 +2808,7 @@ connect();
                && !!robot && !!robot.is_armed && !robot.phone_estop_latched;
     $('m-gp-watch').disabled = !idle;
     $('m-gp-open').disabled = !idle;
+    $('m-gp-nowire').disabled = !idle;
     /* GO: only in CONFIRM_OPEN with the gap OPEN and clear, armed (the robot
        re-checks it and refuses otherwise; abort beats GO). */
     $('m-gp-go').disabled = !(g && g.go_allowed && g.armed && robot && !robot.phone_estop_latched);
@@ -2823,6 +2826,13 @@ connect();
   }
   $('m-gp-watch').addEventListener('click', function () { gatePost('/api/gate_pass/watch', {}); });
   $('m-gp-open').addEventListener('click', function () { gatePost('/api/gate_pass/confirm_open', {step: 'already_open'}); });
+  /* The operator's word for ONE pass: evening sky at mast height reads as an
+     obstacle. A thin wire can be invisible to the camera, so ask each time. */
+  $('m-gp-nowire').addEventListener('click', function () {
+    if ($('m-gp-nowire').disabled) return;
+    if (!window.confirm('Look up at the opening. Is there NO wire, rope or branch across it below 5 ft? WALL-E will ignore what he sees there above 4 ft, for this pass only.')) return;
+    gatePost('/api/gate_pass/confirm_open', {step: 'already_open', overhead_clear: true});
+  });
   $('m-gp-go').addEventListener('click', function () {
     if ($('m-gp-go').disabled) return;
     if (navigator.vibrate) navigator.vibrate([25, 15, 25]);

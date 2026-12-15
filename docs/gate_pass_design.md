@@ -35,6 +35,24 @@ This supersedes ALIGNING and its handoff everywhere below (sections 5, 8 and 9 s
   - If the far post is outside the camera view in the first survey, the bearing undershoots. The one re-survey then refuses (`aim_not_converged`): the robot has turned but never driven. A fence about 15 deg off square loses its plane even in the tracked window.
 - **Auto-record.** `GatePassAutoRecorder` (`pi_app/hardware/gate_pass_recorder.py`, wired in `oak_viewer.py`, `config.gate_pass.auto_record`) records every pass. It runs from the start request to 5 s after the end, labelled `auto_gate_pass`. It skips a pass while a manual recording runs or below 1 GB free. It only reads `get_gate_pass_status()`.
 
+## 00a. Evening sky and "NO WIRE ABOVE" (2026-12-15)
+
+**What went wrong.** At sunset an open 2.8 m gate read `too_narrow` (0.5 to 1.1 m), in 25 of 25 recorded frames. Blank sky gives stereo nothing to match, so it fills the hole with the distance of the gate posts (3.4 m), also between bare treetop twigs. That smear is 1.40 to 1.50 m high, just under the 1.50 m mast ceiling. The RGB sky mask removes the blank part. It keeps the part next to twigs, because a dark pixel is within 1 px.
+
+**Why the robot may not decide this alone.** Some gates have a wire across at that height (Kevin, 2026-12-15). Stereo does not see a thin level wire: 2.5 mm at 3.4 m is 0.3 px, and it runs along the stereo baseline, so it gives no disparity. In an overexposed sky the colour picture can lose it too. A smear and a wire then look the same. The stereo confidence map does not separate them either.
+
+**The rule.** The operator looks and starts with ALREADY OPEN, NO WIRE ABOVE (`{"step": "already_open", "overhead_clear": true}`, only a JSON true counts). For that one pass, a return that is at or above 1.20 m and within 7 px of masked sky is neither an obstacle nor proof of free space.
+- GO stays a separate step.
+- WATCH GATE and route gates never carry the statement: nobody looks at that moment.
+- Below 1.20 m nothing changes. The RGB rail veto, the survey and every stop stay as they are.
+- Every start sets the statement again, so no pass inherits it.
+
+**Replay** of 23 recordings (about 600 frames). Without the statement, the grid is the same as before in every frame. With it, two runs change, both of the open gate on 2026-12-15 (0 % to 100 % OPEN, and 7 % to 37 %). Grok review 9f7417cf: ship, after two changes.
+
+**Not fixed by this.**
+- `low_valid` flicker at 17:08: usable depth closer than 6.5 m was 19 to 20 % of the picture, and the floor is 20 % (`min_near_valid_frac`). Do not lower the floor. Test the stereo confidence threshold first (150 since 2026-12-13).
+- Thin posts: a T-post 5 m ahead, 1.5 m past the gate, had no depth of its own; the camera read the trees behind it. Look at the ground behind the gate before GO.
+
 ## 0. Review fixes folded into this spec (2026-12-12)
 
 MUST-FIX, now the contract:
@@ -795,7 +813,7 @@ Items 1-5 are built; 6-9 (stand test, log-only field run, first powered pass, Gr
 ## 11. Open items for Kevin
 
 1. CLOSED (2026-12-12). Robot height with the GPS plate 1.378 m; `obstacle_max_height_m` 1.50. The 1.2 m line in the open snapshot blocks (OPEN 1.35 m). A planned handlebar mount that is taller needs a new measurement.
-2. Is there a wire across that gateway at about 1.2 m (post to post, above the top rail)? If it is an electric wire, it must be down before a pass.
+2. ANSWERED (Kevin, 2026-12-15). Some gates have a wire across above. The wire on the field gate opens with the gate. A wire must be down before a pass, and the robot does not decide that itself (section 00a).
 3. CLOSED (2026-12-12). Camera to the rear 1.13 m; lateral offset 0.0; camera height 0.489 m; width 0.848 m (section 0b).
 4. Accept the "stand behind the robot" rule and the person/animal clear range? Kevin set it to 2.5 m on 2026-12-13.
 5. Accept the automatic start after seen-closed (watch mode) without a deadman, as chosen? Alternative: the phone shows GO when the gate is open, and the pass runs only while GO is held.

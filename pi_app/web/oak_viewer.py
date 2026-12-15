@@ -526,6 +526,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="charger-btns">
       <button type="button" class="charger-btn" id="gate-btn-watch" onclick="gatePost('/api/gate_pass/watch', {})">WATCH GATE</button>
       <button type="button" class="charger-btn" id="gate-btn-open" onclick="gatePost('/api/gate_pass/confirm_open', {step: 'already_open'})">ALREADY OPEN</button>
+      <button type="button" class="charger-btn" id="gate-btn-nowire" onclick="gateNoWire()">ALREADY OPEN, NO WIRE ABOVE</button>
       <button type="button" class="charger-btn" id="gate-btn-go" disabled onclick="gatePost('/api/gate_pass/confirm_open', {step: 'go'})">ALREADY OPEN: GO</button>
     </div>
     <button type="button" class="charger-btn charger-clear" id="gate-btn-cancel" onclick="gatePost('/api/gate_pass/cancel', {})">STOP / CANCEL</button>
@@ -1021,7 +1022,12 @@ function updateGatePass(g) {
   var idle = !!g && g.state === 'IDLE' && !g.warming && g.enabled !== false && !!g.armed;
   document.getElementById('gate-btn-watch').disabled = !idle;
   document.getElementById('gate-btn-open').disabled = !idle;
+  document.getElementById('gate-btn-nowire').disabled = !idle;
   document.getElementById('gate-btn-go').disabled = !(g && g.go_allowed && g.armed);
+}
+function gateNoWire() {
+  if (!window.confirm('Look up at the opening. Is there NO wire, rope or branch across it below 5 ft? WALL-E will ignore what he sees there above 4 ft, for this pass only.')) return;
+  gatePost('/api/gate_pass/confirm_open', {step: 'already_open', overhead_clear: true});
 }
 function gatePost(url, body) {
   var hint = document.getElementById('gate-hint');
@@ -3207,7 +3213,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
             return None
         return s if isinstance(s, dict) else None
 
-    def _gate_pass_post(method_name, refuse_on_estop=True):
+    def _gate_pass_post(method_name, refuse_on_estop=True, **kwargs):
         fn = getattr(controller, method_name, None) if controller is not None else None
         if not callable(fn):
             return Response(json.dumps({"ok": False, "error": "gate pass unavailable"}),
@@ -3217,7 +3223,7 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                                         "reason_text": _gate_reason_text("phone_estop", None)}),
                             status=409, content_type="application/json")
         try:
-            ok, reason = fn()
+            ok, reason = fn(**kwargs)
         except Exception as exc:
             return Response(json.dumps({"ok": False, "error": str(exc)}), status=500,
                             content_type="application/json")
@@ -3259,9 +3265,13 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
     def api_gate_pass_confirm_open():
         """Two steps, each explicit: JSON {"step": "already_open"} enters
         CONFIRM_OPEN (never drives); {"step": "go"} is GO, honoured only in
-        CONFIRM_OPEN with the gap OPEN and clear."""
+        CONFIRM_OPEN with the gap OPEN and clear. ``"overhead_clear": true``
+        with "already_open" is the operator's word that no wire, rope or
+        branch hangs across above, for this pass only; only a JSON true counts."""
         payload = request.get_json(silent=True)
         step = payload.get("step") if isinstance(payload, dict) else None
+        if step == "already_open" and payload.get("overhead_clear") is True:
+            return _gate_pass_post("request_gate_pass_already_open", overhead_clear=True)
         if step == "already_open":
             return _gate_pass_post("request_gate_pass_already_open")
         if step == "go":

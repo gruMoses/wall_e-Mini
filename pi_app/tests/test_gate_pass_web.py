@@ -44,8 +44,8 @@ class FakeGateController:
     def request_gate_pass_watch(self):
         return self._req("watch")
 
-    def request_gate_pass_already_open(self):
-        return self._req("already_open")
+    def request_gate_pass_already_open(self, overhead_clear=False):
+        return self._req("already_open+no_wire" if overhead_clear is True else "already_open")
 
     def request_gate_pass_confirm_open(self):
         return self._req("go")
@@ -159,6 +159,30 @@ def test_confirm_open_needs_an_explicit_step(body):
     resp = _send(_client(ctrl), "POST", "/api/gate_pass/confirm_open", body)
     assert resp.status_code == 400
     assert ctrl.calls == []
+
+
+@pytest.mark.parametrize("value,call", [
+    (True, "already_open+no_wire"), (False, "already_open"), (1, "already_open"),
+    ("true", "already_open"), (None, "already_open"),
+])
+def test_no_wire_above_needs_a_json_true(value, call):
+    ctrl = FakeGateController()
+    c = _client(ctrl)
+    resp = _send(c, "POST", "/api/gate_pass/confirm_open", {"step": "already_open", "overhead_clear": value})
+    assert resp.status_code == 200 and ctrl.calls == [call]
+    _send(c, "POST", "/api/gate_pass/watch", {"overhead_clear": True})
+    assert ctrl.calls[-1] == "watch"
+
+
+def test_no_wire_above_button_asks_first():
+    from pi_app.web.teleop import _DRIVE_HTML as html
+    assert _button(html, "m-gp-nowire")[1] == "ALREADY OPEN, NO WIRE ABOVE"
+    app = create_app(None, OakWebViewerConfig(), controller=FakeGateController())
+    dash = app.test_client().get("/").get_data(as_text=True)
+    assert _button(dash, "gate-btn-nowire")[1] == "ALREADY OPEN, NO WIRE ABOVE"
+    for page in (html, dash):
+        i = page.index("overhead_clear: true")
+        assert "window.confirm(" in page[i - 420:i]
 
 
 def test_refusal_is_409_with_the_reason():

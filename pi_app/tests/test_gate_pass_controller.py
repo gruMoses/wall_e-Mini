@@ -406,6 +406,122 @@ class TestAlreadyOpenTwoStep(_GateBase):
         self.assertNotIn(self.state, (GatePassState.SURVEY, GatePassState.AIM, GatePassState.COMMITTING))
 
 
+class TestOverheadClear(_GateBase):
+    """"ALREADY OPEN, NO WIRE ABOVE": the operator's word, for one pass."""
+
+    def test_set_by_that_start_only_and_dropped_at_the_end(self):
+        self.assertFalse(self.c.gate_pass_overhead_clear)
+        self.assertTrue(self.c.request_gate_pass_already_open(overhead_clear=True)[0])
+        self.tick(_wa())                                   # warming
+        self.assertTrue(self.c.gate_pass_overhead_clear)
+        for _ in range(5):
+            self.tick(_wa())
+        self.assertEqual(self.state, GatePassState.CONFIRM_OPEN)
+        self.assertTrue(self.c.get_gate_pass_status()["overhead_clear"])
+        self.c.request_gate_pass_cancel()
+        for _ in range(4):
+            self.tick(_wa())
+        self.assertEqual(self.state, GatePassState.IDLE)
+        self.assertFalse(self.c.gate_pass_overhead_clear)
+        self.assertTrue(self.c.request_gate_pass_already_open()[0])   # the next one is strict
+        for _ in range(5):
+            self.tick(_wa())
+        self.assertEqual(self.state, GatePassState.CONFIRM_OPEN)
+        self.assertFalse(self.c.gate_pass_overhead_clear)
+
+    def test_stays_on_through_the_pass(self):
+        self.assertTrue(self.c.request_gate_pass_already_open(overhead_clear=True)[0])
+        for _ in range(27):
+            self.tick(_wa())
+        self.assertTrue(self.c.request_gate_pass_confirm_open()[0])
+        self.tick(_wa())
+        self.assertEqual(self.state, GatePassState.SURVEY)
+        self.assertTrue(self.c.gate_pass_overhead_clear)
+        self.survey_to_commit()
+        self.assertTrue(self.c.gate_pass_overhead_clear)
+        self.tick(_wa(), rc={"ch": 1300})    # the stick ends it
+        for _ in range(4):
+            self.tick(_wa())
+        self.assertFalse(self.c.gate_pass_overhead_clear)
+
+    def test_watch_route_and_other_values_never_carry_it(self):
+        self.watch_until_closed()
+        self.assertFalse(self.c.gate_pass_overhead_clear)
+        self.c.request_gate_pass_cancel()
+        for _ in range(4):
+            self.tick(_wa())
+        for value in (1, "true", None):
+            self.assertTrue(self.c.request_gate_pass_already_open(overhead_clear=value)[0])
+            self.assertFalse(self.c._gate_pass_pending_overhead)
+        self.c.request_gate_pass_already_open(overhead_clear=True)
+        self.c._route_queue_gate(gp_mod.GatePassRequest.ALREADY_OPEN)   # a route gate replaces it
+        self.tick(_wa())
+        self.assertFalse(self.c.gate_pass_overhead_clear)
+
+    def test_a_second_request_cannot_change_a_running_pass(self):
+        self.assertTrue(self.c.request_gate_pass_already_open()[0])
+        for _ in range(5):
+            self.tick(_wa())
+        self.assertFalse(self.c.request_gate_pass_already_open(overhead_clear=True)[0])  # busy
+        self.c._gate_pass_queue(gp_mod.GatePassRequest.ALREADY_OPEN, True)                      # even if queued
+        self.tick(_wa())
+        self.assertFalse(self.c.gate_pass_overhead_clear)
+
+    def _idle_with_word(self):
+        """A told pass, cancelled, at the first tick back in IDLE."""
+        self.assertTrue(self.c.request_gate_pass_already_open(overhead_clear=True)[0])
+        for _ in range(5):
+            self.tick(_wa())
+        self.assertTrue(self.c.gate_pass_overhead_clear)
+        self.c.request_gate_pass_cancel()
+        for _ in range(6):
+            self.tick(_wa())
+            if self.state is GatePassState.IDLE:
+                return
+        self.fail("not idle")
+
+    def test_a_route_gate_right_after_a_told_pass_is_strict(self):
+        for req in (gp_mod.GatePassRequest.ALREADY_OPEN, gp_mod.GatePassRequest.WATCH):
+            self._idle_with_word()
+            self.c._route_queue_gate(req)              # on the first idle tick
+            for _ in range(5):
+                self.tick(_wa())
+                self.assertFalse(self.c.gate_pass_overhead_clear)
+            self.assertIsNot(self.state, GatePassState.IDLE)
+            self.c.request_gate_pass_cancel()
+            for _ in range(6):
+                self.tick(_wa())
+
+    def test_cancel_while_warming_drops_it_at_once(self):
+        self.assertTrue(self.c.request_gate_pass_already_open(overhead_clear=True)[0])
+        self.tick(None)
+        self.assertTrue(self.c.gate_pass_overhead_clear)
+        self.c.request_gate_pass_cancel()
+        self.tick(None)
+        self.assertFalse(self.c._gate_pass_overhead_clear)
+        self.c._route_queue_gate(gp_mod.GatePassRequest.ALREADY_OPEN)
+        for _ in range(5):
+            self.tick(_wa())
+            self.assertFalse(self.c.gate_pass_overhead_clear)
+
+    def test_the_button_alone_never_drives(self):
+        self.assertTrue(self.c.request_gate_pass_already_open(overhead_clear=True)[0])
+        for _ in range(60):                            # 2 s open and clear, no GO
+            cmd, _, tel = self.tick(_wa())
+            self.assertEqual((cmd.left_byte, cmd.right_byte), (N, N))
+            self.assertEqual(tel["mode"], "MANUAL")
+        self.assertEqual(self.state, GatePassState.CONFIRM_OPEN)
+
+    def test_estop_drops_it(self):
+        self.assertTrue(self.c.request_gate_pass_already_open(overhead_clear=True)[0])
+        for _ in range(5):
+            self.tick(_wa())
+        self.estop = True
+        for _ in range(4):
+            self.tick(_wa())
+        self.assertFalse(self.c.gate_pass_overhead_clear)
+
+
 class TestDrivingAborts(_GateBase):
     """Every abort reaches MANUAL on its tick, the output never jumps."""
 
@@ -825,6 +941,21 @@ class TestReaderHook(unittest.TestCase):
             kw = an.call_args.kwargs
         self.assertEqual(kw["track_gate_z_m"], 2.9)
         self.assertEqual(kw["committed_distance_m"], 1.7)
+
+    def test_overhead_clear_reaches_the_bev_and_ends_with_the_request(self):
+        r = _reader()
+        ts = time.monotonic()
+        seen = []
+        for k, (active, kw) in enumerate(((True, {}), (True, {"overhead_clear": True}),
+                                          (True, {"overhead_clear": 1}), (False, {"overhead_clear": True}),
+                                          (True, {}))):
+            r._depth_state.raw_frame = render_scene(open_gate(1.6))
+            r._last_depth_recv_ts = ts + k
+            with patch.object(gp_mod, "build_bev", wraps=gp_mod.build_bev) as bb:
+                r.set_gate_pass_request(active, **kw)
+                r._maybe_run_gate_pass()
+                seen.append(bb.call_args.kwargs["overhead_clear"] if bb.called else None)
+        self.assertEqual(seen, [False, True, False, None, False])
 
     def test_inactive_drops_the_result(self):
         r = _reader()
