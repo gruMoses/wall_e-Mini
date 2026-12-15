@@ -18,6 +18,18 @@ typedef uint8_t byte;
 
 static const uint8_t A0 = 14;
 
+// ATmega328P names for the pin-change interrupts (avr/io.h, avr/interrupt.h).
+#define __AVR_ATmega328P__ 1
+#define _BV(bit) (1 << (bit))
+#define PCIE1 1
+#define PCIE2 2
+#define PCIF1 1
+#define PCIF2 2
+#define ISR(vector) void vector(void)
+void PCINT1_vect(void);
+void PCINT2_vect(void);
+extern volatile uint8_t PIND, PINC, PCMSK1, PCMSK2, PCICR, PCIFR;
+
 void pinMode(uint8_t pin, uint8_t mode);
 int digitalRead(uint8_t pin);
 unsigned long millis(void);

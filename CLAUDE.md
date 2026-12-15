@@ -35,7 +35,7 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 
 ### Open safety items
 - The pack-low motor cutoff is `voltage_shutdown_threshold_v = 44.0` in `config.py` and on the robot (the old 39.0 V was below the 40.0 V BMS trip and could never fire). Closed in code (`docs/status_audit_2026-11-25.md`); a real trip, the limp and the autonomous stop are not seen yet.
-- The IMU-stall watchdog is not verified on a real stall. The new Arduino RC sketch (CRC-8 + 6-ch 100 ms no-signal timeout) was flashed and bench-verified on 2026-12-12 (3,882 B verified, `atmega328old`, 1,236 frames at 49.4 Hz, 0 CRC errors, CH1–CH5 + `ch6=NOSIG`, clean `wall-e` restart); still open on the stand: physical lead-pull / USB-pull checks (`docs/rc_arduino_gps_wiring.md` §9.1 steps 5–8).
+- The IMU-stall watchdog is not verified on a real stall. The new Arduino RC sketch (CRC-8 + 6-ch 100 ms no-signal timeout) was flashed and bench-verified on 2026-12-12 and reflashed on 2026-12-15: the 12-12 version read pulses up to 50 µs short and twitched the motors (107 times a minute at rest, now 0). Keep one `micros()` per interrupt for all channels, never one handler per channel; still open on the stand: physical lead-pull / USB-pull checks (`docs/rc_arduino_gps_wiring.md` §9.1 steps 5–8).
 
 ## Do not (each has cost a drive or nearly hurt someone)
 - `gps_heading_align.displacement_lock_enabled` stays False. On 2026-12-12 15:39:17 the 0.8 m displacement lock froze a -102.3° offset (57.3° off) after a reverse and turn; 6-epoch Doppler COG is the default lock. Do not turn the displacement path back on without Kevin's word.

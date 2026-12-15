@@ -1,4 +1,3 @@
-#include <PinChangeInterrupt.h>
 #include "rc_channel.h"
 #define DEBUG 0
 
@@ -22,19 +21,41 @@ RcEdgeState edges[NUM_CHANNELS];              // ISRs only
 RcChannelState chState[NUM_CHANNELS];         // loop() only
 const unsigned long CSV_PERIOD_MS = 20;
 
-// Pin level first, then micros(), on both edges, so the read delay cancels
-// out of the width (the same order as the old ISRs).
-static inline void onRcEdge(byte i) {
-  const bool high = digitalRead(chPins[i]) == HIGH;
+#if !defined(__AVR_ATmega328P__)
+#error "The pin-change registers below are those of the ATmega328P (Arduino Nano)."
+#endif
+
+// Ch1..Ch5 are PD2..PD6 (one interrupt, PCINT2) and Ch6 is PC0 (PCINT1).
+const uint8_t CH1_5_MASKS[5] = {_BV(2), _BV(3), _BV(4), _BV(5), _BV(6)};
+const uint8_t CH6_MASKS[1] = {_BV(0)};
+const uint8_t PORTD_MASK = _BV(2) | _BV(3) | _BV(4) | _BV(5) | _BV(6);
+const uint8_t PORTC_MASK = _BV(0);
+static uint8_t lastPortD = 0;  // ISRs only, after setup()
+static uint8_t lastPortC = 0;
+
+// One port read and ONE micros() for all channels of the port (2026-12-15).
+// The receiver starts its pulses nearly together. The PinChangeInterrupt
+// library called one handler after the other, each with its own
+// digitalRead() and micros(), so an edge that waited for the other handlers
+// got a time tens of us late and its pulse read short: all channels dipped
+// 25 to 55 us for one frame, about ten logged times a minute, past the Pi's
+// 25 us deadband. Port first, then micros(), on both edges, so the read
+// delay cancels out of the width.
+ISR(PCINT2_vect) {
+  const uint8_t levels = PIND;
   const uint32_t nowUs = micros();
-  rcOnEdge(edges[i], pulses[i], high, nowUs);
+  const uint8_t changed = (uint8_t)((levels ^ lastPortD) & PORTD_MASK);
+  lastPortD = levels;
+  rcOnPortEdges(edges, pulses, CH1_5_MASKS, 5, changed, levels, nowUs);
 }
-void isrCH1() { onRcEdge(0); }
-void isrCH2() { onRcEdge(1); }
-void isrCH3() { onRcEdge(2); }
-void isrCH4() { onRcEdge(3); }
-void isrCH5() { onRcEdge(4); }
-void isrCH6() { onRcEdge(5); }
+
+ISR(PCINT1_vect) {
+  const uint8_t levels = PINC;
+  const uint32_t nowUs = micros();
+  const uint8_t changed = (uint8_t)((levels ^ lastPortC) & PORTC_MASK);
+  lastPortC = levels;
+  rcOnPortEdges(edges + 5, pulses + 5, CH6_MASKS, 1, changed, levels, nowUs);
+}
 
 void setup() {
   Serial.begin(115200);
@@ -45,12 +66,14 @@ void setup() {
     rcInitChannel(chState[i]);
     pinMode(chPins[i], INPUT_PULLUP);  // a lead that is off reads high: no edges, so no signal
   }
-  attachPCINT(digitalPinToPCINT(chPins[0]), isrCH1, CHANGE);
-  attachPCINT(digitalPinToPCINT(chPins[1]), isrCH2, CHANGE);
-  attachPCINT(digitalPinToPCINT(chPins[2]), isrCH3, CHANGE);
-  attachPCINT(digitalPinToPCINT(chPins[3]), isrCH4, CHANGE);
-  attachPCINT(digitalPinToPCINT(chPins[4]), isrCH5, CHANGE);
-  attachPCINT(digitalPinToPCINT(chPins[5]), isrCH6, CHANGE);
+  noInterrupts();
+  lastPortD = PIND;
+  lastPortC = PINC;
+  PCMSK2 |= PORTD_MASK;
+  PCMSK1 |= PORTC_MASK;
+  PCIFR = _BV(PCIF2) | _BV(PCIF1);  // drop an old flag
+  PCICR |= _BV(PCIE2) | _BV(PCIE1);
+  interrupts();
 
   delay(1000);
   Serial.println("RC Reader initialized");
@@ -63,20 +86,19 @@ void loop() {
   static RcPulseShared snap[NUM_CHANNELS];
   const unsigned long nowMs = millis();
 
-  // 1) Every pass: copy the ISR values with interrupts off (multi-byte
-  //    values), then read micros() so no pulse in the copy ended after it.
+  // 1) Every pass, one channel at a time: copy the ISR values with
+  //    interrupts off (multi-byte values), then read micros() so no pulse in
+  //    the copy ended after it. One channel at a time keeps interrupts off
+  //    for a few us only: an edge that waits for the copy gets a late time.
   //    Updating every pass (about 1 ms) lets the timeout latch long before
   //    the 71.6 min micros() wrap.
-  uint32_t nowUs;
-  noInterrupts();
-  for (byte i = 0; i < NUM_CHANNELS; i++) {
-    rcCopyPulse(snap[i], pulses[i]);
-  }
-  nowUs = micros();
-  interrupts();
-
   // 2) Last valid width, or RC_NO_SIGNAL_US 100 ms after the last valid pulse.
+  uint32_t nowUs = 0;
   for (byte i = 0; i < NUM_CHANNELS; i++) {
+    noInterrupts();
+    rcCopyPulse(snap[i], pulses[i]);
+    interrupts();
+    nowUs = micros();
     out[i] = rcChannelOutput(chState[i], snap[i], nowUs);
   }
 

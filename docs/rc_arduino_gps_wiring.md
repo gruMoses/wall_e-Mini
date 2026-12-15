@@ -454,6 +454,25 @@ disarms. That is safe, but the robot cannot be driven.
    `NOSIG` (`0`) on all frames. Confirmed CH5 LOW (`988–992 µs`) before
    restarting `wall-e`; `wall-e` resumed `active` with clean RC lines,
    `armed=N`, and zero `RC CHn NO SIGNAL` or CRC errors.
+   **Reflashed 2026-12-15 (one time per interrupt).** The sketch of 12-12
+   made the motors twitch. It used the PinChangeInterrupt library, which
+   called one handler per channel, each with its own `micros()`. The receiver
+   starts its pulses together (333 Hz mode), so an edge that waited for the
+   other handlers got a late time and the pulse read short. The new sketch
+   reads the port and `micros()` once for all channels and copies one channel
+   at a time with interrupts off. Measured on the robot with `wall-e`
+   stopped, sticks centred, 60 s at 50 lines/s each:
+
+   | | 12-12 sketch | 12-15 sketch |
+   |---|---|---|
+   | CH1 and CH2 at centre, median | 1480 and 1484 µs | 1500 and 1500 µs |
+   | CH1, lowest to highest | 1448 to 1508 µs | 1496 to 1508 µs |
+   | CH1/CH2 outside the Pi's ±25 µs deadband | 107 a minute | 0 |
+
+   3,260 B, verified by `avrdude`. The fallback is the sketch of `b50d6c7`
+   (the same bytes as the board had, compared before the flash). Grok review
+   43a420d2: ship. Measure again after each sketch change: the drive logs
+   keep one tick in three and hide most of the dips.
 5. **Open (stand):** Do bench checks 6 and 7 of section 10 on the stand, with
    `wall-e` stopped.
 6. Start `wall-e`, with the robot on the stand and the wheels free. Arm,

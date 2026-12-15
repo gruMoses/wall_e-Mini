@@ -103,6 +103,18 @@ inline void rcOnEdge(RcEdgeState &e, volatile RcPulseShared &out, bool levelHigh
   out.seq = (uint16_t)(out.seq + 1);
 }
 
+// All channels of one port after one pin-change interrupt. changed has a bit
+// for each pin whose level is new, levels the pin levels, masks[i] the pin of
+// channel i. Every edge gets the SAME time, so no channel waits for another.
+inline void rcOnPortEdges(RcEdgeState *e, volatile RcPulseShared *out, const uint8_t *masks,
+                          uint8_t count, uint8_t changed, uint8_t levels, uint32_t nowUs) {
+  for (uint8_t i = 0; i < count; i++) {
+    if (changed & masks[i]) {
+      rcOnEdge(e[i], out[i], (levels & masks[i]) != 0, nowUs);
+    }
+  }
+}
+
 // Plain copy of the shared values. Call it with interrupts off.
 inline void rcCopyPulse(RcPulseShared &dst, const volatile RcPulseShared &src) {
   dst.widthUs = src.widthUs;

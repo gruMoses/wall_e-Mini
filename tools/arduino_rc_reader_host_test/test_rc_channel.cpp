@@ -286,7 +286,66 @@ static void test_timeout_constant() {
   CHECK_EQ(RC_VALID_MAX_US, 2500);
 }
 
+// Five channels on one port, as PCINT2 in the sketch: one time per interrupt.
+struct Port {
+  RcEdgeState e[5];
+  volatile RcPulseShared s[5];
+  uint8_t last;
+  Port() : last(0) {
+    for (int i = 0; i < 5; i++) {
+      rcInitEdge(e[i]);
+      rcInitShared(s[i]);
+    }
+  }
+  void interrupt(uint8_t levels, uint32_t t) {
+    static const uint8_t masks[5] = {0x04, 0x08, 0x10, 0x20, 0x40};
+    const uint8_t changed = (uint8_t)((levels ^ last) & 0x7C);
+    last = levels;
+    rcOnPortEdges(e, s, masks, 5, changed, levels, t);
+  }
+};
+
+static void test_port_edges_share_one_time() {
+  // The dips of 2026-12-12 to 12-15: channels that start together must not
+  // wait for each other. Ch1/Ch2 at 1500 us, Ch3..Ch5 at 1000 us.
+  Port p;
+  p.interrupt(0x7C, 1000);
+  p.interrupt(0x0C, 2000);
+  p.interrupt(0x00, 2500);
+  const unsigned want[5] = {1500, 1500, 1000, 1000, 1000};
+  for (int i = 0; i < 5; i++) {
+    CHECK_EQ(p.s[i].widthUs, want[i]);
+    CHECK_EQ(p.s[i].seq, 1);
+  }
+}
+
+static void test_port_edge_only_moves_its_own_channel() {
+  Port p;
+  p.interrupt(0x04, 100);         // Ch1 up
+  p.interrupt(0x04 | 0x10, 400);  // Ch3 up
+  p.interrupt(0x10, 1600);        // Ch1 down: 1500
+  CHECK_EQ(p.s[0].widthUs, 1500);
+  CHECK_EQ(p.s[2].seq, 0);
+  p.interrupt(0x10, 1650);        // an interrupt with no new level: nothing
+  p.interrupt(0x10 | 0x80 | 0x01, 1660);  // pins that are not ours: nothing
+  CHECK_EQ(p.s[0].seq, 1);
+  p.interrupt(0x00, 2400);        // Ch3 down: 2000
+  CHECK_EQ(p.s[2].widthUs, 2000);
+  CHECK_EQ(p.s[1].seq, 0);
+}
+
+static void test_port_first_edge_after_reset_in_a_pulse() {
+  // Setup stored the level high: the first change is a fall, not a pulse.
+  Port p;
+  p.last = 0x7C;
+  p.interrupt(0x00, 700);
+  for (int i = 0; i < 5; i++) CHECK_EQ(p.s[i].seq, 0);
+}
+
 int main() {
+  test_port_edges_share_one_time();
+  test_port_edge_only_moves_its_own_channel();
+  test_port_first_edge_after_reset_in_a_pulse();
   test_no_pulse_since_reset_is_no_signal();
   test_valid_pulse_then_timeout();
   test_range_edges();
