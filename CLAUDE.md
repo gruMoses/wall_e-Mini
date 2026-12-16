@@ -11,8 +11,7 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 - Reason: the robot can drive over a person or through the garage door. Kevin has been hurt or nearly hurt before.
 
 ### Deploys and services
-- A push to `main` that changes motor, follow-me or startup code reaches the robot within 5 minutes. Tell Kevin before that push.
-- Tell Kevin before a commit that will restart the `wall-e` service.
+- A push to `main` reaches the robot within 5 minutes and restarts `wall-e` (not for `docs/` and root `*.md`). While the robot is disarmed, push without asking, also when Kevin is in the field, and tell him afterwards (Kevin, 2026-12-15). Reviews and the rules that need his word still apply.
 - Stopping or killing a service on the robot needs Kevin's go-ahead in the same turn.
 
 ### Safety principle (Kevin, 2026-09-27) — apply to every motion change
