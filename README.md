@@ -20,10 +20,18 @@ optional RTK waypoint navigation.
 
 ## Repo Layout
 
+- `config.py`: every setting, in one frozen `Config` dataclass (repo root)
 - `pi_app/app/main.py`: main runtime loop and system wiring
 - `pi_app/control/`: controller, safety, follow-me, obstacle avoidance, mapping
-- `pi_app/hardware/`: RC reader, VESC, OAK, IMU, GPS drivers
+- `pi_app/hardware/`: RC reader, VESC, OAK, IMU, GPS, BMS and charger plug drivers
+- `pi_app/web/`: web UI and phone teleop (dashboard, `/drive`, waypoint page,
+  calibration wizard, property map)
+- `pi_app/io/`: Bluetooth SPP protocol parsing
 - `pi_app/cli/`: calibration/testing/support tools
+- `pi_app/tests/`: unit tests (pytest)
+- `bin/`: root services (power watcher, I2C bus guard, Wi-Fi watchdog) and the
+  auto-deploy script
+- `tools/`: log analyzers and bench tools; run by hand, never by the service
 - `docs/`: subsystem docs and operational notes
 
 ## Quick Start
@@ -108,12 +116,19 @@ GPS COG heading alignment is **implemented** (software); field validation is pen
 - **IMU heading drift**: OAK-D Lite BMI270 is gyro+accel only (no magnetometer). Heading drifts over time and is relative to startup orientation.
 - **Camera corridor — field-validated.** The camera geometry comes from the
   device EEPROM (measured 2026-07-26; several constants were corrected, see
-  "Camera calibration" in `CLAUDE.md`). Follow-me and waypoint navigation were
-  field-validated on 2026-09-19 and 2026-09-20 (see `CLAUDE.md`). Still open:
-  `detect_min_person_height_m` 1.20 was tuned under the old vertical FOV and
-  needs one recorded walk replayed through `tools/replay_follow_me_log.py`.
+  `docs/camera-calibration.md`). Follow-me and waypoint navigation were
+  field-validated on 2026-09-19 and 2026-09-20 (`docs/follow_me_run_2026-09-19.md`,
+  `docs/follow_me_run_2026-09-20.md`, `docs/known-issues-history.md`).
+  `detect_min_person_height_m` 1.20 was re-checked against the armed logs on
+  2026-11-14 and kept (`docs/camera-calibration.md`); the replay tool cannot
+  test that rule, so recompute it from the `detections` block of a log.
 
 ## Documentation Index
+
+The full index, with when to read each document, is the "Docs index" section
+of `CLAUDE.md`. Before planning work, start with `docs/status_audit_2026-11-25.md`
+(open safety gaps in priority order, decisions waiting for Kevin) and
+`docs/known-issues-history.md` (incidents and the field-test handoff).
 
 - `docs/services.md`: systemd services, startup flow, logs
 - `docs/hardware_mapping.md`: RC channels, Arduino pins, motor pin map
