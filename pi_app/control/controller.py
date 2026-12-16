@@ -4014,6 +4014,16 @@ class Controller:
             return
         try:
             obs, src = self._pump_observation()
+            # A stalled colour stream keeps serving one frozen person
+            # (2026-09-25). Same per-tick freshness sample as the follow-me
+            # gate; stale, or no packet yet this session, is "no detection".
+            fresh = self._vision_freshness_now()
+            vision_live = fresh is None or (
+                fresh.get("stale", True) is False
+                and fresh.get("session_seen", True) is True
+            )
+            if not vision_live:
+                obs = None
             oak = getattr(config, "oak_detection", None)
             frame_w = int(getattr(oak, "input_width", 640) if oak is not None else 640)
             frame_h = int(getattr(oak, "input_height", 352) if oak is not None else 352)
@@ -4026,6 +4036,7 @@ class Controller:
             result = self._pump.update(obs, intr, frame_w, now)
             telem = dict(result)
             telem["src"] = src
+            telem["vision_live"] = vision_live
             self._pump_telem = telem
             if result.get("start_event"):
                 ratio = result.get("ratio")

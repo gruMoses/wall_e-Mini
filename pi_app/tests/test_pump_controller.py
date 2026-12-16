@@ -4,8 +4,10 @@ A would-start must not change motor bytes, mode, or follow-me calls.
 The detector result is telemetry and a warning line.
 """
 
+import ast
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 from config import config as default_config
@@ -28,7 +30,7 @@ def _cfg(enabled=True):
 def _rc():
     return RCInputs(
         ch1_us=1500, ch2_us=1500, ch3_us=1900, ch4_us=1000, ch5_us=1000,
-        last_update_epoch_s=0.0,
+        last_update_mono_s=0.0,
     )
 
 
@@ -271,6 +273,41 @@ class TestPumpController(unittest.TestCase):
         self.assertEqual(on["mode"], off["mode"])
         self.assertEqual(on["mode"], "FOLLOW_ME")
         self.assertNotEqual(on["commands"], [(CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)] * len(frames))
+
+    def test_frozen_or_unseen_vision_is_no_detection(self):
+        # 2026-09-25: a stalled colour stream kept serving one frozen person.
+        cfg = _cfg(True)
+        for fresh, live in (
+            ({"age_s": 0.1, "stale": False, "seq": 1, "seq_stuck_packets": 0, "session_seen": True}, True),
+            ({"age_s": 9.0, "stale": True, "seq": 1, "seq_stuck_packets": 0, "session_seen": True}, False),
+            ({"age_s": 0.1, "stale": False, "seq": 1, "seq_stuck_packets": 0, "session_seen": False}, False),
+        ):
+            with self.subTest(fresh=fresh):
+                controller, _motor, clock = self._make(cfg)
+                controller.set_intrinsics_getter(lambda w, h: INTR)
+                controller.set_vision_freshness_getter(lambda: dict(fresh))
+                controller.set_person_detections([_person(REST_W, 2.0, track_id=2)])
+                controller.set_person_detections_ts(1.0)
+                _cmd, _ev, telem = self._process(controller, cfg, clock, 1.0, _rc())
+                self.assertIs(telem["pump"]["vision_live"], live)
+                self.assertIs(telem["pump"]["accepted"], live)
+
+    def test_detector_output_is_read_only_by_telemetry(self):
+        """Log-only guard: the result reaches telemetry["pump"] and nothing else."""
+        root = Path(__file__).resolve().parents[2]
+        readers = []
+        files = [*sorted((root / "pi_app").rglob("*.py")), root / "config.py"]
+        for path in files:
+            if "tests" in path.parts:
+                continue
+            for node in ast.walk(ast.parse(path.read_text())):
+                if (isinstance(node, ast.Attribute) and node.attr == "_pump_telem"
+                        and isinstance(node.ctx, ast.Load)):
+                    readers.append(path.name)
+                if (isinstance(node, ast.Constant) and node.value == "pump"
+                        and path.name not in ("controller.py", "log_gating.py")):
+                    readers.append(f"{path.name}: names the pump block")
+        self.assertEqual(readers, ["controller.py"])
 
     def test_detector_exception_does_not_break_process(self):
         cfg = _cfg(True)

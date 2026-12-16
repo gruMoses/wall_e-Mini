@@ -680,7 +680,7 @@ class BuildLogObjPumpBlockTests(unittest.TestCase):
         "out", "out_run", "peaks",
         "start_event", "stop_event", "stop_reason",
         "active_s", "track_id", "would_start_count",
-        "src", "error",
+        "src", "vision_live", "error",
     )
 
     def test_block_present_with_values(self):

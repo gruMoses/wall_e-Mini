@@ -1,6 +1,6 @@
 # Design: "pump to back up"
 
-Status: design APPROVED by Kevin, 2026-09-24 (section 10). Step 1 of section 9 (log only) is built on branch `fm-pump` (`dfbda57`). It is not merged and not deployed, and the branch is far behind `main`.
+Status: design APPROVED by Kevin, 2026-09-24 (section 10). Step 1 of section 9 (log only) is built on branch `fm-pump` (`dfbda57`). It is not merged and not deployed. Rebased on `main` `aacf7c7` on 2026-12-15 as branch `fm-pump-rebased-20261215`, with a frozen-vision gate (`vision_live` in the `pump` log block); ready for the log-only field trial in `docs/NEXT_SESSION.md`.
 This document uses Simplified Technical English (ASD-STE100) as far as is reasonably possible. The appendix lists the technical names.
 
 ## 1. Purpose

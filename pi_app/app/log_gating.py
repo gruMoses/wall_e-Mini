@@ -760,6 +760,7 @@ def build_log_obj(
             "track_id": _pump.get("track_id"),
             "would_start_count": _pump.get("would_start_count"),
             "src": _pump.get("src"),
+            "vision_live": _pump.get("vision_live"),
             "error": _pump.get("error"),
         },
     }
