@@ -598,6 +598,110 @@ class Full(unittest.TestCase):
         self.assertIs(d.want_on, False)                          # 3.79 V is inside the hold band
         self.assertFalse(p.topped)
 
+    # -- back to hold after a solid drive (Kevin, 2026-12-03) ---------------
+
+    def _full_pack(self, **kw):
+        """A policy in ``full`` whose charge has just completed at 4.19 V."""
+        p = settled("full", full_done_hold_s=0.0, **kw)
+        p.decide(inp(cell=3.75), REST)
+        d = p.decide(inp(cell=4.19, spread=8.0, a=0.2, plug_on=True), REST + 10)
+        self.assertTrue(d.full_completed)
+        p.decide(inp(cell=4.18, spread=8.0), REST + 20)          # plug off
+        return p, REST + 20
+
+    def _drive(self, p, t, amps, seconds, cell=4.05, armed=True):
+        d = None
+        for _ in range(int(seconds / 10)):
+            t += 10
+            d = p.decide(inp(cell=cell, a=-amps, armed=armed), t)
+        return d, t
+
+    def test_returns_to_hold_after_a_solid_drive(self):
+        p, t = self._full_pack()
+        d, t = self._drive(p, t, 12.0, 290)                      # 0.97 Ah
+        self.assertEqual(d.mode, "full")
+        d = p.decide(inp(cell=4.00, a=-0.3), t + 10)             # a stop: still under 1.0 Ah
+        self.assertEqual(d.mode, "full")
+        self.assertAlmostEqual(d.info["full_used_ah"], 0.967, places=2)
+        d, t = self._drive(p, t + 10, 12.0, 30)                  # 1.07 Ah
+        self.assertEqual(d.mode, "full")                         # armed: the mode waits for the disarm
+        self.assertIn("robot armed", d.reason)
+        d = p.decide(inp(cell=3.95, a=-0.3), t + 10)             # disarmed, long before a rested reading
+        self.assertEqual(d.mode, "hold")
+        self.assertIs(d.want_on, False)                          # no charge back to full
+        self.assertIn("motors used 1.07 Ah", d.info["mode_note"])
+        self.assertIsNone(d.info["full_used_ah"])
+        self.assertFalse(p.topped)
+        d = p.decide(inp(cell=3.95, a=-0.3), t + 10 + REST)      # rested at about 77 %: hold waits
+        self.assertEqual(d.mode, "hold")
+        self.assertIs(d.want_on, False)
+
+    def test_a_drive_ends_full_with_the_plug_on_and_the_lead_off(self):
+        # Disarmed between two runs with the lead off: the plug comes on and
+        # gives no current. The mode change takes that plug off again.
+        p, t = self._full_pack()
+        d, t = self._drive(p, t, 12.0, 330)                      # 1.1 Ah
+        self.assertEqual(d.mode, "full")
+        d = p.decide(inp(cell=3.95, a=-0.3, plug_on=True), t + 10)
+        self.assertEqual(d.mode, "hold")
+        self.assertIs(d.want_on, False)
+
+    def test_the_idle_load_and_a_short_drive_do_not_end_full(self):
+        p, t = self._full_pack()
+        d, t = self._drive(p, t, 0.3, 7200, cell=4.15, armed=False)   # 2 h parked
+        self.assertEqual(d.mode, "full")
+        self.assertEqual(d.info["full_used_ah"], 0.0)
+        d, t = self._drive(p, t, 12.0, 150)                      # 0.5 Ah
+        d = p.decide(inp(cell=4.07, spread=6.0, a=-0.3), t + 10)
+        self.assertEqual(d.mode, "full")
+        d = p.decide(inp(cell=4.07, spread=6.0, a=-0.3), t + 10 + REST)
+        self.assertEqual(d.mode, "full")
+        self.assertIs(d.want_on, True)                           # the usual top-up
+        self.assertIn("top-up", d.reason)
+
+    def test_a_completed_recharge_starts_the_drive_count_again(self):
+        p, t = self._full_pack()
+        d, t = self._drive(p, t, 12.0, 180)                      # 0.6 Ah
+        p.decide(inp(cell=4.05, a=-0.3), t + 10)
+        t += 10 + REST
+        self.assertIs(p.decide(inp(cell=4.05, a=-0.3), t).want_on, True)
+        d = p.decide(inp(cell=4.19, spread=8.0, a=0.2, plug_on=True), t + 10)
+        self.assertTrue(d.full_completed)
+        p.decide(inp(cell=4.18, spread=8.0), t + 20)
+        d, t = self._drive(p, t + 20, 12.0, 180)                 # 0.6 Ah more: 1.2 Ah since the command
+        d = p.decide(inp(cell=4.05, a=-0.3), t + 10)
+        self.assertEqual(d.mode, "full")
+        self.assertAlmostEqual(d.info["full_used_ah"], 0.6, places=2)
+
+    def test_a_drive_before_the_pack_was_high_does_not_count(self):
+        p = settled("full")
+        p.decide(inp(cell=3.75), REST)                           # the command at about 50 %
+        d, t = self._drive(p, REST, 12.0, 450, cell=3.72)        # 1.5 Ah before any charge
+        d = p.decide(inp(cell=3.70, a=-0.3), t + 10)
+        self.assertEqual(d.mode, "full")
+        self.assertEqual(d.info["full_used_ah"], 0.0)
+
+    def test_a_gap_between_polls_counts_as_three_polls_at_most(self):
+        p, t = self._full_pack()
+        p.decide(inp(cell=4.05, a=-10.0, armed=True), t + 10)
+        d = p.decide(inp(cell=4.05, a=-10.0, armed=True), t + 3610)   # an hour with no poll
+        self.assertLess(p._full_used_ah, 0.12)                   # 10 A for 10 s + 30 s, not for an hour
+        self.assertEqual(d.mode, "full")
+
+    def test_a_poll_without_a_bms_reading_adds_nothing_to_the_drive_count(self):
+        p, t = self._full_pack()
+        for i in range(60):
+            p.decide(inp(cell=4.05, a=-12.0, armed=True, fresh=False), t + 10 * (i + 1))
+        self.assertEqual(p._full_used_ah, 0.0)
+
+    def test_a_new_command_starts_the_drive_count_again(self):
+        p, t = self._full_pack()
+        d, t = self._drive(p, t, 12.0, 240)                      # 0.8 Ah
+        p.set_mode("full", t)
+        self.assertEqual(p._full_used_ah, 0.0)
+        d, t = self._drive(p, t, 12.0, 240)
+        self.assertEqual(p.decide(inp(cell=4.0, a=-0.3), t + 10).mode, "full")
+
     def test_no_current_in_full(self):
         p = settled("full")
         p.decide(inp(cell=3.75), REST)

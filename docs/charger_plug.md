@@ -27,8 +27,32 @@ flagged. Set up 2026-11-16. The measurements behind every number are in
 | Mode | What the plug does | Ends |
 |---|---|---|
 | `hold` (default) | On when the rested cell voltage is 3.70 V or less (about 43 %). The top-up is sized to 57 % from the pack's rest curve and counted in amp-hours: about 1 Ah, 17 min, six times a day with the main switch on. Charges start at least 30 min apart. | never |
-| `full` | On until the pack is full by voltage (54.3 V, or a cell at 4.17 V) and the charge current is under 0.3 A for 2 min, or under 0.5 A after the plug has been on 5 min (the usual end: see "Other behaviour"). A top-up when the rested cells fall to 4.08 V. | by itself: when the cells were above 4.00 V and rest at 3.80 V or less (a drive), or 48 h after the command |
+| `full` | On until the pack is full by voltage (54.3 V, or a cell at 4.17 V) and the charge current is under 0.3 A for 2 min, or under 0.5 A after the plug has been on 5 min (the usual end: see "Other behaviour"). A top-up when the rested cells fall to 4.08 V. | by itself: when the cells were above 4.00 V and then the motors have used 1.0 Ah since the pack was last full (a solid drive), or the cells rest at 3.80 V or less, or 48 h after the command |
 | `on`, `off` | Manual. While the robot is armed, `on` follows the rules in "Armed". | never |
+
+### Full mode and driving (Kevin, 2026-12-03)
+After a solid drive, `full` goes back to `hold` and the pack is not filled
+again. Tap CHARGE FULL about 1.5 h before the next drive day.
+
+- A solid drive is 1.0 Ah of motor use (`full_return_used_ah`, about 15 % of
+  the pack) since the pack was last full.
+- Motor use is pack current of 1 A or more out of the pack. The idle load
+  (0.3 A) does not count. It is counted on every 10 s poll, armed or not. A
+  gap between polls counts as 30 s at most.
+- The count starts again at each completed charge and at each CHARGE FULL
+  command. It starts only after the cells were above 4.00 V.
+- The mode changes at the first poll after the disarm. The log line says why:
+  "full ended: the motors used 1.02 Ah since the pack was full".
+- The count is not kept across a restart of `wall-e`. A deploy in the middle
+  of a drive day sets it to zero; the 48 h limit still ends `full`.
+- Why: the rested-voltage rule (3.80 V) missed the drive of 2026-11-29. In
+  `full` the charge starts again within a minute of the disarm, before a
+  rested reading, so the pack was filled to 100 % and held there until the
+  48 h limit.
+- Replay on the logs of 2026-11-28 to 11-30: 0.59 Ah on 11-28 (`full` stays),
+  1.02 Ah on 11-29, reached at 17:10 on the last run (`hold`, no refill at
+  17:18). The 10 s count agrees with the full-rate count (0.55 and 1.04 Ah).
+  Kevin chose 1.0 Ah over 0.8 Ah knowing that 11-29 only just crosses it.
 
 WARNING: Do not change the hold trigger to the BMS percentage. The BMS
 undercounts the idle drain by about 16 %. A hold on its percentage lets the

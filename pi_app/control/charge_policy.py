@@ -17,9 +17,11 @@ Modes (operator-chosen, persisted by the manager):
 * ``full``  charge to full once (Kevin's word): on until the pack is full
             and the current has tapered, then off; a top-up when the rested
             cells fall to ``full_retop_cell_v``; back to ``hold`` by itself
-            once the pack has been high and is rested under
-            ``full_return_cell_v`` (a drive). A full charge is also the only
-            time the BMS balances (balancer start 4000 mV per cell).
+            once the pack has been high and then the motors have used
+            ``full_return_used_ah`` since it was last full (a solid drive;
+            Kevin, 2026-12-03), or it is rested under ``full_return_cell_v``,
+            or ``full_expire_s`` after the command. A full charge is also the
+            only time the BMS balances (balancer start 4000 mV per cell).
 * ``on`` / ``off``  manual.
 
 Health (Kevin, 2026-11-16: do not charge an unhealthy pack):
@@ -174,6 +176,11 @@ class ChargePolicy:
         self.fault: Optional[Dict[str, str]] = None
         self.topped = False
         self._full_seen_high = False
+        # Amp-hours the motors took in ``full`` since the pack was last full
+        # (discharge of rest_load_current_a or more; the idle load is under it).
+        self._full_used_ah = 0.0
+        self._last_tick_t: Optional[float] = None
+        self._mode_note: Optional[str] = None   # why ``full`` went back to ``hold``
         self._done_since: Optional[float] = None
         self._session: Optional[_Session] = None
         self._pending: Tuple[Optional[str], Optional[float]] = (None, None)
@@ -219,6 +226,8 @@ class ChargePolicy:
         self.mode = mode
         self.topped = False
         self._full_seen_high = False
+        self._full_used_ah = 0.0
+        self._mode_note = None
         self._done_since = None
         self._pending = (None, None)
         self._no_current_retry_t = 0.0
@@ -359,6 +368,15 @@ class ChargePolicy:
         a = _num(inp.pack_a, -cfg.max_discharge_current_a, cfg.max_charge_current_a) if fresh else None
         if fresh and a is not None and abs(a) > cfg.rest_load_current_a:
             self._last_load_t = now
+        # Motor use after the full charge. It is counted on every poll, armed
+        # or not; a gap (BMS dark, a stalled poll) counts as 3 polls at most.
+        tick_dt = 0.0
+        if self._last_tick_t is not None:
+            tick_dt = max(0.0, min(now - self._last_tick_t, 3.0 * cfg.poll_s))
+        self._last_tick_t = now
+        if (self.mode == "full" and self._full_seen_high and fresh and a is not None
+                and a <= -cfg.rest_load_current_a):
+            self._full_used_ah += -a * tick_dt / 3600.0
 
         on = self._track_session(inp, now, fresh, a)
         s = self._session
@@ -420,6 +438,8 @@ class ChargePolicy:
             "soc_by_voltage": (round(soc_from_cell_v(cell_mid, cfg.ocv_table))
                                if (cell_mid is not None and rested) else None),
             "topped": self.topped,
+            "full_used_ah": round(self._full_used_ah, 3) if self.mode == "full" else None,
+            "mode_note": self._mode_note,
             "mode_age_s": round(self._mode_age0 + (now - self._mode_t0)),
             "dark_blocked": self._dark_blocked,
             "wake_pulses_24h": len(self._wake_times),
@@ -477,13 +497,26 @@ class ChargePolicy:
             if cell_mid >= self.cfg.full_seen_cell_v:
                 self._full_seen_high = True
             used = rested and self._full_seen_high and cell_mid <= self.cfg.full_return_cell_v
+            # A solid drive (Kevin, 2026-12-03). The rested-voltage rule alone
+            # missed the drive of 2026-11-29: in ``full`` the charge starts
+            # again within a minute of the disarm, before a rested reading.
+            driven = self._full_used_ah >= self.cfg.full_return_used_ah
             expired = self._mode_age0 + (now - self._mode_t0) >= self.cfg.full_expire_s
-            if used or expired:
+            if used or driven or expired:
                 # Used after the full charge, or nobody drove for 48 h: back to
                 # holding 50 % (a pack kept full ages faster).
+                if driven:
+                    self._mode_note = (f"full ended: the motors used {self._full_used_ah:.2f} Ah "
+                                       "since the pack was full")
+                elif used:
+                    self._mode_note = f"full ended: the cells rest at {cell_mid:.2f} V after a drive"
+                else:
+                    self._mode_note = (f"full ended: {self.cfg.full_expire_s / 3600.0:.0f} h "
+                                       "after the command")
                 self.mode = "hold"
                 self.topped = False
                 self._full_seen_high = False
+                self._full_used_ah = 0.0
                 self._done_since = None
                 self._mode_age0 = 0.0
                 self._mode_t0 = now
@@ -568,6 +601,7 @@ class ChargePolicy:
             if held >= cfg.full_done_hold_s:
                 self.topped = True
                 self._done_since = None
+                self._full_used_ah = 0.0        # full again: the drive count starts over
                 return False, f"full: charge complete ({cell_mid:.2f} V per cell)", "idle", True
             return True, f"full: finishing ({held:.0f} s of {cfg.full_done_hold_s:.0f})", "charging", False
         self._done_since = None
@@ -586,6 +620,7 @@ class ChargePolicy:
                     # a small CHARGE current is the normal end. The idle load
                     # alone (-0.3 A, lead off) is not: that case falls through.
                     self.topped = True
+                    self._full_used_ah = 0.0    # full again: the drive count starts over
                     return False, f"full: charge complete ({cell_mid:.2f} V per cell)", "idle", True
                 if cell_mid >= cfg.full_retop_cell_v:
                     # Many chargers do not start on a pack that is nearly full.

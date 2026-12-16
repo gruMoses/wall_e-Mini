@@ -1623,8 +1623,10 @@ class ChargerPlugConfig:
     # full_done_hold_s, or when the no-current rule (no_current_a) ends the
     # charge at full voltage with a charge current of 0 A or more (the usual
     # end: the charger tapers to 0.4 A, 2026-11-28); a top-up when the rested cells fall to full_retop_cell_v;
-    # back to hold once the cells were above full_seen_cell_v and rest at or
-    # under full_return_cell_v (a drive).
+    # back to hold once the cells were above full_seen_cell_v and then the
+    # motors have used full_return_used_ah since the pack was last full (a
+    # solid drive; Kevin, 2026-12-03), or the cells rest at or under
+    # full_return_cell_v.
     full_done_soc_pct: float = 100.0
     full_done_voltage_v: float = 54.3     # the charger holds 54.4 V at the end
     full_done_cell_max_mv: float = 4170.0
@@ -1632,6 +1634,7 @@ class ChargerPlugConfig:
     full_done_hold_s: float = 120.0
     full_retop_cell_v: float = 4.08       # about 91 %
     full_return_cell_v: float = 3.80      # about 62 %
+    full_return_used_ah: float = 1.0      # about 15 % of the pack; motor current only (1 A or more out)
     full_seen_cell_v: float = 4.00
     full_max_charge_s: float = 14400.0    # 4 h; empty to full takes about 2.5 h
     full_expire_s: float = 172800.0       # nobody drove for 48 h: back to hold

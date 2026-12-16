@@ -448,7 +448,9 @@ class ChargeManager:
         if dec.mode != prev_mode:
             save = True
             self._mode_epoch = self._wall()
-            logger.warning("Charger plug mode %s -> %s (%s)", prev_mode, dec.mode, dec.reason)
+            note = dec.info.get("mode_note") if dec.mode == "hold" and prev_mode == "full" else None
+            logger.warning("Charger plug mode %s -> %s (%s)", prev_mode, dec.mode,
+                           f"{note}; {dec.reason}" if note else dec.reason)
         if dec.full_completed:
             self._last_full_epoch = self._wall()
             save = True
@@ -523,6 +525,7 @@ class ChargeManager:
                 "holds_plug_on": self.holds_plug_on(now),
                 "alerts": alerts, "fault": self._fault_dict(),
                 "session": dec.info.get("session"), "topped": dec.info.get("topped"),
+                "full_used_ah": dec.info.get("full_used_ah"),
                 "last_full_epoch": self._last_full_epoch, "days_since_full": round(days, 1),
                 "plug_error": plug_err,
                 "updated_epoch": self._wall(),
