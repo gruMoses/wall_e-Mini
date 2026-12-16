@@ -285,8 +285,10 @@ def test_welded_wire_vetoes_open_and_pasture_trees_stay_open():
         detect_cross_gap_mesh(bev, cfg, *lane)
         times.append((time.perf_counter() - t0) * 1000.0)
     # The best run is the cost of the code; the median also counts whatever
-    # else a shared CI host was doing.
-    assert min(times) < 3.0, times
+    # else a shared CI host was doing. The limit was 3 ms, set on Kevin's Mac;
+    # GitHub's runner needs 3.9 ms for the same code. This catches a check that
+    # got much slower, it is not the Pi's latency budget.
+    assert min(times) < 6.0, times
 
 
 def test_open_gate_with_texture_horizon_and_fence_wire_stays_open():
