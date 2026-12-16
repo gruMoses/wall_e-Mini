@@ -1,14 +1,18 @@
 name: tests
 
+# Unit tests on every push and pull request. The long closed-loop simulations
+# are in sims.yml: they need more time than everything else together.
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
-# A newer push to the same branch cancels the older run.
+# A newer push to the same pull request cancels the older run. A push to main
+# never does: each commit that reaches the robot gets its own result.
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -25,4 +29,8 @@ jobs:
       - name: Install test dependencies
         run: python3 -m pip install -r requirements-ci.txt
       - name: Run the unit tests
-        run: python3 -m pytest pi_app/tests -q
+        run: >-
+          python3 -m pytest pi_app/tests -q --durations=15
+          --ignore=pi_app/tests/test_sim_closed_loop.py
+          --ignore=pi_app/tests/test_sim_controller_hil.py
+          --ignore=pi_app/tests/test_sim_generalize_and_detour.py

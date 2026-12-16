@@ -30,19 +30,21 @@ def test_window_is_unchanged():
 
 
 def test_fresh_command_is_used():
-    override, age = fresh_override_bytes(_payload(100.0), 100.3)
+    # boot_id=None: the age rule alone. On Linux the module's own boot ID would
+    # make this payload (no boot ID) stale; the boot tests below cover that.
+    override, age = fresh_override_bytes(_payload(100.0), 100.3, boot_id=None)
     assert override == (200, 210)
     assert age == pytest.approx(0.3)
 
 
 def test_age_at_the_limit_is_fresh_and_past_it_is_stale():
-    assert fresh_override_bytes(_payload(100.0), 100.5)[0] == (200, 210)
-    assert fresh_override_bytes(_payload(100.0), 100.61)[0] is None
+    assert fresh_override_bytes(_payload(100.0), 100.5, boot_id=None)[0] == (200, 210)
+    assert fresh_override_bytes(_payload(100.0), 100.61, boot_id=None)[0] is None
 
 
 def test_negative_age_is_stale():
     # Old code: a negative age passed (age <= 0.6). Now stale.
-    override, age = fresh_override_bytes(_payload(100.0), 99.0)
+    override, age = fresh_override_bytes(_payload(100.0), 99.0, boot_id=None)
     assert override is None
     assert age == pytest.approx(-1.0)
 
@@ -50,7 +52,7 @@ def test_negative_age_is_stale():
 def test_wall_clock_plays_no_part():
     # The epoch stamp says "just now" but the monotonic stamp is 5 s old.
     data = _payload(100.0, epoch=1_000_000.0)
-    assert fresh_override_bytes(data, 105.0)[0] is None
+    assert fresh_override_bytes(data, 105.0, boot_id=None)[0] is None
 
 
 @pytest.mark.parametrize(
@@ -59,7 +61,7 @@ def test_wall_clock_plays_no_part():
 def test_bad_stamp_is_stale(stamp):
     data = _payload(100.0)
     data["last_update_mono_s"] = stamp
-    override, age = fresh_override_bytes(data, 100.1)
+    override, age = fresh_override_bytes(data, 100.1, boot_id=None)
     assert override is None
     assert age is None or not math.isfinite(age) or age < 0
 

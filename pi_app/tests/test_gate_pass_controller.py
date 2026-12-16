@@ -1023,6 +1023,10 @@ MODE_SPECIFIC = {
         "_slew_rates_for_mode": "per-mode rates; GATE_PASS listed",
         "_compute_waypoint_autonomy_command": "AutonomyCommand source label",
         "_compute_follow_me_autonomy_command": "AutonomyCommand source label",
+        # Reviewed 2026-12-15 (Grok 7597dd41). _detour_lifecycle is NOT listed on
+        # purpose: that review refused it (a route that leaves WAYPOINT_NAV in
+        # the middle of a detour drops the beside-chassis stop).
+        "_detour_allowed": "yard detour is WAYPOINT_NAV only; GATE_PASS has its own person cone and corridor abort",
         "process": "per-mode routing (each mode its branch), FOLLOW_ME latch/PID/snap",
     },
     "pi_app/app/main.py": {

@@ -4,6 +4,7 @@
 # try blocks, and pi_app/tests/conftest.py stubs the SparkFun qwiic modules.
 # scikit-optimize stays out too; test_fm_autotune skips without it.
 pytest
+pytest-xdist                  # sims.yml runs the long simulations in parallel
 numpy>=1.21
 flask>=3.0
 flask-sock>=0.7               # teleop /drive WebSocket route

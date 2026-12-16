@@ -749,7 +749,9 @@ class TestAbsentCameraGatesTheController(_ControllerRig):
         self.assertTrue(self.ctrl.activate_follow_me())
         self.assertEqual(self.ctrl._mode, "FOLLOW_ME")
         self.ctrl.deactivate_follow_me()
-        clock = {"t": 1000.0}
+        # The reader stamped its packets on the real clock. On a machine
+        # that booted minutes ago (CI) a fixed 1000 s makes them minutes old.
+        clock = {"t": time.monotonic()}
         with _clock(clock):
             rig = _Rig(clock)
             rig.ctrl.set_vision_freshness_getter(self.reader.get_detection_freshness)

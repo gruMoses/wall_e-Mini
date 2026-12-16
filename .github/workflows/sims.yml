@@ -1,0 +1,49 @@
+name: sims
+
+# The long closed-loop simulations (rendered stereo, full routes). They take
+# about 30 CPU minutes, so they run in parallel, apart from the unit tests, and
+# only when a file they depend on changes.
+
+on:
+  push:
+    branches: [main]
+    paths: &sim_paths
+      - "config.py"
+      - "requirements-ci.txt"
+      - "pi_app/app/**"
+      - "pi_app/control/**"
+      - "pi_app/hardware/**"
+      - "pi_app/tests/test_sim_*.py"
+      - "tools/**"
+      - ".github/workflows/sims.yml"
+  pull_request:
+    branches: [main]
+    paths: *sim_paths
+  workflow_dispatch:
+
+concurrency:
+  group: sims-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sims:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OMP_NUM_THREADS: "1"        # one thread per worker, not per core
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Install test dependencies
+        run: python3 -m pip install -r requirements-ci.txt
+      - name: Run the simulations
+        run: >-
+          python3 -m pytest -q -n auto --durations=15
+          pi_app/tests/test_sim_closed_loop.py
+          pi_app/tests/test_sim_controller_hil.py
+          pi_app/tests/test_sim_generalize_and_detour.py
