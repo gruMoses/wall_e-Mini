@@ -503,6 +503,9 @@ def run() -> int:
             charge_manager = None
     else:
         print("Charger plug manager disabled (config.charger_plug.enabled + host or mac, and the BMS)")
+    if oak_reader is not None and callable(getattr(oak_reader, "set_start_hold", None)):
+        # A camera restart freezes this loop for about 0.8 s: stop first.
+        oak_reader.set_start_hold(controller.camera_start_hold)
     if oak_reader is not None and callable(getattr(oak_reader, "configure_gate_pass", None)):
         # The controller's module config (config.gate_pass geometry) for the
         # vision thread's BEV; nothing runs until a gate pass is requested.

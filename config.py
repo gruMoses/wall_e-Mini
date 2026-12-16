@@ -1872,7 +1872,17 @@ class OakDetectionConfig:
     stereo_speckle_range: int = 28
     stereo_spatial_filter_enabled: bool = False
     # Stream RAW8 stereo.confidenceMap over USB 3 (3.7 MB/s, 0 VPU SHAVEs).
-    stereo_confidence_map_enabled: bool = True
+    # Off since 2026-12-15: nothing uses it (GatePassConfig.confidence_max 255),
+    # it is not aligned with the depth frame, and its values do not separate a
+    # sky smear from a real bar. Every USB message is a chance for the XLink
+    # stream kill (18 in 31 days).
+    stereo_confidence_map_enabled: bool = False
+    # Device-side median depth of the corridor ROI, for one log field only.
+    spatial_log_stream_enabled: bool = False
+    # IMU reports per USB message. 2 halves the messages (the IMU sent about
+    # 60 % of them and had 9 of the 18 kills); the first sample of a pair
+    # arrives up to 10 ms later. Device timestamps keep the heading right.
+    imu_batch_reports: int = 2
     # 2026-09-25 17:43: CAM_A (the YOLO input and the preview) stalled after
     # 23 h. Mono and depth kept running at 15 fps. get_person_detections()
     # kept returning one frozen person (x -0.8 m, z 2.52 m, track 453) for
@@ -1887,7 +1897,9 @@ class OakDetectionConfig:
     # raised, so the session never ended. End the session when no fresh
     # NN packet has arrived for this long and let the supervisor rebuild
     # it. 0 disables the watchdog.
-    color_stall_restart_s: float = 5.0
+    # 2.0 s since 2026-12-15 (was 5.0): in 740 h on depthai 3.6.1 no live
+    # stream paused for 1 s, and MANUAL is on the stale floor from 1.5 s on.
+    color_stall_restart_s: float = 2.0
     # No watchdog restart in the first seconds of a session.
     color_stall_warmup_s: float = 10.0
     # After this many watchdog restarts inside color_stall_window_s,
@@ -1911,7 +1923,9 @@ class OakDetectionConfig:
     # 10 s is more than twice that (a rebuild costs ~8 s of depth and
     # detections), and it catches a dead stream in seconds instead of days.
     # 0 disables the watchdog.
-    imu_stall_restart_s: float = 10.0
+    # 6.0 s since 2026-12-15 (was 10.0): still above the 4.4 s of those drops
+    # and above imu_stall_event_s.
+    imu_stall_restart_s: float = 6.0
     # No IMU restart in the first seconds of a session (same as the colour
     # watchdog; the first IMU message of a session arrives within ~3.4 s).
     imu_stall_warmup_s: float = 10.0
@@ -1955,7 +1969,8 @@ class OakDetectionConfig:
     # rebuilds in a row that did not bring depth back: past that a rebuild
     # does not help and each one costs ~8 s without fresh detections
     # (second Grok review). 0 disables the watchdog.
-    depth_stall_restart_s: float = 5.0
+    # 2.0 s since 2026-12-15, with color_stall_restart_s and for its reason.
+    depth_stall_restart_s: float = 2.0
     depth_stall_warmup_s: float = 10.0
     # A rebuild brought depth back only when depth then ran this long with
     # no gap longer than depth_stall_restart_s. One stray frame is not a

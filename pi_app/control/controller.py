@@ -27,6 +27,7 @@ from pi_app.control.imu_steering import ImuSteeringCompensator
 from pi_app.control.obstacle_avoidance import ObstacleAvoidanceController
 from pi_app.control.netting_mute import NettingMute
 from pi_app.control.follow_me import FollowMeController, PersonDetection
+from pi_app.control.camera_start_hold import CameraStartHold
 from pi_app.control.gesture_control import (
     GestureStateMachine, GestureEvent, HandData,
     hand_poll_wanted as _hand_poll_wanted,
@@ -546,6 +547,8 @@ class Controller:
         )
         self._gate_pass = GatePassController(self._gate_pass_cfg)
         self._gate_pass_deadband = int(getattr(_gp_app_cfg, "motor_deadband_byte", 12))
+        # Neutral while the camera pipeline starts (camera_start_hold.py).
+        self.camera_start_hold = CameraStartHold()
         self._gate_pass_lock = threading.Lock()
         self._gate_pass_pending: Optional[GatePassRequest] = None
         # "ALREADY OPEN, NO WIRE ABOVE" (2026-12-15): the operator's word for
@@ -5547,10 +5550,14 @@ class Controller:
             # seen", so a release ramps from there at the mode rates (never a
             # snap_first_command step to a held stick; commit 7057ca0). The
             # driver's set_tracks() enforces the same limit as the last gate.
-            if self._route_force_hold or (self._detour_stop and self._mode == "WAYPOINT_NAV"):
+            camera_hold = self.camera_start_hold.active(mono_now)
+            telemetry["camera_start_hold"] = camera_hold
+            if camera_hold or self._route_force_hold or (self._detour_stop and self._mode == "WAYPOINT_NAV"):
                 # Supervisor asked for v=0/yaw=0 without a hop to MANUAL, or
-                # the detour planner said STOP_BLOCKED. Pin the slew so the
-                # stop is this tick, not a decel ramp. The release ramps.
+                # the detour planner said STOP_BLOCKED, or the camera is about
+                # to freeze this loop (CameraStartHold, every mode). Pin the
+                # slew so the stop is this tick, not a decel ramp. The release
+                # ramps.
                 left = right = CENTER_OUTPUT_VALUE
                 self._hold_slew_at_neutral(mono_now)
             left_in = int(left)
@@ -5686,6 +5693,10 @@ class Controller:
             telemetry["slew_delta_left"] = left - left_in
             telemetry["slew_delta_right"] = right - right_in
 
+        self.camera_start_hold.note_sent(
+            mono_now, left == CENTER_OUTPUT_VALUE and right == CENTER_OUTPUT_VALUE,
+            self._actual_speed_mps,
+        )
         # Reflect arm relay state
         self._relay.set_armed(self._safety_state.is_armed)
 

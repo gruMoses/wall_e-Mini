@@ -48,7 +48,7 @@ def _make_reader(det=None, update_rate_hz=50.0) -> OakDepthReader:
 class TestColorStallCheck(unittest.TestCase):
     def test_config_defaults(self):
         cfg = OakDetectionConfig()
-        self.assertEqual(cfg.color_stall_restart_s, 5.0)
+        self.assertEqual(cfg.color_stall_restart_s, 2.0)  # 5.0 until 2026-12-15
         self.assertEqual(cfg.color_stall_warmup_s, 10.0)
         self.assertEqual(cfg.color_stall_max_restarts, 3)
         self.assertEqual(cfg.color_stall_window_s, 900.0)
@@ -66,16 +66,16 @@ class TestColorStallCheck(unittest.TestCase):
         # Warm-up ends at start+10. The restart wait is on top of that.
         self.assertFalse(_color_stall_check(start + 9.9, start, None, cfg)[0])
         self.assertFalse(_color_stall_check(start + 10.0, start, None, cfg)[0])
-        self.assertFalse(_color_stall_check(start + 14.9, start, None, cfg)[0])
+        self.assertFalse(_color_stall_check(start + 11.9, start, None, cfg)[0])
 
     def test_no_packet_restarts_at_warmup_plus_restart(self):
         cfg = OakDetectionConfig()
         start = 1000.0
-        deadline = start + 10.0 + 5.0
+        deadline = start + 10.0 + 2.0
         self.assertFalse(_color_stall_check(deadline - 0.001, start, None, cfg)[0])
         restart_now, stalled = _color_stall_check(deadline, start, None, cfg)
         self.assertTrue(restart_now)
-        self.assertAlmostEqual(stalled, 15.0)
+        self.assertAlmostEqual(stalled, 12.0)
 
     def test_packet_during_warmup_does_not_shorten_the_wait(self):
         cfg = OakDetectionConfig()
@@ -83,16 +83,16 @@ class TestColorStallCheck(unittest.TestCase):
         fresh = start + 1.0
         # 5 s after the packet, still inside the warm-up.
         self.assertFalse(_color_stall_check(start + 6.0, start, fresh, cfg)[0])
-        self.assertFalse(_color_stall_check(start + 14.9, start, fresh, cfg)[0])
-        self.assertTrue(_color_stall_check(start + 15.0, start, fresh, cfg)[0])
+        self.assertFalse(_color_stall_check(start + 11.9, start, fresh, cfg)[0])
+        self.assertTrue(_color_stall_check(start + 12.0, start, fresh, cfg)[0])
 
     def test_later_stall_uses_the_last_fresh_packet(self):
         cfg = OakDetectionConfig()
         # Session is long past warm-up. The packet is the reference.
-        self.assertFalse(_color_stall_check(1004.9, 0.0, 1000.0, cfg)[0])
-        restart_now, stalled = _color_stall_check(1005.0, 0.0, 1000.0, cfg)
+        self.assertFalse(_color_stall_check(1001.9, 0.0, 1000.0, cfg)[0])
+        restart_now, stalled = _color_stall_check(1002.0, 0.0, 1000.0, cfg)
         self.assertTrue(restart_now)
-        self.assertAlmostEqual(stalled, 5.0)
+        self.assertAlmostEqual(stalled, 2.0)
 
     def test_health_defaults(self):
         health = _make_reader().get_health()

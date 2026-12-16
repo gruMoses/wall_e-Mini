@@ -1,0 +1,266 @@
+"""Camera restart without a control freeze, and faster (2026-12-15).
+
+17:12 that day: the RGB stream died (depthai XLINK_READ_REL_RESP), detections
+were back after 13 s, and the restart froze every Python thread twice (0.54 s
+and 0.79 s, robot armed). The freezes were two depthai calls that keep the
+Python lock: the USB search (replaced by Linux's own list) and
+Pipeline.start() (nothing replaces it, so the robot stops first).
+"""
+
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from config import FollowMeConfig, GatePassConfig, OakDetectionConfig, ObstacleAvoidanceConfig
+from pi_app.control.camera_start_hold import CameraStartHold
+from pi_app.hardware import oak_depth as od
+
+
+# ------------------------------------------------------------------ USB search
+
+def _sysfs(tmp_path, *devices):
+    for k, (vendor, product) in enumerate(devices):
+        d = tmp_path / f"{k + 1}-1"
+        d.mkdir()
+        (d / "idVendor").write_text(vendor + "\n")
+        (d / "idProduct").write_text(product + "\n")
+    (tmp_path / "1-1:1.0").mkdir()  # an interface entry has no IDs
+    return tmp_path
+
+
+def test_usb_list_finds_only_the_camera(tmp_path):
+    root = _sysfs(tmp_path, ("1d6b", "0003"), ("03e7", "f63b"), ("1a86", "7523"), ("03e7", "2485"))
+    assert sorted(od.usb_camera_products(root)) == ["2485", "f63b"]
+
+
+def test_usb_list_without_sysfs_is_none_and_without_camera_is_empty(tmp_path):
+    assert od.usb_camera_products(tmp_path / "missing") is None
+    assert od.usb_camera_products(_sysfs(tmp_path, ("1d6b", "0002"))) == []
+
+
+@pytest.mark.parametrize("products,want", [(["2485"], True), (["f63b"], True), ([], False)])
+def test_detect_never_asks_depthai_when_linux_knows(monkeypatch, products, want):
+    import sys
+    boom = SimpleNamespace(Device=SimpleNamespace(
+        getAllAvailableDevices=lambda: pytest.fail("depthai search freezes the control loop")))
+    monkeypatch.setitem(sys.modules, "depthai", boom)
+    monkeypatch.setattr(od, "usb_camera_products", lambda: products)
+    assert od.OakDepthReader.detect() is want
+
+
+def test_detect_falls_back_to_depthai_without_sysfs(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "depthai", SimpleNamespace(
+        Device=SimpleNamespace(getAllAvailableDevices=lambda: ["cam"])))
+    monkeypatch.setattr(od, "usb_camera_products", lambda: None)
+    assert od.OakDepthReader.detect() is True
+
+
+# -------------------------------------------------- neutral while it starts
+
+class _Hold:
+    def __init__(self, log, confirm=True):
+        self.log, self.confirm = log, confirm
+
+    def begin(self, timeout_s):
+        self.log.append("begin")
+        return self.confirm
+
+    def end(self):
+        self.log.append("end")
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+def test_the_start_runs_between_begin_and_end(confirm, caplog):
+    r, log = _reader(), []
+    r.set_start_hold(_Hold(log, confirm))
+    with caplog.at_level("WARNING"):
+        r._start_pipeline_held(SimpleNamespace(start=lambda: log.append("start")))
+    assert log == ["begin", "start", "end"]
+    assert ("NOT confirmed" in caplog.text) is (not confirm)
+
+
+def test_a_failed_start_gives_control_back():
+    r, log = _reader(), []
+    r.set_start_hold(_Hold(log))
+
+    def boom():
+        raise RuntimeError("X_LINK_ERROR")
+
+    with pytest.raises(RuntimeError):
+        r._start_pipeline_held(SimpleNamespace(start=boom))
+    assert log == ["begin", "end"]
+
+
+def test_without_a_controller_it_just_starts():
+    log = []
+    _reader()._start_pipeline_held(SimpleNamespace(start=lambda: log.append("start")))
+    assert log == ["start"]
+
+
+def _hold(**kw):
+    clock = {"t": 50.0}
+    h = CameraStartHold(now_fn=lambda: clock["t"], **kw)
+    return h, clock
+
+
+def _begin_in_thread(h, timeout=2.0):
+    out = {}
+    th = threading.Thread(target=lambda: out.setdefault("ok", h.begin(timeout)))
+    th.start()
+    for _ in range(200):
+        if h.active(50.0):
+            break
+        time.sleep(0.005)
+    return th, out
+
+
+def test_confirms_only_after_neutral_and_standstill():
+    h, _ = _hold()
+    assert not h.active(50.0)
+    th, out = _begin_in_thread(h)
+    h.note_sent(50.00, False, 0.0)   # not neutral yet
+    h.note_sent(50.03, True, 0.6)    # first neutral tick
+    h.note_sent(50.06, True, 0.5)    # still rolling
+    time.sleep(0.05)
+    assert "ok" not in out
+    h.note_sent(50.20, True, 0.01)
+    th.join(1.0)
+    assert out["ok"] is True
+    h.end()
+    assert not h.active(50.2)
+
+
+def test_without_a_speed_it_confirms_after_the_settle_time():
+    h, _ = _hold()
+    th, out = _begin_in_thread(h)
+    h.note_sent(50.0, True, None)
+    h.note_sent(50.3, True, None)
+    time.sleep(0.05)
+    assert "ok" not in out
+    h.note_sent(50.41, True, None)
+    th.join(1.0)
+    assert out["ok"] is True
+
+
+def test_a_dead_camera_thread_cannot_hold_the_robot():
+    h, _ = _hold(max_hold_s=4.0)
+    assert h.begin(0.01) is False     # nobody confirms
+    assert h.active(53.9) and not h.active(54.0)
+
+
+def test_controller_stops_in_one_tick_and_ramps_back():
+    from pi_app.tests.test_pack_guard_controller import PARAMS, GuardMotor, _rc, _Relay, _Shutdown
+    from pi_app.control.controller import Controller
+    from pi_app.control.obstacle_avoidance import ObstacleAvoidanceController
+    clock = {"t": 100.0}
+    with patch("pi_app.control.controller.time.monotonic", side_effect=lambda: clock["t"]):
+        motor = GuardMotor()
+        c = Controller(motor_driver=motor, arm_relay=_Relay(), shutdown_scheduler=_Shutdown(),
+                       safety_params=PARAMS, obstacle_avoidance=ObstacleAvoidanceController(ObstacleAvoidanceConfig()))
+        c.camera_start_hold = CameraStartHold(now_fn=lambda: clock["t"])
+        c.set_vision_freshness_getter(lambda: {"age_s": 0.05, "stale": False, "seq": 1,
+                                               "seq_stuck_packets": 0, "session_seen": True})
+
+        def tick(ch):
+            clock["t"] += 0.033
+            c.set_obstacle_data(5.0, 0.05)
+            cmd, _, tel = c.process(_rc(clock["t"], ch=ch), now_epoch_s=clock["t"])
+            return cmd.left_byte, cmd.right_byte, tel
+
+        tick(1500)
+        for _ in range(40):
+            out = tick(1900)
+        assert c.is_armed and min(out[0], out[1]) > 180
+        assert c.camera_start_hold.begin(0.0) is False
+        left, right, tel = tick(1900)                      # the stick is still forward
+        assert (left, right) == (126, 126) and tel["camera_start_hold"] is True
+        assert c.is_armed
+        for _ in range(14):                                # no speed reading: 0.4 s settle
+            assert tick(1900)[:2] == (126, 126)
+        assert c.camera_start_hold._still.is_set()
+        c.camera_start_hold.end()
+        outs = [126] + [tick(1900)[0] for _ in range(30)]
+        steps = [y - x for x, y in zip(outs, outs[1:])]
+        assert max(steps) <= 10 and outs[-1] > 180, outs    # 250 bytes/s: a ramp, no jump
+
+
+# ------------------------------------------------------------------- reconnect
+
+def _reader():
+    return od.OakDepthReader(ObstacleAvoidanceConfig(), FollowMeConfig(), detection_config=OakDetectionConfig())
+
+
+def _supervise(reader, monkeypatch, sessions, products):
+    """Run the supervisor over fake sessions: (clock seconds it ran, live).
+    Returns the seconds between the end of a session and the next open."""
+    import sys
+    clock = {"t": 1000.0}
+    monkeypatch.setitem(sys.modules, "depthai", SimpleNamespace())
+    monkeypatch.setattr(od.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(od, "usb_camera_products", lambda: products(clock["t"]))
+    real_wait = reader._stop_event.wait
+
+    def wait(timeout=None):
+        clock["t"] += float(timeout or 0.0)
+        return real_wait(0)
+
+    monkeypatch.setattr(reader._stop_event, "wait", wait)
+    monkeypatch.setattr(reader, "_wait_for_device", lambda timeout_s: True)
+    gaps, ended, todo = [], [None], list(sessions)
+
+    def once(dai, np):
+        if ended[0] is not None:
+            gaps.append(round(clock["t"] - ended[0], 2))
+        if not todo:
+            reader._stop_event.set()
+            return False
+        ran, live = todo.pop(0)
+        clock["t"] += ran
+        ended[0] = clock["t"]
+        return live
+
+    monkeypatch.setattr(reader, "_run_pipeline_once", once)
+    reader._run_pipeline()
+    return gaps
+
+
+def test_long_session_reopens_as_soon_as_the_camera_is_back(monkeypatch):
+    assert _supervise(_reader(), monkeypatch, [(3600.0, True)], lambda t: ["2485"]) == [0.0]
+
+
+def test_waits_for_the_camera_to_boot_back_but_not_longer_than_before(monkeypatch):
+    back = 1000.0 + 3600.0 + 0.6
+    gap = _supervise(_reader(), monkeypatch, [(3600.0, True)], lambda t: ["2485"] if t >= back else ["f63b"])
+    assert 0.55 <= gap[0] <= 0.7
+    assert _supervise(_reader(), monkeypatch, [(3600.0, True)], lambda t: []) == [2.0]
+    assert _supervise(_reader(), monkeypatch, [(3600.0, True)], lambda t: None) == [2.0]
+
+
+def test_short_and_failed_sessions_keep_the_backoff(monkeypatch):
+    gaps = _supervise(_reader(), monkeypatch,
+                      [(5.0, True), (5.0, True), (1.0, False), (1.0, False), (1.0, False)],
+                      lambda t: ["2485"])
+    assert gaps == [2.0, 2.0, 5.0, 10.0, 10.0]
+
+
+# ----------------------------------------------------------------- less traffic
+
+def test_streams_nothing_uses_are_off():
+    cfg = OakDetectionConfig()
+    assert cfg.stereo_confidence_map_enabled is False
+    assert cfg.spatial_log_stream_enabled is False
+    assert cfg.imu_batch_reports == 2
+    assert cfg.camera_fps == 15.0  # load-bearing, not touched
+    from pi_app.control.gate_pass import gate_pass_config_from
+    assert gate_pass_config_from(GatePassConfig()).confidence_max == 255  # the map has no reader
+
+
+def test_limits_stay_above_the_stale_floor():
+    cfg = OakDetectionConfig()
+    assert cfg.vision_stale_s < cfg.color_stall_restart_s
+    assert cfg.vision_stale_s < cfg.depth_stall_restart_s
+    assert cfg.color_stall_max_restarts == 3 and cfg.color_stall_window_s == 900.0

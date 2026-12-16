@@ -103,7 +103,8 @@ class _ImuState(cs._DaiState):
 class TestImuStallCheck(unittest.TestCase):
     def test_config_defaults(self):
         cfg = OakDetectionConfig()
-        self.assertEqual(cfg.imu_stall_restart_s, 10.0)
+        self.assertEqual(cfg.imu_stall_restart_s, 6.0)  # 10.0 until 2026-12-15
+        self.assertGreater(cfg.imu_stall_restart_s, cfg.imu_stall_event_s)
         self.assertEqual(cfg.imu_stall_warmup_s, 10.0)
         self.assertEqual(cfg.imu_stall_depth_fresh_s, 1.5)
 
@@ -115,13 +116,13 @@ class TestImuStallCheck(unittest.TestCase):
         cfg = OakDetectionConfig()
         start = 1000.0
         # No message this session: warm-up + restart from the session start.
-        self.assertFalse(_imu_stall_check(start + 19.9, start, None, cfg)[0])
-        self.assertTrue(_imu_stall_check(start + 20.0, start, None, cfg)[0])
+        self.assertFalse(_imu_stall_check(start + 15.9, start, None, cfg)[0])
+        self.assertTrue(_imu_stall_check(start + 16.0, start, None, cfg)[0])
         # Later stall: restart_s after the last message.
-        self.assertFalse(_imu_stall_check(1109.9, start, 1100.0, cfg)[0])
-        restart, stalled = _imu_stall_check(1110.0, start, 1100.0, cfg)
+        self.assertFalse(_imu_stall_check(1105.9, start, 1100.0, cfg)[0])
+        restart, stalled = _imu_stall_check(1106.0, start, 1100.0, cfg)
         self.assertTrue(restart)
-        self.assertAlmostEqual(stalled, 10.0)
+        self.assertAlmostEqual(stalled, 6.0)
 
     def test_health_defaults(self):
         health = cs._make_reader(OakDetectionConfig()).get_health()
@@ -156,15 +157,15 @@ class TestImuStallGate(unittest.TestCase):
 
     def test_stall_restarts_after_restart_s(self):
         reader = self._reader()
-        self.assertFalse(self._poll(reader, 109.9))
-        reader._last_depth_recv_ts = 109.5
+        self.assertFalse(self._poll(reader, 105.9))
+        reader._last_depth_recv_ts = 105.5
         with self.assertLogs(oak_depth_mod.logger, level="WARNING") as caught:
-            self.assertTrue(reader._imu_stall_after_poll(110.0, 0.0))
+            self.assertTrue(reader._imu_stall_after_poll(106.0, 0.0))
         health = reader.get_health()
         self.assertEqual(health["imu_stall_restarts"], 1)
         self.assertEqual(health["last_pipeline_error"], "imu_stall")
         self.assertIn(
-            "OAK IMU stream stalled: no IMU message for 10.0 s (depth age 0.5 s); "
+            "OAK IMU stream stalled: no IMU message for 6.0 s (depth age 0.5 s); "
             "restarting the OAK session (1 in the last 15 min)",
             "\n".join(caught.output),
         )
@@ -199,8 +200,8 @@ class TestImuStallGate(unittest.TestCase):
         reader = self._reader()
         reader._imu_session_msg_ts = None  # the IMU worked in an earlier session
         start = 1000.0
-        self.assertFalse(self._poll(reader, start + 19.9, start=start))
-        self.assertTrue(self._poll(reader, start + 20.0, start=start))
+        self.assertFalse(self._poll(reader, start + 15.9, start=start))
+        self.assertTrue(self._poll(reader, start + 16.0, start=start))
 
     def test_budget_latches_and_fresh_message_clears(self):
         reader = self._reader()

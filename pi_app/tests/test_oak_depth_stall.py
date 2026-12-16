@@ -77,7 +77,7 @@ class _DepthState(cs._DaiState):
 class TestDepthStallCheck(unittest.TestCase):
     def test_config_defaults(self):
         cfg = OakDetectionConfig()
-        self.assertEqual(cfg.depth_stall_restart_s, 5.0)
+        self.assertEqual(cfg.depth_stall_restart_s, 2.0)  # 5.0 until 2026-12-15
         self.assertEqual(cfg.depth_stall_warmup_s, 10.0)
         self.assertEqual(cfg.depth_stall_det_fresh_s, 1.5)
         self.assertEqual(cfg.depth_stall_worked_s, 60.0)
@@ -90,13 +90,13 @@ class TestDepthStallCheck(unittest.TestCase):
         cfg = OakDetectionConfig()
         start = 1000.0
         # No frame this session: warm-up + restart from the session start.
-        self.assertFalse(_depth_stall_check(start + 14.9, start, None, cfg)[0])
-        self.assertTrue(_depth_stall_check(start + 15.0, start, None, cfg)[0])
+        self.assertFalse(_depth_stall_check(start + 11.9, start, None, cfg)[0])
+        self.assertTrue(_depth_stall_check(start + 12.0, start, None, cfg)[0])
         # Later stall: restart_s after the last frame.
-        self.assertFalse(_depth_stall_check(1104.9, start, 1100.0, cfg)[0])
-        restart, stalled = _depth_stall_check(1105.0, start, 1100.0, cfg)
+        self.assertFalse(_depth_stall_check(1101.9, start, 1100.0, cfg)[0])
+        restart, stalled = _depth_stall_check(1102.0, start, 1100.0, cfg)
         self.assertTrue(restart)
-        self.assertAlmostEqual(stalled, 5.0)
+        self.assertAlmostEqual(stalled, 2.0)
 
     def test_health_defaults(self):
         health = cs._make_reader(OakDetectionConfig()).get_health()
@@ -121,15 +121,15 @@ class TestDepthStallGate(unittest.TestCase):
 
     def test_stall_restarts_after_restart_s(self):
         reader = self._reader()
-        self.assertFalse(self._poll(reader, 104.9))
-        reader._det_fresh_ts = 104.6
+        self.assertFalse(self._poll(reader, 101.9))
+        reader._det_fresh_ts = 101.6
         with self.assertLogs(oak_depth_mod.logger, level="WARNING") as caught:
-            self.assertTrue(reader._depth_stall_after_poll(105.0, 0.0, True))
+            self.assertTrue(reader._depth_stall_after_poll(102.0, 0.0, True))
         health = reader.get_health()
         self.assertEqual(health["depth_stall_restarts"], 1)
         self.assertEqual(health["last_pipeline_error"], "depth_stall")
         self.assertIn(
-            "OAK depth stream stalled: no depth frame for 5.0 s (detections age 0.4 s); "
+            "OAK depth stream stalled: no depth frame for 2.0 s (detections age 0.4 s); "
             "restarting the OAK session (1 in the last 15 min)",
             "\n".join(caught.output),
         )
@@ -158,8 +158,8 @@ class TestDepthStallGate(unittest.TestCase):
         reader = self._reader()
         reader._depth_session_recv_ts = None  # depth worked in an earlier session
         start = 1000.0
-        self.assertFalse(self._poll(reader, start + 0.74 + 14.0, start=start))
-        self.assertTrue(self._poll(reader, start + 15.0, start=start))
+        self.assertFalse(self._poll(reader, start + 0.74 + 11.0, start=start))
+        self.assertTrue(self._poll(reader, start + 12.0, start=start))
 
     def test_old_detections_from_before_the_rebuild_do_not_count(self):
         # New session, no depth yet; the last NN packet is the old

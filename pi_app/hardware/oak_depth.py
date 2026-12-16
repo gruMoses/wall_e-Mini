@@ -1264,6 +1264,36 @@ class TrackletTracker:
         return assigned
 
 
+# The camera on USB (Movidius). Booted by depthai it enumerates again with
+# another product ID; only the unbooted one can be opened.
+_OAK_USB_VENDOR = "03e7"
+_OAK_USB_UNBOOTED = "2485"
+_SYSFS_USB = Path("/sys/bus/usb/devices")
+
+
+def usb_camera_products(root: "Path | None" = None) -> Optional[list[str]]:
+    """Product IDs of the OAK devices Linux sees, or None without sysfs.
+
+    About 1 ms of small file reads. depthai's getAllAvailableDevices() takes
+    0.5 s and keeps the Python lock all that time (its binding has no
+    gil_scoped_release), so it froze the control loop, sticks included, on
+    every camera restart (0.54 s while armed, 2026-12-15 17:12:51).
+    """
+    root = _SYSFS_USB if root is None else root
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+    found = []
+    for entry in entries:
+        try:
+            if (entry / "idVendor").read_text().strip() == _OAK_USB_VENDOR:
+                found.append((entry / "idProduct").read_text().strip())
+        except OSError:
+            continue  # an interface entry, or a device that just left
+    return found
+
+
 class UsbProbe:
     """USB enumeration (``detect()``) with a bound and at most one call in flight.
 
@@ -1479,6 +1509,7 @@ class OakDepthReader:
         # Idle cost: one locked bool read per poll. Written by the control
         # thread under _lock; the _gp_* scratch fields below are the vision
         # thread's own.
+        self._start_hold = None  # CameraStartHold, set_start_hold()
         self._gate_pass_active = False
         self._gate_pass_hint_m: Optional[float] = None
         self._gate_pass_committed_m: Optional[float] = None
@@ -1625,7 +1656,14 @@ class OakDepthReader:
 
     @staticmethod
     def detect() -> bool:
-        """Return True if an OAK-D Lite (Myriad X) is visible on USB."""
+        """Return True if an OAK-D Lite (Myriad X) is visible on USB.
+
+        Linux's own list first (usb_camera_products): depthai's search
+        freezes every Python thread for about 0.5 s.
+        """
+        products = usb_camera_products()
+        if products is not None:
+            return len(products) > 0
         try:
             import depthai as dai
             if hasattr(dai.Device, "getAllAvailableDevices"):
@@ -2583,6 +2621,59 @@ class OakDepthReader:
     # 10 s polling for the device to re-enumerate. The final value repeats.
     _RECONNECT_BACKOFF_S = (2.0, 5.0, 10.0)
 
+    # A session that ran at least this long and then ended is rebuilt as soon
+    # as Linux lists the camera unbooted, at most after the first backoff
+    # step. A session that dies sooner still waits the full step, so a
+    # failing camera is never rebuilt in a tight loop.
+    _QUICK_RECONNECT_MIN_SESSION_S = 30.0
+
+    def _wait_until_unbooted(self, timeout_s: float) -> bool:
+        """Wait until the camera can be opened again. False on stop().
+        Without sysfs this is the plain backoff wait."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while not self._stop_event.is_set():
+            products = usb_camera_products()
+            if products is not None and _OAK_USB_UNBOOTED in products:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return True
+            if self._stop_event.wait(timeout=remaining if products is None else min(0.05, remaining)):
+                return False
+        return False
+
+    # How long the camera waits for the control loop to stop the robot.
+    _START_HOLD_WAIT_S = 1.0
+
+    def set_start_hold(self, hold) -> None:
+        """main.py: the controller's CameraStartHold (None = no hold)."""
+        self._start_hold = hold
+
+    def _start_pipeline_held(self, pipeline) -> None:
+        """``pipeline.start()`` with the motors at neutral.
+
+        The call freezes every Python thread for about 0.8 s
+        (pi_app/control/camera_start_hold.py). A control loop that does not
+        confirm in time does not keep the camera down: no detections is the
+        worse state, and the robot is on the stale floor by then.
+        """
+        hold = self._start_hold
+        if hold is None:
+            pipeline.start()
+            return
+        t0 = t1 = time.monotonic()
+        confirmed = False
+        try:
+            confirmed = bool(hold.begin(self._START_HOLD_WAIT_S))
+            t1 = time.monotonic()
+            pipeline.start()
+        finally:
+            hold.end()
+        logger.warning(
+            "OAK start: motors at neutral%s, waited %.2f s, start took %.2f s",
+            "" if confirmed else " NOT confirmed by the control loop", t1 - t0, time.monotonic() - t1,
+        )
+
     # Camera absent at startup (_await_first_device): USB poll schedule in
     # seconds, the final value repeats; the interval of the reminder line
     # while the camera is still missing; and how long one USB enumeration
@@ -2714,8 +2805,9 @@ class OakDepthReader:
         attempt = 0  # consecutive failed/ended sessions since last clean run
         while not self._stop_event.is_set():
             session_connected = False
+            session_t0 = time.monotonic()
             with self._lock:
-                self._last_supervisor_ts = time.monotonic()
+                self._last_supervisor_ts = session_t0
             try:
                 # Returns True if the device session actually opened (ran the
                 # poll loop) before ending; False if the build/open failed.
@@ -2750,14 +2842,19 @@ class OakDepthReader:
                 min(attempt, len(self._RECONNECT_BACKOFF_S) - 1)
             ]
             attempt += 1
+            quick = session_connected and (now - session_t0) >= self._QUICK_RECONNECT_MIN_SESSION_S
             logger.warning(
                 "OAK-D reconnect: device session ended (connected=%s); "
-                "retry in %.1fs (reconnects=%d)",
-                session_connected, backoff_s, self._reconnect_count,
+                "retry %s %.1fs (reconnects=%d)",
+                session_connected, "as soon as the camera is back, at most" if quick else "in",
+                backoff_s, self._reconnect_count,
             )
             # Interruptible backoff sleep — stop() fires the event and we exit
             # promptly instead of finishing the full backoff window.
-            if self._stop_event.wait(timeout=backoff_s):
+            if quick:
+                if not self._wait_until_unbooted(backoff_s):
+                    break
+            elif self._stop_event.wait(timeout=backoff_s):
                 break
             # Optionally wait for the device to re-enumerate before rebuilding so
             # we don't burn cycles building a pipeline against an absent device.
@@ -3288,36 +3385,40 @@ class OakDepthReader:
             mono_left_out.link(stereo.left)
             mono_right_out.link(stereo.right)
 
-            # Device-side ROI spatial depth for obstacle distance + median depth.
-            spatial_calc = pipeline.create(dai.node.SpatialLocationCalculator)
-            rw = self._obs_cfg.roi_width_pct
-            rh = self._obs_cfg.roi_height_pct
-            rv = getattr(self._obs_cfg, "roi_vertical_offset_pct", 0.0)
-            cy = max(rh / 2.0, min(1.0 - rh / 2.0, 0.5 + rv))
-            roi_rect = dai.Rect(
-                dai.Point2f(0.5 - rw / 2.0, cy - rh / 2.0),
-                dai.Point2f(0.5 + rw / 2.0, cy + rh / 2.0),
-            )
+            # Device-side ROI median depth: one value in the log, nothing else.
+            # Off since 2026-12-15: every USB message is a chance for the
+            # XLink stream kill (OakDetectionConfig.spatial_log_stream_enabled).
+            spatial_log = bool(getattr(_det_cfg, "spatial_log_stream_enabled", False))
+            spatial_calc = pipeline.create(dai.node.SpatialLocationCalculator) if spatial_log else None
+            if spatial_calc is not None:
+                rw = self._obs_cfg.roi_width_pct
+                rh = self._obs_cfg.roi_height_pct
+                rv = getattr(self._obs_cfg, "roi_vertical_offset_pct", 0.0)
+                cy = max(rh / 2.0, min(1.0 - rh / 2.0, 0.5 + rv))
+                roi_rect = dai.Rect(
+                    dai.Point2f(0.5 - rw / 2.0, cy - rh / 2.0),
+                    dai.Point2f(0.5 + rw / 2.0, cy + rh / 2.0),
+                )
 
-            spatial_min_cfg = dai.SpatialLocationCalculatorConfigData()
-            spatial_min_cfg.depthThresholds.lowerThreshold = 400
-            spatial_min_cfg.depthThresholds.upperThreshold = 10000
-            spatial_min_cfg.roi = roi_rect
-            spatial_min_cfg.calculationAlgorithm = dai.SpatialLocationCalculatorAlgorithm.MIN
-            spatial_calc.initialConfig.addROI(spatial_min_cfg)
+                spatial_min_cfg = dai.SpatialLocationCalculatorConfigData()
+                spatial_min_cfg.depthThresholds.lowerThreshold = 400
+                spatial_min_cfg.depthThresholds.upperThreshold = 10000
+                spatial_min_cfg.roi = roi_rect
+                spatial_min_cfg.calculationAlgorithm = dai.SpatialLocationCalculatorAlgorithm.MIN
+                spatial_calc.initialConfig.addROI(spatial_min_cfg)
 
-            spatial_med_cfg = dai.SpatialLocationCalculatorConfigData()
-            spatial_med_cfg.depthThresholds.lowerThreshold = 400
-            spatial_med_cfg.depthThresholds.upperThreshold = 10000
-            spatial_med_cfg.roi = roi_rect
-            spatial_median_algo = getattr(
-                dai.SpatialLocationCalculatorAlgorithm,
-                "MEDIAN",
-                dai.SpatialLocationCalculatorAlgorithm.AVERAGE,
-            )
-            spatial_med_cfg.calculationAlgorithm = spatial_median_algo
-            spatial_calc.initialConfig.addROI(spatial_med_cfg)
-            stereo.depth.link(spatial_calc.inputDepth)
+                spatial_med_cfg = dai.SpatialLocationCalculatorConfigData()
+                spatial_med_cfg.depthThresholds.lowerThreshold = 400
+                spatial_med_cfg.depthThresholds.upperThreshold = 10000
+                spatial_med_cfg.roi = roi_rect
+                spatial_median_algo = getattr(
+                    dai.SpatialLocationCalculatorAlgorithm,
+                    "MEDIAN",
+                    dai.SpatialLocationCalculatorAlgorithm.AVERAGE,
+                )
+                spatial_med_cfg.calculationAlgorithm = spatial_median_algo
+                spatial_calc.initialConfig.addROI(spatial_med_cfg)
+                stereo.depth.link(spatial_calc.inputDepth)
 
             if _use_yolo:
                 _blob = _det_cfg.model_path
@@ -3435,7 +3536,10 @@ class OakDepthReader:
                 depth_q = spatial_nn.passthroughDepth.createOutputQueue(maxSize=1, blocking=False)
 
             # Spatial ROI depth is also control-critical, so prefer newest sample.
-            spatial_depth_q = spatial_calc.out.createOutputQueue(maxSize=1, blocking=False)
+            spatial_depth_q = (
+                spatial_calc.out.createOutputQueue(maxSize=1, blocking=False)
+                if spatial_calc is not None else None
+            )
             # USB 3 RAW8 stereo confidenceMap (0=highest confidence, 255=lowest).
             conf_q = None
             if bool(getattr(_det_cfg, "stereo_confidence_map_enabled", True)) and hasattr(stereo, "confidenceMap"):
@@ -3491,7 +3595,7 @@ class OakDepthReader:
                 self._imu_flip_yz = flip_yz
             imu_node.enableIMUSensor(getattr(dai.IMUSensor, accel_report), 100)
             imu_node.enableIMUSensor(getattr(dai.IMUSensor, gyro_report), 100)
-            imu_node.setBatchReportThreshold(1)
+            imu_node.setBatchReportThreshold(max(1, int(getattr(_det_cfg, "imu_batch_reports", 1) or 1)))
             imu_node.setMaxBatchReports(10)
             # Log-only BasaltVIO on the Pi, sharing the mono outputs (at
             # camera_fps) and this IMU. Every input drops instead of blocking,
@@ -3571,7 +3675,7 @@ class OakDepthReader:
 
             with self._lock:
                 self._last_supervisor_ts = time.monotonic()
-            pipeline.start()
+            self._start_pipeline_held(pipeline)
             logger.info("OAK-D pipeline started (depthai v3)")
             with self._lock:
                 self._pipeline_dead = False
@@ -4036,8 +4140,8 @@ class OakDepthReader:
         excluded, producing a depth-dependent (trapezoidal) check region.
         """
         try:
-            in_spatial = spatial_depth_q.tryGet()
-            while True:
+            in_spatial = spatial_depth_q.tryGet() if spatial_depth_q is not None else None
+            while in_spatial is not None:
                 newer_spatial = spatial_depth_q.tryGet()
                 if newer_spatial is None:
                     break
