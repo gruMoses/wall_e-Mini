@@ -1394,7 +1394,10 @@ class OakRecordingConfig:
     # 2026-12-17). True builds the encoder next to hand tracking: a 1080p
     # NV12 output on CAM_A plus the bitstream on USB. That changes the camera
     # load: measure oak.det_latency_s and depth fps on the robot first.
-    video_with_gestures: bool = False
+    # True since 2026-12-17 (Kevin: go): on trial, measured on the robot the
+    # same evening; see docs/oak_fast_recovery.md. Back to False if
+    # det_latency_s, depth fps or the RTK corrections get worse.
+    video_with_gestures: bool = True
 
     # MCAP annotated snapshots + telemetry
     mcap_enabled: bool = True
