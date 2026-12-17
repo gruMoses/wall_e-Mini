@@ -168,6 +168,13 @@ RC_STALE_TIMEOUT_S = 1.0
 # tick (0.5 s at 250 bytes/s) must not put the full pivot on in one step
 # while the person is still inside the stop (Grok review of 94efade).
 HARD_STOP_SLEW_MAX_DT_S = 2.0 / 30.0
+# Longest tick the normal slew honours for a step away from neutral (three
+# 30 Hz frames; ticks up to about 40 ms are routine and untouched). A late
+# tick must not pass a held stick in one step: the first tick after the
+# camera start froze the loop for 0.79 s allowed 197 bytes at 250 bytes/s
+# (stand test 2026-12-17). Steps toward neutral keep the real time step, so
+# a stop is never delayed by a late tick.
+SLEW_ACCEL_MAX_DT_S = 0.1
 
 
 def _vision_fail_closed() -> dict:
@@ -3421,6 +3428,28 @@ class Controller:
         return max(MIN_OUTPUT, min(MAX_OUTPUT, stepped))
 
     @staticmethod
+    def _bound_away_from_neutral(previous: int, out: int, max_away: float) -> int:
+        """Bound the part of one track's step that moves away from neutral.
+
+        From ``previous`` to ``out``: growth on the same side, or the whole
+        offset when the step starts at neutral or crosses it, is cut to
+        ``max_away`` bytes (rounded down). Any part toward neutral passes, so
+        a step that crosses neutral still reaches it this tick.
+        """
+        prev_off = int(previous) - CENTER_OUTPUT_VALUE
+        out_off = int(out) - CENTER_OUTPUT_VALUE
+        if out_off == 0:
+            return int(out)
+        if prev_off * out_off > 0:
+            base = abs(prev_off)  # same side: only growth counts
+        else:
+            base = 0              # from neutral, or across it
+        if abs(out_off) - base <= max_away:
+            return int(out)
+        mag = base + int(math.floor(max_away))
+        return CENTER_OUTPUT_VALUE + (mag if out_off > 0 else -mag)
+
+    @staticmethod
     def _hard_stop_track(
         previous: int,
         target: int,
@@ -5656,7 +5685,10 @@ class Controller:
                 # its line (also on the tick a standalone run drops to
                 # MANUAL), or the camera is about to freeze this loop
                 # (CameraStartHold, every mode). Pin the slew so the stop is
-                # this tick, not a decel ramp. The release ramps.
+                # this tick, not a decel ramp. The release ramps. The camera
+                # hold stays on for one neutral tick after the freeze
+                # (note_sent below), so the slew is pinned after it, not
+                # before it (stand test 2026-12-17).
                 left = right = CENTER_OUTPUT_VALUE
                 self._hold_slew_at_neutral(mono_now)
             left_in = int(left)
@@ -5754,6 +5786,17 @@ class Controller:
                         right = self._slew_toward_target(
                             self._slew_last_right, right_in, max_accel_delta, max_decel_delta
                         )
+                        if dt_s > SLEW_ACCEL_MAX_DT_S:
+                            # Late tick: the part away from neutral honours
+                            # at most SLEW_ACCEL_MAX_DT_S; the part toward
+                            # neutral keeps the full time step.
+                            away_cap = max(0.0, accel_bps * SLEW_ACCEL_MAX_DT_S)
+                            left = self._bound_away_from_neutral(
+                                self._slew_last_left, left, away_cap
+                            )
+                            right = self._bound_away_from_neutral(
+                                self._slew_last_right, right, away_cap
+                            )
                     self._slew_initialized = True
                     if left != CENTER_OUTPUT_VALUE or right != CENTER_OUTPUT_VALUE:
                         self._slew_seen_non_neutral = True

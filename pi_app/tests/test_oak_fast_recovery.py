@@ -131,7 +131,9 @@ def test_confirms_only_after_neutral_and_standstill():
     th.join(1.0)
     assert out["ok"] is True
     h.end()
-    assert not h.active(50.2)
+    # Contract since 2026-12-17: end() releases on the next neutral tick.
+    h.note_sent(50.25, True, 0.0)
+    assert not h.active(50.25)
 
 
 def test_without_a_speed_it_confirms_after_the_settle_time():
@@ -186,6 +188,124 @@ def test_controller_stops_in_one_tick_and_ramps_back():
         outs = [126] + [tick(1900)[0] for _ in range(30)]
         steps = [y - x for x, y in zip(outs, outs[1:])]
         assert max(steps) <= 10 and outs[-1] > 180, outs    # 250 bytes/s: a ramp, no jump
+
+
+# ------------------------------------- release in the control loop (2026-12-17)
+# Stand test 2026-12-17 16:39:34: end() ran in the camera thread right after
+# the 0.79 s freeze, so the first tick after it saw no hold and a 0.79 s time
+# step: a held stick passed in one step (126 -> 139 under the 10 % floor).
+
+
+def _ended_hold(**kw):
+    h, clock = _hold(**kw)
+    assert h.begin(0.0) is False
+    clock["t"] = 51.0
+    h.end()                                   # end() at 51.0
+    return h, clock
+
+
+def test_end_keeps_the_hold_until_a_neutral_tick_after_it():
+    h, _ = _ended_hold()
+    assert h.active(51.0) and h.active(51.0)  # read-only, any number of calls
+    h.note_sent(50.99, True, 0.0)             # the tick the freeze interrupted
+    assert h.active(51.03)
+    h.note_sent(51.03, False, 0.0)            # not neutral: no release
+    assert h.active(51.03)
+    h.note_sent(51.03, True, None)            # neutral, tick after end()
+    assert not h.active(51.03) and not h.active(51.06)
+
+
+def test_a_pending_release_ends_by_itself():
+    h, _ = _ended_hold(release_max_s=0.5)
+    assert h.active(51.49) and not h.active(51.5)
+    h.note_sent(51.6, True, None)             # a late neutral tick clears it
+    assert not h.active(51.6)
+
+
+def test_begin_during_a_pending_release_is_a_new_hold():
+    h, clock = _ended_hold()
+    clock["t"] = 51.1
+    assert h.begin(0.0) is False              # restart loop: a new start
+    assert h.active(51.7)                     # past the release bound: the new hold runs
+    h.note_sent(51.2, True, None)             # neutral ticks confirm, no release
+    assert h.active(51.25)
+    h.note_sent(51.65, True, None)           # settle_s after the first neutral
+    assert h._still.is_set() and h.active(51.65)
+    assert h.active(55.0) and not h.active(55.1)   # its own max_hold_s from 51.1
+    clock["t"] = 52.0
+    h.end()
+    h.note_sent(52.03, True, None)
+    assert not h.active(52.03)
+
+
+def test_end_after_a_timed_out_begin_still_releases_on_a_neutral_tick():
+    h, _ = _ended_hold()                      # begin() returned False
+    assert h.active(51.01)
+    h.note_sent(51.02, True, None)
+    assert not h.active(51.02)
+
+
+def test_end_without_begin_does_nothing():
+    h, _ = _hold()
+    h.end()
+    assert not h.active(50.0)
+
+
+def _armed_controller(clock):
+    from pi_app.tests.test_pack_guard_controller import PARAMS, GuardMotor, _Relay, _Shutdown
+    from pi_app.control.controller import Controller
+    from pi_app.control.obstacle_avoidance import ObstacleAvoidanceController
+    c = Controller(motor_driver=GuardMotor(), arm_relay=_Relay(), shutdown_scheduler=_Shutdown(),
+                   safety_params=PARAMS, obstacle_avoidance=ObstacleAvoidanceController(ObstacleAvoidanceConfig()))
+    c.camera_start_hold = CameraStartHold(now_fn=lambda: clock["t"])
+    c.set_vision_freshness_getter(lambda: {"age_s": 0.05, "stale": False, "seq": 1,
+                                           "seq_stuck_packets": 0, "session_seen": True})
+    return c
+
+
+def _rc_tracks(now, left_us, right_us):
+    from pi_app.control.controller import RCInputs
+    return RCInputs(ch1_us=left_us, ch2_us=right_us, ch3_us=1900, ch4_us=1000, ch5_us=1000,
+                    last_update_mono_s=now)
+
+
+TICK_S = 0.033
+
+
+@pytest.mark.parametrize("stick", [(1900, 1900), (1100, 1100), (1900, 1100)],
+                         ids=["forward", "reverse", "pivot"])
+def test_first_tick_after_the_freeze_is_neutral_then_ramps(stick):
+    from config import config
+    accel = float(config.slew_limiter.manual_accel_bps)
+    clock = {"t": 100.0}
+    with patch("pi_app.control.controller.time.monotonic", side_effect=lambda: clock["t"]):
+        c = _armed_controller(clock)
+
+        def tick(sticks, dt=TICK_S):
+            clock["t"] += dt
+            c.set_obstacle_data(5.0, 0.05)
+            cmd, _, tel = c.process(_rc_tracks(clock["t"], *sticks), now_epoch_s=clock["t"])
+            return cmd.left_byte, cmd.right_byte
+
+        tick((1500, 1500))
+        for _ in range(40):
+            out = tick(stick)
+        assert c.is_armed and out != (126, 126)
+        assert c.camera_start_hold.begin(0.0) is False
+        for _ in range(15):                               # neutral while the stick is held
+            assert tick(stick) == (126, 126)
+        assert c.camera_start_hold._still.is_set()
+        clock["t"] += 0.79                                # Pipeline.start(): no tick at all
+        c.camera_start_hold.end()                         # camera thread, before the next tick
+        outs = [tick(stick)]
+        assert outs[0] == (126, 126), outs                # the first tick after the freeze
+        for _ in range(30):
+            outs.append(tick(stick))
+        max_step = accel * TICK_S + 1.0                   # + rounding
+        for prev, cur in zip(outs, outs[1:]):
+            for p, q in zip(prev, cur):
+                assert abs(q - 126) - abs(p - 126) <= max_step, outs
+        assert outs[-1] != (126, 126) and c.is_armed
 
 
 # ------------------------------------------------------------------- reconnect

@@ -283,8 +283,11 @@ class TestAutoDisarmController(unittest.TestCase):
 
     def test_manual_drive_matches_mapping(self):
         # Sticks move every tick, so the idle timer never reaches the limit.
-        # dt is 1 s; manual slew (250 byte/s accel, 350 byte/s decel) finishes
-        # any full-range step in that interval, including the first snap.
+        # Each pair is held for 1 s in 20 ms ticks; manual slew (250 byte/s
+        # accel, 350 byte/s decel) finishes any full-range step in that
+        # interval, including the first snap. (Until 2026-12-17 this was one
+        # 1 s tick; a late tick now ramps at most SLEW_ACCEL_MAX_DT_S away
+        # from neutral, so the ramp needs real ticks.)
         # The emitted bytes are the mapped stick command, including the
         # ratio-preserving stick expo (2026-09-27) and the turn slow-down
         # (pivot_scale, 2026-11-30).
@@ -295,7 +298,8 @@ class TestAutoDisarmController(unittest.TestCase):
         pivot_scale = default_config.rc_map.pivot_scale
         pairs = [(1800, 1700), (1200, 1300), (2100, 900), (1600, 1900)]
         for i, (ch1, ch2) in enumerate(pairs, start=1):
-            cmd, _, telem = self._tick(float(i), ch1=ch1, ch2=ch2)
+            for k in range(1, 51):
+                cmd, _, telem = self._tick(i - 1 + k * 0.02, ch1=ch1, ch2=ch2)
             expected = shape_stick_pair(
                 map_pulse_to_byte_saturated(ch1, f_full, r_full),
                 map_pulse_to_byte_saturated(ch2, f_full, r_full),
