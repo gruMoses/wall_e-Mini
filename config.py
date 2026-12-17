@@ -1388,6 +1388,13 @@ class OakRecordingConfig:
     # H.265 video (on-device encoding, near-zero CPU cost)
     video_enabled: bool = True
     video_bitrate_kbps: int = 3000
+    # The encoder is not built while hand tracking is in the pipeline (the
+    # gate since 2026-03-08, "ISP limits"). Hand tracking is always built on
+    # the robot, so no video was recorded at all (0-byte video.h265, found
+    # 2026-12-17). True builds the encoder next to hand tracking: a 1080p
+    # NV12 output on CAM_A plus the bitstream on USB. That changes the camera
+    # load: measure oak.det_latency_s and depth fps on the robot first.
+    video_with_gestures: bool = False
 
     # MCAP annotated snapshots + telemetry
     mcap_enabled: bool = True

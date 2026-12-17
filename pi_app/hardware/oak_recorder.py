@@ -836,16 +836,25 @@ class OakRecorder:
             logger.warning("Cannot create session dir %s", session_dir)
             return
 
-        if self._cfg.video_enabled:
-            try:
-                self._h265_fh = open(session_dir / "video.h265", "wb")
-            except Exception:
-                logger.warning("Cannot open H.265 file", exc_info=True)
+        # No file without an encoder queue: a 0-byte video.h265 next to every
+        # session.mcap hid for months that the encoder was never built.
+        # A camera session that opens mid-recording opens the file on its
+        # first packet (_poll_device_queues).
+        if self._cfg.video_enabled and self._h265_queue_present():
+            self._open_h265_file()
 
         if self._cfg.mcap_enabled:
             self._mcap_ctx = _make_mcap_writer(session_dir / "session.mcap")
 
         logger.info("Recording session started: %s", ts)
+
+    def _open_h265_file(self) -> None:
+        if self._h265_fh is not None or self._session_start is None:
+            return
+        try:
+            self._h265_fh = open(self._base_dir / self._session_start / "video.h265", "wb")
+        except Exception:
+            logger.warning("Cannot open H.265 file", exc_info=True)
 
     def _end_session(self) -> None:
         if self._h265_fh is not None:
@@ -909,22 +918,37 @@ class OakRecorder:
 
     # -- Device queue polling ------------------------------------------------
 
-    def _poll_device_queues(self) -> None:
-        if self._recording_queues is None:
-            if not self._lazy_queue_fetch:
-                return
-            self._fetch_queues_now()
-            if self._recording_queues is None:
-                return
+    # Packets taken per tick: the encoder runs at camera_fps (15) and the
+    # loop at ~30 Hz, so this only bounds a backlog after a stall.
+    _H265_MAX_PACKETS_PER_TICK = 64
 
-        # H.265 encoded packets
+    def _h265_queue_present(self) -> bool:
+        return bool(self._recording_queues) and self._recording_queues.get("h265") is not None
+
+    def _poll_device_queues(self) -> None:
+        if self._recording_queues is None and self._lazy_queue_fetch:
+            self._fetch_queues_now()
+        elif not self._lazy_queue_fetch:
+            # Every camera restart builds a new pipeline with new output
+            # queues; the reader drops the old ones at session end. Follow
+            # them, or the recorder polls a dead queue until wall-e restarts.
+            self._refresh_queues()
+        if self._recording_queues is None:
+            return
+
+        # H.265 encoded packets: take all that are ready, or the device-side
+        # queue (maxSize 30, non-blocking) drops packets and breaks the stream.
         h265_q = self._recording_queues.get("h265")
         if h265_q is not None:
             try:
-                pkt = h265_q.tryGet()
-                if pkt is not None:
+                for _ in range(self._H265_MAX_PACKETS_PER_TICK):
+                    pkt = h265_q.tryGet()
+                    if pkt is None:
+                        break
                     data = bytes(pkt.getData())
                     if self._state in (_RecState.RECORDING, _RecState.LINGERING):
+                        if self._h265_fh is None and self._cfg.video_enabled:
+                            self._open_h265_file()
                         if self._h265_queue is not None:
                             self._h265_queue.append(data)
                     else:
@@ -933,6 +957,26 @@ class OakRecorder:
                 pass
 
         # (RGB and depth previews are now handled directly in update())
+
+    def _refresh_queues(self) -> None:
+        """Take the reader's current queues without waiting (once per tick)."""
+        reader = getattr(self, "_oak_reader", None)
+        if reader is None:
+            return
+        try:
+            queues = reader.get_recording_queues(timeout_s=0.0)
+        except Exception:
+            queues = None
+        queues = queues or None
+        old = self._recording_queues
+        if queues is None:
+            if old is not None:
+                logger.warning("OAK recorder: device queues gone (camera session ended)")
+            self._recording_queues = None
+            return
+        if old is None or any(old.get(k) is not queues.get(k) for k in set(old) | set(queues)):
+            self._recording_queues = queues
+            logger.warning("OAK recorder connected to device queues (%s)", ", ".join(sorted(queues)))
 
     def _fetch_queues_now(self) -> None:
         """Take the recording queues if the device session is open (no wait).

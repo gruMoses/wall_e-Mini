@@ -1410,7 +1410,9 @@ class TestRecorderAbsentAtBoot(unittest.TestCase):
         self.rec._poll_device_queues()
         self.assertEqual(self.rec._recording_queues, {"h265": None})
         self.rec._poll_device_queues()
-        self.assertEqual(reader.timeouts, [0.0, 0.0], "no fetch after the queues are taken")
+        # Since 2026-12-17 the recorder re-reads the queues every tick (never
+        # blocking) so a camera restart's new queues are followed.
+        self.assertEqual(reader.timeouts, [0.0, 0.0, 0.0], "later fetches never block")
 
     def test_default_start_blocks_for_the_queues_as_before(self):
         reader = _QueueReader(ready=True)
@@ -1418,16 +1420,17 @@ class TestRecorderAbsentAtBoot(unittest.TestCase):
         self.assertEqual(reader.timeouts, [15.0])
         self.assertEqual(self.rec._recording_queues, {"h265": None})
         self.rec._poll_device_queues()
-        self.assertEqual(reader.timeouts, [15.0])
+        self.assertEqual(reader.timeouts, [15.0, 0.0], "later fetches never block")
 
-    def test_default_start_does_not_retry_later(self):
-        # Unchanged: a blocking fetch that found nothing is not retried.
+    def test_default_start_retries_later_without_blocking(self):
+        # Changed 2026-12-17: the old "never retried" left the recorder on no
+        # queues (or a dead session's queues) until wall-e restarted.
         reader = _QueueReader(ready=False)
         self.rec.start(reader)
         reader.ready = True
         self.rec._poll_device_queues()
-        self.assertIsNone(self.rec._recording_queues)
-        self.assertEqual(reader.timeouts, [15.0])
+        self.assertEqual(self.rec._recording_queues, {"h265": None})
+        self.assertEqual(reader.timeouts, [15.0, 0.0])
 
 
 if __name__ == "__main__":

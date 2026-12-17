@@ -3656,14 +3656,29 @@ class OakDepthReader:
             # Optional recording queues (v3: create from node outputs, no XLinkOut)
             # Disable recording when hand tracking is active to stay within ISP limits
             h265_q = None
-            if self._rec_cfg is not None and self._rec_cfg.enabled and hand_queues is None:
-                if self._rec_cfg.video_enabled:
+            if self._rec_cfg is not None and self._rec_cfg.enabled and self._rec_cfg.video_enabled:
+                if hand_queues is not None and not bool(
+                    getattr(self._rec_cfg, "video_with_gestures", False)
+                ):
+                    # Was silent: every session ran without the encoder and the
+                    # recorder wrote 0-byte video.h265 files (2026-12-17).
+                    logger.warning(
+                        "OAK recording video OFF this session: hand tracking is in the "
+                        "pipeline and oak_recording.video_with_gestures is False"
+                    )
+                else:
+                    _fps_kw = self._camera_fps_kw()
                     encoder = pipeline.create(dai.node.VideoEncoder)
                     encoder.setDefaultProfilePreset(
-                        30, dai.VideoEncoderProperties.Profile.H265_MAIN,
+                        float(_fps_kw.get("fps", 30.0)),
+                        dai.VideoEncoderProperties.Profile.H265_MAIN,
                     )
                     encoder.setBitrateKbps(self._rec_cfg.video_bitrate_kbps)
-                    cam_rgb.requestOutput((1920, 1080), dai.ImgFrame.Type.NV12).link(encoder.input)
+                    # At camera_fps like every other CAM_A output: an output
+                    # with no fps would ask the sensor for its default rate.
+                    cam_rgb.requestOutput(
+                        (1920, 1080), dai.ImgFrame.Type.NV12, **_fps_kw,
+                    ).link(encoder.input)
                     # Recording path should stay buffered to absorb disk/encoder jitter.
                     h265_q = encoder.bitstream.createOutputQueue(maxSize=30, blocking=False)
 
