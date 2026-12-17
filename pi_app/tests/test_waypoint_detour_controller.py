@@ -912,3 +912,71 @@ def test_no_detour_engaged_gives_the_same_motor_bytes_on_and_off(monkeypatch):
     # The trace covers driving and both leg changes.
     assert {t[4] for t in off} >= {0, 1, 2}
     assert any((t[1], t[2]) != (N, N) for t in off)
+
+
+# -- RESUME after a strand (Grok b88d1401) -----------------------------------
+
+
+def _stranded_route():
+    rig = _route_rig(_drive("a"), NEXT_LEGS["drive"])
+    cells, heights = _engage(rig)
+    _arrive_off_line(rig, cells, heights)
+    _assert_route_stranded(rig, cells, heights, ticks=2)
+    return rig, cells, heights
+
+
+def test_a_refused_resume_keeps_the_latch_and_never_skips_the_leg():
+    rig, cells, heights = _stranded_route()
+    # The leg's restart is refused (stale GPS, vision, heading...). The nav
+    # snapshot is restored with completed=True; the latch must survive it.
+    rig.ctrl.waypoint_nav_activation_blocked = lambda: "gps_stale"
+    # A stale grid from here on: nothing can re-engage a detour, so only the
+    # latch holds the route.
+    rig.feed(cells, heights, age_s=0.6)
+    assert rig.ctrl.resume_route_mission()[0]
+    for _ in range(10):
+        cmd, _ev, telem = rig.tick()
+        assert _route(telem)["segment_index"] == 0
+        assert _route(telem)["completed_segments"] == []
+        assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert _route(telem)["state"] == "PAUSED"
+    assert _route(telem)["pause_reason"] == "detour_off_centreline"
+    assert rig.ctrl._detour_stranded == "arrived_off_centreline"
+
+
+@pytest.mark.parametrize("world", ["stop_blocked", "living", "no_grid", "stale_grid"])
+def test_resume_inside_the_radius_needs_a_fresh_clear_to_hand_over(world):
+    rig, cells, heights = _stranded_route()
+    assert rig.ctrl.resume_route_mission()[0]
+    tree, tree_h = rig.grid((0.0, 2.0, 5.0, 0.5, 0.6, "solid"))
+    goat, goat_h = rig.grid((0.0, 2.0, 0.5, 0.8, 0.8, "living"))
+    for _ in range(10):
+        if world == "stop_blocked":
+            rig.feed(tree, tree_h)
+        elif world == "living":
+            rig.feed(goat, goat_h)
+        elif world == "stale_grid":
+            rig.feed(cells, heights, age_s=0.6)
+        cmd, _ev, telem = rig.tick()
+        assert _route(telem)["segment_index"] == 0
+        assert _route(telem)["completed_segments"] == []
+        assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert _route(telem)["state"] == "PAUSED"
+    assert _route(telem)["pause_reason"] == "detour_off_centreline"
+    assert rig.ctrl._detour_stranded == "arrived_without_clear_after_strand"
+
+
+def test_the_post_strand_guard_checks_one_arrival_only():
+    rig, _cells, _heights = _stranded_route()
+    assert rig.ctrl.resume_route_mission()[0]
+    clear, ch = rig.grid()
+    for _ in range(3):
+        rig.feed(clear, ch)
+        _cmd, _ev, telem = rig.tick()
+    assert _route(telem)["segment_index"] == 1
+    assert rig.ctrl._detour_arrival_guard is False
+    # The next leg's arrival with no grid hands over as it always did.
+    rig.pos = _south(FAR2, 0.3)
+    for _ in range(3):
+        _cmd, _ev, telem = rig.tick()
+    assert _route(telem)["state"] == "COMPLETE"

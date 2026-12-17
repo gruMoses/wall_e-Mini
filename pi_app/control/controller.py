@@ -652,6 +652,13 @@ class Controller:
         # route before the next leg starts. Only an operator act clears it
         # (a new waypoint start, a route START or RESUME). Never a timer.
         self._detour_stranded: Optional[str] = None
+        # Armed when an operator start clears the latch. The leg it starts
+        # (usually the same leg, restarted inside its arrival radius with the
+        # detour's cross-track lost) may only end on a tick where the planner
+        # ran on a fresh grid and said CLEAR; any other arrival strands
+        # again. Dropped once one arrival has been checked.
+        self._detour_arrival_guard = False
+        self._detour_clear_this_tick = False
         self._reset_detour("init")
         self._route_status: dict = {
             "active": False,
@@ -1401,8 +1408,12 @@ class Controller:
             self._wp_align_since = None
             self._wp_align_index = None
             # A new start is the operator's act (a route leg starts only from
-            # START / RESUME after a stranded detour paused it).
-            self._detour_stranded = None
+            # START / RESUME after a stranded detour paused it). It clears the
+            # latch only when the start succeeds: a refused RESUME keeps the
+            # route paused on it.
+            if self._detour_stranded is not None:
+                self._detour_stranded = None
+                self._detour_arrival_guard = True
             self._mode = "WAYPOINT_NAV"
             return None
         return "waypoint_nav_unavailable"
@@ -1581,6 +1592,7 @@ class Controller:
         """Return to MANUAL mode from waypoint nav."""
         if self._mode == "WAYPOINT_NAV":
             self._mode = "MANUAL"
+        self._detour_arrival_guard = False
         self._reset_detour("deactivated")
 
     # -- Replay Route (route_v2) ------------------------------------------------
@@ -2298,15 +2310,18 @@ class Controller:
             return
         self._route_force_hold = False
         if action == ACTION_STOP_TO_MANUAL:
+            # The route ended or was aborted: no leg is left to guard. The
+            # latch itself stays as the report until the next start.
+            self._detour_arrival_guard = False
             self._route_nav_live = False
             self._drop_route_legs()
             self._reset_detour("route_stop")
             if self._mode != "MANUAL":
                 self._mode = "MANUAL"
             return
-        if action in _ROUTE_START_ACTIONS:
-            # Only a START or RESUME (operator) can follow a stranded detour:
-            # the mission pauses on it before any next leg begins.
+        if action in _ROUTE_START_ACTIONS and action != ACTION_START_WAYPOINT_NAV:
+            # A fresh route START whose first leg is not a drive. A drive leg
+            # clears the latch in activate_waypoint_nav, and only if it starts.
             self._detour_stranded = None
         if action == ACTION_START_WAYPOINT_NAV:
             self._drop_route_legs()
@@ -3556,11 +3571,19 @@ class Controller:
                     imu_target = target_true
                 self._imu_compensator.set_target_heading(imu_target)
             nav = self._waypoint_nav
-            if self._detour_engaged and (nav.completed or nav.awaiting_arrive_heading):
-                # The leg ended (or wants its in-place arrive pivot) inside
-                # arrival_radius_m while the detour is still off the
-                # centreline. Do not hand over to anything: stop here.
-                self._detour_strand("arrived_off_centreline")
+            if nav.completed or nav.awaiting_arrive_heading:
+                if self._detour_engaged:
+                    # The leg ended (or wants its in-place arrive pivot)
+                    # inside arrival_radius_m while the detour is still off
+                    # the centreline. Do not hand over to anything: stop.
+                    self._detour_strand("arrived_off_centreline")
+                elif self._detour_arrival_guard:
+                    self._detour_arrival_guard = False
+                    if not self._detour_clear_this_tick:
+                        # Restarted after a strand: no fresh CLEAR from the
+                        # planner (blocked, no grid, stale grid, no heading)
+                        # means the obstacle may still be beside the chassis.
+                        self._detour_strand("arrived_without_clear_after_strand")
             if self._detour_stranded is not None:
                 self._detour_stop = True
                 v_cmd = yaw_cmd = 0.0
@@ -3772,6 +3795,9 @@ class Controller:
         exactly as before, unless a detour is already under way: then the
         robot stops, because the obstacle may be beside the chassis.
         """
+        # True only on a tick whose fresh grid the planner judged clear with
+        # the robot home (read by the post-strand arrival guard).
+        self._detour_clear_this_tick = False
         if self._route_force_hold:
             # Route paused or held: the hold pins neutral. A resume replans
             # from a clean state instead of re-engaging this tick.
@@ -3835,6 +3861,7 @@ class Controller:
             self._detour_cross_m = 0.0
             self._detour_last_mono = None
             self._detour_set_status("CLEAR", plan.reason, 0.0)
+            self._detour_clear_this_tick = True
             return _DetourStep()
 
         if not self._detour_engaged:
