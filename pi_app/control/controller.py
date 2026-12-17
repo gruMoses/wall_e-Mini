@@ -98,6 +98,15 @@ ROUTE_LEG_BLOCKED_TIMEOUT_S = 15.0
 # Indoor, lock-run and bridge legs. Same strings RouteMission treats as
 # autonomous, so a segment boundary never has to pass through MANUAL.
 _ROUTE_LEG_MODES = (EXIT_INDOOR, ENTER_INDOOR, LOCK_RUN, BRIDGE_CROSS)
+# Every route action that begins a leg (a START or RESUME of the mission).
+_ROUTE_START_ACTIONS = frozenset({
+    ACTION_START_WAYPOINT_NAV,
+    ACTION_START_GATE_WATCH,
+    ACTION_START_GATE_ALREADY_OPEN,
+    ACTION_START_LOCAL_PATH,
+    ACTION_START_LOCK_RUN,
+    ACTION_START_BRIDGE_CROSS,
+})
 # FOLLOW_ME must not take these. GATE_PASS is refused on its own path
 # (a standalone pass ends). A running route is refused as well, including
 # while the mode is still WAYPOINT_NAV.
@@ -632,6 +641,17 @@ class Controller:
             LocalDetourConfig(z_min_m=DETOUR_GRID_Z_MIN_M)
         )
         self._detour_stop = False
+        # A detour that was steering when its state was dropped (mode exit,
+        # route stop, operator STOP) pins this tick's output at neutral, like
+        # a STOP_BLOCKED tick. The next tick ramps from neutral. Consumed by
+        # process() once per tick.
+        self._detour_exit_pin = False
+        # Set when a WAYPOINT_NAV leg ends (last waypoint reached) while the
+        # detour is still off the centreline: the obstacle may be beside the
+        # chassis. It stops this tick, ends a standalone run, and pauses a
+        # route before the next leg starts. Only an operator act clears it
+        # (a new waypoint start, a route START or RESUME). Never a timer.
+        self._detour_stranded: Optional[str] = None
         self._reset_detour("init")
         self._route_status: dict = {
             "active": False,
@@ -1380,6 +1400,9 @@ class Controller:
         if self._waypoint_nav is not None and not self._waypoint_nav.completed:
             self._wp_align_since = None
             self._wp_align_index = None
+            # A new start is the operator's act (a route leg starts only from
+            # START / RESUME after a stranded detour paused it).
+            self._detour_stranded = None
             self._mode = "WAYPOINT_NAV"
             return None
         return "waypoint_nav_unavailable"
@@ -2281,6 +2304,10 @@ class Controller:
             if self._mode != "MANUAL":
                 self._mode = "MANUAL"
             return
+        if action in _ROUTE_START_ACTIONS:
+            # Only a START or RESUME (operator) can follow a stranded detour:
+            # the mission pauses on it before any next leg begins.
+            self._detour_stranded = None
         if action == ACTION_START_WAYPOINT_NAV:
             self._drop_route_legs()
             self._reset_detour("segment_start")
@@ -2406,6 +2433,7 @@ class Controller:
                 bridge_completed=bool(self._bridge_completed),
                 bridge_pivot=bridge_pivot,
                 bridge_detour=bridge_detour,
+                detour_off_centreline=self._detour_stranded is not None,
             )
             out = mission.tick(inp)
             self._apply_route_action(out.action, out.action_payload, mono_now)
@@ -3527,7 +3555,16 @@ class Controller:
                 else:
                     imu_target = target_true
                 self._imu_compensator.set_target_heading(imu_target)
-            if detour.stop:
+            nav = self._waypoint_nav
+            if self._detour_engaged and (nav.completed or nav.awaiting_arrive_heading):
+                # The leg ended (or wants its in-place arrive pivot) inside
+                # arrival_radius_m while the detour is still off the
+                # centreline. Do not hand over to anything: stop here.
+                self._detour_strand("arrived_off_centreline")
+            if self._detour_stranded is not None:
+                self._detour_stop = True
+                v_cmd = yaw_cmd = 0.0
+            elif detour.stop:
                 # STOP_BLOCKED: neutral, no ALIGN pivot. The slew is pinned
                 # below, the same way as a route hold.
                 v_cmd = yaw_cmd = 0.0
@@ -3536,7 +3573,7 @@ class Controller:
             deadband = int(getattr(config.waypoint_nav, "motor_deadband_byte", 12))
             left, right = mix_to_bytes(v_cmd, yaw_cmd, deadband_byte=deadband,
                                        neutral=CENTER_OUTPUT_VALUE, half_range=127)
-            if nav_state == NavState.ALIGN and not detour.stop:
+            if nav_state == NavState.ALIGN and not self._detour_stop:
                 wp_in_align = True
                 wp_pivot_active = True
         else:
@@ -3558,7 +3595,10 @@ class Controller:
         telemetry.update(self._detour_status)
         # A live route takes the next leg itself. Dropping to MANUAL here
         # would relax PersonStopHold between two autonomous segments.
-        if nav_st.completed and not self._route_owns_mode():
+        # A stranded detour ends a standalone run the same way (stopped,
+        # pinned this tick); a route pauses on it next tick instead.
+        stranded = self._detour_stranded is not None
+        if (nav_st.completed or stranded) and not self._route_owns_mode():
             self._mode = "MANUAL"
 
         return (
@@ -3576,7 +3616,15 @@ class Controller:
     # -- Live yard detour (pi_app/control/local_detour.py) -------------------
 
     def _reset_detour(self, reason: str) -> None:
-        """Drop every piece of detour state. Never commands the tracks."""
+        """Drop every piece of detour state. Never commands the tracks.
+
+        Dropping a detour that is under way pins the next output at neutral
+        (``_detour_exit_pin``): the obstacle may be beside the chassis, so
+        the stop is that tick, not a decel ramp. A held stick then ramps
+        from neutral.
+        """
+        if getattr(self, "_detour_engaged", False):
+            self._detour_exit_pin = True
         self._detour_engaged = False
         self._detour_ref_deg: Optional[float] = None
         self._detour_cross_m = 0.0
@@ -3687,6 +3735,23 @@ class Controller:
             return
         rel = math.radians(_wrap180(float(heading_deg) - self._detour_ref_deg))
         self._detour_cross_m += spd * dt * math.sin(rel)
+
+    def _detour_strand(self, reason: str) -> None:
+        """Latch the stop for a leg that ended off the centreline mid-detour."""
+        cross = float(self._detour_cross_m)
+        if self._detour_stranded is None:
+            _logger.warning(
+                "detour stranded: %s (cross %.2f m); stopped until the operator acts",
+                reason, cross,
+            )
+        self._detour_stranded = str(reason)
+        # The latch, not the detour state, holds the stop from here on. The
+        # reset pins this tick (we stop anyway) and leaves nothing for a mode
+        # exit to drop later.
+        self._reset_detour(str(reason))
+        self._detour_set_status(
+            "STOP_BLOCKED", str(reason), cross, detour_cross_m=round(cross, 3),
+        )
 
     def _detour_stop_step(self, reason: str, cross: float) -> _DetourStep:
         self._detour_stop = True
@@ -5519,6 +5584,12 @@ class Controller:
             isinstance(self._vesc_pack_guard, dict) and self._vesc_pack_guard.get("restricted")
         )
 
+        # Read once, then consumed, whichever branch below runs.
+        detour_pin = bool(self._detour_stop or self._detour_exit_pin)
+        self._detour_exit_pin = False
+        telemetry["detour_pin"] = detour_pin
+        telemetry["detour_stranded"] = self._detour_stranded
+
         # If disarmed, force neutral outputs
         if not self._safety_state.is_armed:
             left = right = CENTER_OUTPUT_VALUE
@@ -5552,12 +5623,13 @@ class Controller:
             # driver's set_tracks() enforces the same limit as the last gate.
             camera_hold = self.camera_start_hold.active(mono_now)
             telemetry["camera_start_hold"] = camera_hold
-            if camera_hold or self._route_force_hold or (self._detour_stop and self._mode == "WAYPOINT_NAV"):
+            if camera_hold or self._route_force_hold or detour_pin:
                 # Supervisor asked for v=0/yaw=0 without a hop to MANUAL, or
-                # the detour planner said STOP_BLOCKED, or the camera is about
-                # to freeze this loop (CameraStartHold, every mode). Pin the
-                # slew so the stop is this tick, not a decel ramp. The release
-                # ramps.
+                # the detour planner said STOP_BLOCKED, or a detour ended off
+                # its line (also on the tick a standalone run drops to
+                # MANUAL), or the camera is about to freeze this loop
+                # (CameraStartHold, every mode). Pin the slew so the stop is
+                # this tick, not a decel ramp. The release ramps.
                 left = right = CENTER_OUTPUT_VALUE
                 self._hold_slew_at_neutral(mono_now)
             left_in = int(left)

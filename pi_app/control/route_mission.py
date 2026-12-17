@@ -34,7 +34,9 @@ an autonomous robot any more" ends the run.
 * ABORT (a fresh START is needed): disarm, a stale RC link, the phone
   E-STOP latch, an operator CANCEL, and a stick override while RUNNING.
 * PAUSE (an operator RESUME continues the route): the operator's PAUSE, a
-  waypoint-nav timeout, a gate pass abort, an active person stop hold, the
+  DRIVE_RTK leg that ended with the yard detour still off the centreline
+  (``detour_off_centreline``), a waypoint-nav timeout, a gate pass abort,
+  an active person stop hold, the
   charger inhibit, the pack guard, a segment that never started, a segment
   type this supervisor cannot run, an ``EXIT_INDOOR`` whose charger lead
   was not confirmed, a local-path or lock-run abort (including timeout),
@@ -213,6 +215,11 @@ class RouteMissionInput:
     # Caller tried to pivot in place, or to leave the deck centreline.
     bridge_pivot: bool = False
     bridge_detour: bool = False
+    # The controller reached the end of a DRIVE_RTK leg while a yard detour
+    # was still off the centreline (the obstacle may be beside the chassis).
+    # Any truthy value pauses (a stop flag fails closed); the next leg waits
+    # for the operator's RESUME.
+    detour_off_centreline: bool = False
 
 
 @dataclass(frozen=True)
@@ -444,6 +451,10 @@ class RouteMission:
     ) -> Optional[str]:
         if req is RouteMissionRequest.PAUSE:
             return "operator_pause"
+        # Before any segment logic: a finished DRIVE_RTK leg must not hand
+        # over to the next leg on this tick (no auto-release, no timer).
+        if inp.detour_off_centreline:
+            return "detour_off_centreline"
         if inp.charger_inhibit:
             return "charger_inhibit"
         if inp.pack_guard_block:
