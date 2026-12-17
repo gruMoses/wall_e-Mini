@@ -70,3 +70,18 @@ The rules in CLAUDE.md are the authority. This is the full earlier text, kept fo
 - Ruled 2026-11-08: the 0.8 m stop zeroes the forward part of the command only. A pivot in place passes through it, in FOLLOW_ME too (log 14:27:40: steer −32 for about 1 s with Kevin 0.3–0.9 m away). Kevin judged that pivot fine. Do not freeze the pivot during the stop without his word.
 - Applied 2026-09-27: Kevin removed the person/animal cap on the MANUAL obstacle curve. It was more cautious than this principle, and it turned the netting relief off whenever the camera saw him near the robot but could not range him through the mesh. Do not add it back without his word.
 - Person stop hold (2026-11-10, `c999b0a`, `pi_app/control/person_stop_hold.py`): in FOLLOW_ME and WAYPOINT_NAV the 0.8 m stop now has memory. Before, one bad frame at close range released it (2026-11-08 14:27:40, 0.66 s). After a trigger the hold keeps the forward part at zero and follows the one object that caused the stop. It releases only when that same object is seen beyond 1.0 m (3 polls, then 5 polls of evidence). The corridor is never release evidence there. If the object is lost for more than 0.6 s, or a second person or animal is close or in its place, the hold becomes operator-only: it ends with the arm switch off, with FOLLOW_ME off and on, or with stop and GO on the waypoint page. A hold that is active at a change to MANUAL stays until the sticks are at neutral for 0.25 s. MANUAL has no new hold (`person_stop_hold_in_manual` False): with the netting over the lens it would not release, and that is the fault of the cap above. Do not set it to True, and do not add a timer release or a corridor release, without Kevin's word and a Grok safety review; five reviews were necessary (`docs/status_audit_2026-11-10.md`, section 9.4). The pivot still passes. Journal: `Person stop HOLD engaged / released / operator-only (reason)`; log: `obstacle.person_stop_hold`. Not tested with a person on the robot yet.
+
+## Incident timeline (moved from CLAUDE.md on 2026-12-17)
+
+- 2026-12-12: GPS displacement heading lock froze -102.3° (57.3° off) after a reverse and turn; COG verifier corrected 5 min later. Displacement lock now off by default.
+- 2026-09-20: FOLLOW_ME near-run-over; identity gates now never hide a closer range from the speed command.
+- 2026-09-25: CAM_A stall; stale detections drove FOLLOW_ME in a left circle for 44 s.
+- 2026-09-25: I2C bus 1 lock-up, GPS and UPS dark for 17 h (`docs/i2c_bus_guard.md`).
+- 2026-09-27: Wi-Fi `no-secrets` block, robot off the network 36 min (`docs/wifi_watchdog.md`).
+- 2026-10-04 to 10-08: OAK vision worker hung in depthai teardown for 4 days.
+- 2026-11-03 to 11-10: UPS HAT (B) halts and flat-pack saga (`docs/ups_hat_b.md`).
+- 2026-11-05: a held stick went neutral to full reverse in one tick after a stop release.
+- 2026-11-05: HotRC CH3/CH4 hybrid-mode fault; arm channel fail-safe added.
+- 2026-11-06 to 11-08: IMU stream stopped silently; heading frozen 38.8 h.
+- 2026-11-08: one bad close frame released the 0.8 m stop for 0.66 s (led to the stop hold).
+- 2026-11-22 and 11-25: a depthai XLINK error killed the depth stream alone; MANUAL on the stale floor for 25.6 h and 11.8 h (led to the depth stall watchdog, `docs/status_audit_2026-11-25.md` 0a).
