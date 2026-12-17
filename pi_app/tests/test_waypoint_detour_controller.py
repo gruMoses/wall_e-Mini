@@ -8,6 +8,7 @@ neutral on the same tick. Detour state never outlives its leg.
 
 from __future__ import annotations
 
+import math
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -141,6 +142,8 @@ class Rig:
         self.ctrl._gps_reading = _gps()
         self.cfg = self.ctrl.detour_grid_config
         self.ch3 = 1900
+        self.ch1 = self.ch2 = 1500
+        self.pos = HERE
 
     def grid(self, *boxes, fill=DetourCell.FREE):
         """boxes: (x, z, w, d, h, kind)."""
@@ -159,10 +162,10 @@ class Rig:
         )
 
     def tick(self):
-        self.ctrl._gps_reading = _gps()
+        self.ctrl._gps_reading = _gps(*self.pos)
         self.ctrl._obstacle_age_s = 0.02
         rc = RCInputs(
-            ch1_us=1500, ch2_us=1500, ch3_us=self.ch3, ch4_us=1000, ch5_us=1000,
+            ch1_us=self.ch1, ch2_us=self.ch2, ch3_us=self.ch3, ch4_us=1000, ch5_us=1000,
             last_update_mono_s=time.monotonic(),
         )
         return self.ctrl.process(rc)
@@ -528,3 +531,452 @@ def test_stop_tier_goat_blocks_detour_to_neutral():
     cmd2, _ev2, _t2 = rig.tick()
     assert (cmd2.left_byte, cmd2.right_byte) == (N, N)
     assert rig.ctrl._detour_status["detour_state"] == "STOP_BLOCKED"
+
+
+# -- a leg that ends mid-detour (2026-12-16) ---------------------------------
+#
+# waypoint_nav declares arrival at arrival_radius_m (1.0 m), so a leg can end
+# with the robot still 0.2-1.0 m off the centreline beside the obstacle. The
+# old code then started the next leg on the next tick and dropped the detour
+# state with it. The beside-chassis stop must survive: the leg stops, a
+# standalone run ends in MANUAL, a route pauses until the operator acts.
+
+
+def _east(pt, metres):
+    return (pt[0], pt[1] + metres / (111320.0 * math.cos(math.radians(pt[0]))))
+
+
+def _south(pt, metres):
+    return (pt[0] - metres / 111132.0, pt[1])
+
+
+# 0.3 m short of FAR and 0.5 m right of the centreline: inside the 1.0 m
+# arrival radius, not on the line.
+OFF_LINE_AT_FAR = _east(_south(FAR, 0.3), 0.5)
+MID = (40.0005, -74.0)
+OFF_LINE_AT_MID = _east(_south(MID, 0.3), 0.5)
+FAR2 = (40.002, -74.0)
+
+
+def _gate_leg(seg_id="gate"):
+    return {
+        "id": seg_id, "type": "GATE_PASS", "gate_kind": "farm", "start_mode": "watch",
+        "stage_lat": FAR[0], "stage_lon": FAR[1], "stage_heading_deg": 0.0,
+        "clear_lat": None, "clear_lon": None,
+    }
+
+
+NEXT_LEGS = {
+    "drive": _drive("b", lat=FAR2[0], lon=FAR2[1]),
+    "gate": _gate_leg(),
+    "enter_indoor": {"id": "in", "type": ENTER_INDOOR, "distance_m": 2.0, "heading_deg": 0.0},
+    "exit_indoor": {"id": "out", "type": EXIT_INDOOR, "distance_m": 2.0, "heading_deg": 0.0},
+    "bridge": {"id": "deck", "type": BRIDGE_CROSS, "distance_m": 4.0},
+    "lock_run": {"id": "lock", "type": LOCK_RUN},
+}
+
+
+def _route_rig(*segments):
+    rig = Rig()
+    ok, why = rig.ctrl.start_route_mission(
+        {"version": 2, "name": "yard", "segments": list(segments)},
+        charger_lead_unplugged_confirmed=True,
+    )
+    assert ok, why
+    return rig
+
+
+def _engage(rig):
+    cells, heights = rig.grid(WHEELBARROW)
+    rig.drive_until(lambda o: rig.ctrl._detour_engaged, cells=cells, heights=heights)
+    assert rig.ctrl._detour_engaged
+    return cells, heights
+
+
+def _arrive_off_line(rig, cells, heights, pos=OFF_LINE_AT_FAR):
+    """One tick at ``pos`` with the obstacle still beside the robot."""
+    assert rig.ctrl._detour_engaged
+    rig.pos = pos
+    rig.feed(cells, heights, cross=0.5)
+    return rig.tick()
+
+
+def _route(telem):
+    return telem.get("route_mission") or {}
+
+
+def _assert_route_stranded(rig, cells, heights, ticks=15):
+    for _ in range(ticks):
+        rig.feed(cells, heights, cross=0.5)
+        cmd, _ev, telem = rig.tick()
+        route = _route(telem)
+        assert route["state"] == "PAUSED"
+        assert route["pause_reason"] == "detour_off_centreline"
+        assert route["segment_index"] == 0
+        assert route["completed_segments"] == []
+        assert rig.ctrl._mode == "WAYPOINT_NAV"
+        assert (cmd.left_byte, cmd.right_byte) == (N, N)
+        assert rig.motor.commands[-1] == (N, N)
+        assert telem["detour_stranded"] == "arrived_off_centreline"
+    return telem
+
+
+@pytest.mark.parametrize("leg", sorted(NEXT_LEGS))
+def test_mid_detour_arrival_never_starts_the_next_leg(leg):
+    rig = _route_rig(_drive("a"), NEXT_LEGS[leg])
+    cells, heights = _engage(rig)
+    cmd, _ev, telem = _arrive_off_line(rig, cells, heights)
+    # The arrival tick itself stops: neutral, pinned, no arrive pivot.
+    assert telem["wp_completed"] is True
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert rig.motor.commands[-1] == (N, N)
+    assert telem["detour_state"] == "STOP_BLOCKED"
+    assert telem["detour_reason"] == "arrived_off_centreline"
+    # Every later tick: the route is paused on segment 0, the next leg never
+    # began, nothing moves, and no timer releases it.
+    _assert_route_stranded(rig, cells, heights)
+    if leg == "gate":
+        assert rig.ctrl._gate_pass.state.value == "IDLE"
+
+
+def test_mid_detour_arrival_with_an_arrive_heading_never_pivots():
+    first = _drive("a", lat=FAR[0], lon=FAR[1])
+    first["arrive_heading_deg"] = 90.0
+    rig = _route_rig(first, _gate_leg())
+    cells, heights = _engage(rig)
+    cmd, _ev, telem = _arrive_off_line(rig, cells, heights)
+    # The nav wants an in-place pivot to 90 deg here. Beside the obstacle that
+    # would sweep the chassis corners into it.
+    assert rig.nav._awaiting_arrive_heading is True
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    _assert_route_stranded(rig, cells, heights)
+
+
+def test_intermediate_waypoint_keeps_the_detour_and_the_last_one_strands():
+    multi = _drive("a")
+    multi["waypoints"] = [
+        {"lat": MID[0], "lon": MID[1], "name": "mid"},
+        {"lat": FAR[0], "lon": FAR[1], "name": "far"},
+    ]
+    rig = _route_rig(multi, _gate_leg())
+    cells, heights = _engage(rig)
+    # Intermediate arrival mid-detour: same leg, the detour carries on.
+    _cmd, _ev, telem = _arrive_off_line(rig, cells, heights, pos=OFF_LINE_AT_MID)
+    assert rig.nav.current_index == 1
+    assert rig.ctrl._detour_engaged
+    assert getattr(rig.ctrl, "_detour_stranded", None) is None
+    for _ in range(3):
+        rig.feed(cells, heights, cross=0.5)
+        _cmd, _ev, telem = rig.tick()
+        assert _route(telem)["state"] == "RUNNING"
+        assert _route(telem)["segment_index"] == 0
+        assert rig.ctrl._detour_engaged
+    # The leg's last waypoint, still off the line: stop and pause.
+    cmd, _ev, telem = _arrive_off_line(rig, cells, heights)
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    _assert_route_stranded(rig, cells, heights)
+
+
+def test_standalone_completion_with_stop_blocked_is_pinned_not_ramped():
+    rig = Rig()
+    rig.start_nav()
+    cells, heights = _engage(rig)
+    rig.feed(cells, heights)
+    cmd, _ev, _t = rig.tick()
+    assert (cmd.left_byte, cmd.right_byte) != (N, N), "the detour never moved"
+    # Same tick: the planner says STOP_BLOCKED (tree across) and the nav
+    # declares arrival.
+    tree, tree_h = rig.grid((0.0, 2.0, 5.0, 0.5, 0.6, "solid"))
+    cmd, _ev, telem = _arrive_off_line(rig, tree, tree_h)
+    assert telem["wp_completed"] is True
+    assert rig.ctrl._mode == "MANUAL"
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert rig.motor.commands[-1] == (N, N)
+    assert rig.ctrl._detour_stranded == "arrived_off_centreline"
+
+
+def test_standalone_mid_detour_completion_stops_then_manual_ramps_from_neutral():
+    rig = Rig()
+    rig.start_nav()
+    cells, heights = _engage(rig)
+    cmd, _ev, telem = _arrive_off_line(rig, cells, heights)
+    assert rig.ctrl._mode == "MANUAL"
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert telem["detour_stranded"] == "arrived_off_centreline"
+    # The operator now holds both sticks forward: MANUAL is theirs, and the
+    # first command ramps from neutral, never a jump to the stick.
+    rig.ch1 = rig.ch2 = 1900
+    prev = N
+    for _ in range(5):
+        rig.feed(cells, heights)
+        cmd, _ev, telem = rig.tick()
+        assert telem["mode"] == "MANUAL"
+        assert N <= cmd.left_byte <= prev + 3
+        prev = cmd.left_byte
+    # Still reported until a new start.
+    assert telem["detour_stranded"] == "arrived_off_centreline"
+    rig.nav.set_waypoints([Waypoint(lat=FAR2[0], lon=FAR2[1], name="far2")])
+    rig.ch1 = rig.ch2 = 1500
+    rig.start_nav()
+    assert rig.ctrl._detour_stranded is None
+
+
+def test_operator_stop_mid_detour_pins_then_ramps_from_neutral():
+    rig = Rig()
+    rig.start_nav()
+    cells, heights = _engage(rig)
+    rig.feed(cells, heights)
+    cmd, _ev, _t = rig.tick()
+    assert (cmd.left_byte, cmd.right_byte) != (N, N)
+    rig.ctrl.deactivate_waypoint_nav()
+    rig.ch1 = rig.ch2 = 1900
+    rig.feed(cells, heights)
+    cmd, _ev, telem = rig.tick()
+    assert telem["mode"] == "MANUAL"
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    prev = N
+    for _ in range(4):
+        cmd, _ev, _t = rig.tick()
+        assert N <= cmd.left_byte <= prev + 3
+        prev = cmd.left_byte
+
+
+def test_route_stick_override_mid_detour_aborts_pinned_then_ramps():
+    rig = _route_rig(_drive("a"), _gate_leg())
+    cells, heights = _engage(rig)
+    rig.feed(cells, heights)
+    cmd, _ev, _t = rig.tick()
+    assert (cmd.left_byte, cmd.right_byte) != (N, N)
+    rig.ch1 = rig.ch2 = 1900
+    for _ in range(6):
+        rig.feed(cells, heights)
+        cmd, _ev, telem = rig.tick()
+        if _route(telem).get("state") == "ABORTED":
+            break
+    assert _route(telem)["abort_reason"] == "stick_override"
+    assert rig.ctrl._mode == "MANUAL"
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    prev = N
+    for _ in range(4):
+        cmd, _ev, telem = rig.tick()
+        assert telem["mode"] == "MANUAL"
+        assert N <= cmd.left_byte <= prev + 3
+        prev = cmd.left_byte
+    assert _route(telem)["segment_index"] == 0
+
+
+def test_disarm_after_a_stranded_arrival_aborts_with_no_next_leg():
+    rig = _route_rig(_drive("a"), NEXT_LEGS["drive"])
+    cells, heights = _engage(rig)
+    _arrive_off_line(rig, cells, heights)
+    rig.ctrl._safety_state.is_armed = False
+    rig.ch3 = 1000
+    rig.feed(cells, heights)
+    cmd, _ev, telem = rig.tick()
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert _route(telem)["state"] == "ABORTED"
+    assert _route(telem)["segment_index"] == 0
+    assert rig.ctrl._mode == "MANUAL"
+
+
+def test_phone_estop_after_a_stranded_arrival_aborts_with_no_next_leg():
+    rig = _route_rig(_drive("a"), NEXT_LEGS["lock_run"])
+    cells, heights = _engage(rig)
+    _arrive_off_line(rig, cells, heights)
+    rig.ctrl.set_operator_estop_getter(lambda: True)
+    for _ in range(3):
+        rig.feed(cells, heights)
+        cmd, _ev, telem = rig.tick()
+        assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert _route(telem)["state"] == "ABORTED"
+    assert _route(telem)["abort_reason"] == "phone_estop"
+    assert _route(telem)["segment_index"] == 0
+    assert rig.ctrl._mode == "MANUAL"
+
+
+def test_stranded_route_waits_for_resume_then_the_operator_decides():
+    rig = _route_rig(_drive("a"), NEXT_LEGS["drive"])
+    cells, heights = _engage(rig)
+    _arrive_off_line(rig, cells, heights)
+    _assert_route_stranded(rig, cells, heights, ticks=30)
+    # An operator PAUSE on top changes nothing.
+    assert rig.ctrl.pause_route_mission()[0]
+    _assert_route_stranded(rig, cells, heights, ticks=2)
+    # RESUME is the operator's act. The leg restarts from a clean detour
+    # state; the area is clear and the robot is inside the radius, so the
+    # route moves on to the next leg.
+    ok, why = rig.ctrl.resume_route_mission()
+    assert ok, why
+    clear, ch = rig.grid()
+    rig.feed(clear, ch)
+    _cmd, _ev, telem = rig.tick()
+    assert rig.ctrl._detour_stranded is None
+    assert telem["detour_stranded"] is None
+    for _ in range(4):
+        rig.feed(clear, ch)
+        _cmd, _ev, telem = rig.tick()
+    assert _route(telem)["state"] == "RUNNING"
+    assert _route(telem)["segment_index"] == 1
+
+
+def test_resume_with_the_obstacle_still_beside_strands_again():
+    rig = _route_rig(_drive("a"), _gate_leg())
+    cells, heights = _engage(rig)
+    _arrive_off_line(rig, cells, heights)
+    _assert_route_stranded(rig, cells, heights, ticks=2)
+    assert rig.ctrl.resume_route_mission()[0]
+    for _ in range(4):
+        rig.feed(cells, heights, cross=0.5)
+        cmd, _ev, telem = rig.tick()
+    # The restarted leg plans a detour around the same obstacle, is inside
+    # the radius at once, and stops again.
+    assert _route(telem)["state"] == "PAUSED"
+    assert _route(telem)["pause_reason"] == "detour_off_centreline"
+    assert _route(telem)["segment_index"] == 0
+    assert (cmd.left_byte, cmd.right_byte) == (N, N)
+
+
+def test_operator_pause_mid_detour_holds_and_resume_replans():
+    rig = _route_rig(_drive("a"), _gate_leg())
+    cells, heights = _engage(rig)
+    assert rig.ctrl.pause_route_mission()[0]
+    for _ in range(3):
+        rig.feed(cells, heights)
+        cmd, _ev, telem = rig.tick()
+        assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert _route(telem)["state"] == "PAUSED"
+    assert _route(telem)["pause_reason"] == "operator_pause"
+    assert rig.ctrl._detour_engaged is False
+    assert getattr(rig.ctrl, "_detour_stranded", None) is None
+    assert rig.ctrl.resume_route_mission()[0]
+    rig.drive_until(lambda o: rig.ctrl._detour_engaged, cells=cells, heights=heights)
+    assert rig.ctrl._detour_engaged
+    assert _route(rig.tick()[2])["state"] == "RUNNING"
+
+
+def test_detour_that_gets_home_first_hands_over_normally():
+    rig = _route_rig(_drive("a"), NEXT_LEGS["drive"])
+    _engage(rig)
+    # Back on the line with the obstacle behind: the detour ends.
+    clear, ch = rig.grid()
+    rig.feed(clear, ch, cross=0.05)
+    _cmd, _ev, telem = rig.tick()
+    assert rig.ctrl._detour_engaged is False
+    assert telem["detour_state"] == "CLEAR"
+    # Arrival on the line: the route takes the next leg, no pause.
+    rig.pos = _south(FAR, 0.3)
+    for _ in range(3):
+        rig.feed(clear, ch)
+        _cmd, _ev, telem = rig.tick()
+    assert _route(telem)["state"] == "RUNNING"
+    assert _route(telem)["segment_index"] == 1
+    assert _route(telem)["completed_segments"] == ["a"]
+    assert getattr(rig.ctrl, "_detour_stranded", None) is None
+
+
+def test_detour_that_never_gets_home_ends_stopped_and_reported():
+    rig = _route_rig(_drive("a"), NEXT_LEGS["bridge"])
+    cells, heights = _engage(rig)
+    _arrive_off_line(rig, cells, heights)
+    telem = _assert_route_stranded(rig, cells, heights, ticks=60)
+    # No spin, no creep: every motor command since the arrival was neutral.
+    assert set(rig.motor.commands[-60:]) == {(N, N)}
+    status = rig.ctrl.get_route_mission_status()
+    assert status["pause_reason"] == "detour_off_centreline"
+
+
+def _route_trace(monkeypatch, *, enabled):
+    """Motor bytes of a 3-leg route with no detour, on a fixed 30 Hz clock."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["t"])
+    rig = _route_rig(_drive("a"), NEXT_LEGS["drive"], _gate_leg())
+    rig.ctrl.waypoint_detour_enabled = enabled
+    clear, ch = rig.grid()
+    trace = []
+    for pos, n in ((HERE, 30), (_south(FAR, 0.3), 30), (_south(FAR2, 0.3), 30)):
+        rig.pos = pos
+        for _ in range(n):
+            clock["t"] += 1.0 / 30.0
+            if enabled:
+                rig.feed(clear, ch)
+            cmd, _ev, telem = rig.tick()
+            trace.append((telem["mode"], cmd.left_byte, cmd.right_byte, rig.motor.commands[-1],
+                          _route(telem).get("segment_index")))
+    return trace
+
+
+def test_no_detour_engaged_gives_the_same_motor_bytes_on_and_off(monkeypatch):
+    off = _route_trace(monkeypatch, enabled=False)
+    on = _route_trace(monkeypatch, enabled=True)
+    assert on == off
+    # The trace covers driving and both leg changes.
+    assert {t[4] for t in off} >= {0, 1, 2}
+    assert any((t[1], t[2]) != (N, N) for t in off)
+
+
+# -- RESUME after a strand (Grok b88d1401) -----------------------------------
+
+
+def _stranded_route():
+    rig = _route_rig(_drive("a"), NEXT_LEGS["drive"])
+    cells, heights = _engage(rig)
+    _arrive_off_line(rig, cells, heights)
+    _assert_route_stranded(rig, cells, heights, ticks=2)
+    return rig, cells, heights
+
+
+def test_a_refused_resume_keeps_the_latch_and_never_skips_the_leg():
+    rig, cells, heights = _stranded_route()
+    # The leg's restart is refused (stale GPS, vision, heading...). The nav
+    # snapshot is restored with completed=True; the latch must survive it.
+    rig.ctrl.waypoint_nav_activation_blocked = lambda: "gps_stale"
+    # A stale grid from here on: nothing can re-engage a detour, so only the
+    # latch holds the route.
+    rig.feed(cells, heights, age_s=0.6)
+    assert rig.ctrl.resume_route_mission()[0]
+    for _ in range(10):
+        cmd, _ev, telem = rig.tick()
+        assert _route(telem)["segment_index"] == 0
+        assert _route(telem)["completed_segments"] == []
+        assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert _route(telem)["state"] == "PAUSED"
+    assert _route(telem)["pause_reason"] == "detour_off_centreline"
+    assert rig.ctrl._detour_stranded == "arrived_off_centreline"
+
+
+@pytest.mark.parametrize("world", ["stop_blocked", "living", "no_grid", "stale_grid"])
+def test_resume_inside_the_radius_needs_a_fresh_clear_to_hand_over(world):
+    rig, cells, heights = _stranded_route()
+    assert rig.ctrl.resume_route_mission()[0]
+    tree, tree_h = rig.grid((0.0, 2.0, 5.0, 0.5, 0.6, "solid"))
+    goat, goat_h = rig.grid((0.0, 2.0, 0.5, 0.8, 0.8, "living"))
+    for _ in range(10):
+        if world == "stop_blocked":
+            rig.feed(tree, tree_h)
+        elif world == "living":
+            rig.feed(goat, goat_h)
+        elif world == "stale_grid":
+            rig.feed(cells, heights, age_s=0.6)
+        cmd, _ev, telem = rig.tick()
+        assert _route(telem)["segment_index"] == 0
+        assert _route(telem)["completed_segments"] == []
+        assert (cmd.left_byte, cmd.right_byte) == (N, N)
+    assert _route(telem)["state"] == "PAUSED"
+    assert _route(telem)["pause_reason"] == "detour_off_centreline"
+    assert rig.ctrl._detour_stranded == "arrived_without_clear_after_strand"
+
+
+def test_the_post_strand_guard_checks_one_arrival_only():
+    rig, _cells, _heights = _stranded_route()
+    assert rig.ctrl.resume_route_mission()[0]
+    clear, ch = rig.grid()
+    for _ in range(3):
+        rig.feed(clear, ch)
+        _cmd, _ev, telem = rig.tick()
+    assert _route(telem)["segment_index"] == 1
+    assert rig.ctrl._detour_arrival_guard is False
+    # The next leg's arrival with no grid hands over as it always did.
+    rig.pos = _south(FAR2, 0.3)
+    for _ in range(3):
+        _cmd, _ev, telem = rig.tick()
+    assert _route(telem)["state"] == "COMPLETE"

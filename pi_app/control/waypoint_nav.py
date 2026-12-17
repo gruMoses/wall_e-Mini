@@ -201,6 +201,11 @@ class WaypointNavController:
         return self._arrive_heading_deg
 
     @property
+    def awaiting_arrive_heading(self) -> bool:
+        """At the last waypoint, pivoting to ``arrive_heading_deg`` before completing."""
+        return bool(self._awaiting_arrive_heading)
+
+    @property
     def timed_out_reason(self) -> Optional[str]:
         """Machine-readable timeout reason from the most recent compute().
 

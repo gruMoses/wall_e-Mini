@@ -529,6 +529,38 @@ def test_waypoint_timeout_pauses_and_resume_restarts_the_leg():
     assert out.pause_reason is None
 
 
+@pytest.mark.parametrize("flag", [True, 1, "yes"])
+def test_a_leg_ending_off_the_detour_line_pauses_instead_of_advancing(flag):
+    """The completing tick with the detour still off the line starts nothing."""
+    mission, rig = _running_drive_mission()
+    rig.wp_completed = True
+    out = rig.tick(mission, detour_off_centreline=flag)
+    assert out.state is RouteMissionState.PAUSED
+    assert out.pause_reason == "detour_off_centreline"
+    assert out.action == ACTION_HOLD_AUTONOMOUS
+    assert out.segment_id == "seg_1"
+    assert mission.snapshot()["completed_segments"] == []
+    # No timer and no change in the world releases it: only RESUME.
+    for _ in range(100):
+        out = rig.tick(mission, detour_off_centreline=False)
+        assert out.state is RouteMissionState.PAUSED
+        assert out.action == ACTION_HOLD_AUTONOMOUS
+        assert out.segment_id == "seg_1"
+    out = rig.tick(mission, request=RouteMissionRequest.RESUME)
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action == ACTION_START_WAYPOINT_NAV
+    assert out.segment_id == "seg_1"
+
+
+def test_detour_flag_defaults_off_and_the_leg_hands_over_as_before():
+    mission, rig = _running_drive_mission()
+    rig.wp_completed = True
+    out = rig.tick(mission)
+    assert out.state is RouteMissionState.RUNNING
+    assert out.action == ACTION_START_WAYPOINT_NAV
+    assert out.segment_id == "seg_2"
+
+
 def test_gate_abort_pauses_with_the_gate_reason():
     mission = RouteMission(parse_route_v2(route_obj([gate_seg("seg_1")])))
     rig = Rig()
