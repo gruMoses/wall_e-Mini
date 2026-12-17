@@ -61,35 +61,15 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 - Do not move the charger hold to the BMS percentage: it undercounts the idle drain by about 16 % and the pack walks down about 20 points a day (2026-11-16). No automatic full charge either: the robot flags, Kevin taps CHARGE FULL.
 - Accepted residual risk: with the transmitter switched off, the receiver failsafe reads like switch-off on ch3, so the robot re-arms when the transmitter comes back with the switch up.
 
-## Incidents (details in `docs/known-issues-history.md`)
-- 2026-12-12: GPS displacement heading lock froze -102.3° (57.3° off) after a reverse and turn; COG verifier corrected 5 min later. Displacement lock now off by default.
-- 2026-09-20: FOLLOW_ME near-run-over; identity gates now never hide a closer range from the speed command.
-- 2026-09-25: CAM_A stall; stale detections drove FOLLOW_ME in a left circle for 44 s.
-- 2026-09-25: I2C bus 1 lock-up, GPS and UPS dark for 17 h (`docs/i2c_bus_guard.md`).
-- 2026-09-27: Wi-Fi `no-secrets` block, robot off the network 36 min (`docs/wifi_watchdog.md`).
-- 2026-10-04 to 10-08: OAK vision worker hung in depthai teardown for 4 days.
-- 2026-11-03 to 11-10: UPS HAT (B) halts and flat-pack saga (`docs/ups_hat_b.md`).
-- 2026-11-05: a held stick went neutral to full reverse in one tick after a stop release.
-- 2026-11-05: HotRC CH3/CH4 hybrid-mode fault; arm channel fail-safe added.
-- 2026-11-06 to 11-08: IMU stream stopped silently; heading frozen 38.8 h.
-- 2026-11-08: one bad close frame released the 0.8 m stop for 0.66 s (led to the stop hold).
-- 2026-11-22 and 11-25: a depthai XLINK error killed the depth stream alone; MANUAL on the stale floor for 25.6 h and 11.8 h (led to the depth stall watchdog, `docs/status_audit_2026-11-25.md` 0a).
-
-## Architecture
-Python control stack on a Raspberry Pi 5. Entry point `pi_app/app/main.py`: a fast control loop (about 30 Hz) plus an SSE web server on port 8080. Subsystems run in threads and share state through small dataclasses; the main loop reads the latest snapshots and publishes motor commands. Vision runs at 15 fps. All settings are in one frozen `Config` dataclass in `config.py` (repo root).
-
-- Motors: VESC over CAN (`can0`) is the only drive path. Commands are bytes 0–254, 126 = stop. The VESC stops on its own after ~1 s without a command.
-- RC: an Arduino streams the RC channels over USB. ch3 arms (held high), ch5 is the e-stop (it powers the Pi off), ch4 starts FOLLOW_ME. A stale RC link latches re-arm: ch3 must be held low for 0.2 s, then high. Every FOLLOW_ME exit latches ch4: held low 0.2 s, then a rising edge, before a restart (`3b92e4e`). Details: `docs/rc_arduino_gps_wiring.md`.
-- RTK GPS: DFRobot KIT0198 rover (Quectel LC29HDA behind an I2C co-processor at 0x20; base LC29HBS on the barn roof, corrections over 915 MHz LoRa). Per-satellite GSV logging is live (`gsv_logging_enabled = True`, `pi_app/hardware/rtk_gsv.py`, `logs/gsv_YYYYMMDD.jsonl`; the register 92 check at open passed on 2026-12-11); analyze with `tools/analyze_gsv.py`. 2026-12-11: the antenna off the robot or on a metal plate held the fix 30-91 min against 4 min in its usual place, and on a plate on top it kept the fix through a 72 m drive; the mount is the main lever (`docs/rtk_float_investigation.md` 2.3h).
-- Camera: OAK-D Lite for depth corridor, YOLOv8n person/animal detection and the onboard BMI270 IMU (no magnetometer). Geometry comes from the EEPROM via `OakDepthReader.get_intrinsics()`.
-- Heading: gyro-integrated, clockwise-positive, relative to boot; GPS COG alignment can lock it to true north.
-- Follow-me: direct pursuit only; a lost target pivots in place, then stops.
-- Waypoint nav: ALIGN / DRIVE / ARRIVE; needs RTK fixed, a fresh heading and fresh vision to start.
-- BMS: JHB-R24TH-V1.3 over BLE; feeds the charger inhibit. Fails open after 30 s BLE dropout.
-- Charger plug: a Kasa EP10 (found by MAC) powers the charger; `ChargeManager` holds the pack near 50 % on rested cell voltage, charges full on Kevin's word, latches a fault on an unhealthy pack and flags cell spread (`docs/charger_plug.md`, 2026-11-16). Armed (`9f4b1c4`..`0ae2af1`, 2026-11-25): no charge starts while armed, PLUG ON included; a charge already running at the arm goes on and holds the robot through the inhibit until PLUG OFF. A charger lead connected with the plug OFF gives no inhibit.
-- Pi power: a Geekworm X1202 board (2 cells) under the Pi. `walle-power` halts the Pi 5 s after the input goes off, and it keeps the cells near 3.75 V with charge bursts of 2 min (`--hold` in the unit, Kevin 2026-11-15); the board then cuts the 5 V and starts the Pi when the input returns. Stay-off gotcha: after a halt with the input present (ch5 e-stop, `poweroff`), or an input-off of about 5 s to 14 s, the Pi stays off until the input is off for 30 s (or the button on the board). The Pi 5 RTC has a cell since 2026-11-23 (official RPi RTC Battery, rechargeable ML2020, charged at 3.0 V by `dtparam=rtc_bbat_vchg=3000000` in `config.txt`); never charge a CR2032 there. The clock unit `walle-clock-floor` stays as the backup for a flat cell: without a correct clock at boot the system journal of a halted boot is lost. The sure record of a halt is `/var/lib/walle-power/events.jsonl`. Never make a 12 V lead with an XH 2-pin plug: it fits the 5 V outputs of the X1202 and the 5 V inputs of the shield; 12 V goes into the barrel jack (Kevin, 2026-11-15). Storage rule (Kevin, 2026-11-15): parked for more than 6 weeks, remove the two cells; the board takes 0.85 mA from them with all power off and has no low-voltage cutoff. Status: live on the robot and field-driven since 2026-11-24. The motors do not disturb the input. A charge burst with a full CPU load gives an input dip of approximately 0.1 s (the burst stops, no halt); with the usual load the burst is correct. The 12 V at the plug stays at 12.03 V or more, thus the limit is in the board, not in the converter (10 A, on a 5 A fuse). Kevin accepted this limit (2026-11-15); do not change the charge policy for it without his word. Go since 2026-11-15 (`docs/pi_power_architecture.md` 7.6). Barrel-plug retention: Kevin is not worried about it (2026-12-12); do not raise it as an open check. With the Pi off and the main switch on, the board charges the cells to full; Kevin accepts an occasional full charge (2026-11-15), so do not raise it as a warning. Before the summer of 2027: the load test with warm cells and the decision on a cell temperature sensor.
-- Remote access (2026-11-25): Tailscale on the robot, node `walle`, `tailscale serve` HTTPS `https://walle.tail67f7fa.ts.net` to port 8080, tailnet only (never Funnel). Started with `--accept-dns=false` and no `--accept-routes`; keep both, or the auto-deploy DNS and the LAN devices can break. Installed by hand (`docs/phone_app_tailscale.md`).
-- Root services in `bin/`: power watcher (`walle-power`; it replaced `walle-ups` on 2026-11-14; the old watcher's code was deleted on 2026-11-15, last commit with it `b0fc480`), I2C bus guard, Wi-Fi watchdog, auto-deploy. The power watcher and the I2C bus guard do not restart on auto-deploy; reinstall them by hand (`bin/install_walle_power.sh`).
+## Hardware facts the code does not show
+Full architecture (subsystems, power board, GPS, BMS, remote access): `docs/architecture.md`.
+- The VESC over CAN (`can0`) is the only drive path. Byte 126 is stop; the VESC stops on its own after about 1 s without a command.
+- RC: ch3 arms (held high), ch5 is the e-stop and powers the Pi off, ch4 starts FOLLOW_ME.
+- Never make a 12 V lead with an XH 2-pin plug: it fits the 5 V outputs of the X1202 and the 5 V inputs of the shield. 12 V goes into the barrel jack (Kevin, 2026-11-15).
+- The Pi 5 RTC holds a rechargeable ML2020 charged at 3.0 V; never fit a CR2032 there.
+- Tailscale serves the drive page tailnet only, never Funnel. Keep `--accept-dns=false` and no `--accept-routes`, or auto-deploy DNS and the LAN devices can break.
+- The power watcher (`walle-power`) and the I2C bus guard do not restart on auto-deploy; reinstall them by hand (`bin/install_walle_power.sh`).
+- Kevin accepted these, so do not raise them as open checks or warnings: the X1202 charge-burst input dip under full CPU load, an occasional full charge of the Pi cells, and barrel-plug retention. Parked more than 6 weeks: remove the two cells.
 
 ## Tests
 ```bash
@@ -105,6 +85,7 @@ Use pytest, not `unittest discover` (it collects zero cases from the pytest-styl
 - Kill switch: a `.deploy_hold` file in the repo root on the Pi holds all deploys.
 
 ## Docs index — read when
+- `docs/architecture.md`: before work that spans subsystems, threads or the main loop.
 - `docs/known-issues-history.md`: before work on any subsystem with a past incident; full known-issues text, branches, the old field-test handoff.
 - `docs/status_audit_2026-11-25.md`: before you plan work; open safety gaps in priority order, decisions waiting for Kevin. `docs/status_audit_2026-11-10.md` is the history behind it.
 - `docs/subsystems-reference.md`: motor output, waypoint nav, BMS, logging detail.

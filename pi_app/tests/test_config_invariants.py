@@ -248,6 +248,25 @@ class TestDecisionsInClaudeMd(unittest.TestCase):
         # a second model (Grok), and Kevin's approval."
         self.assertFalse(config.follow_me.trail_follow_enabled)
 
+    def test_pack_low_cutoff_is_above_the_bms_trip(self):
+        # CLAUDE.md: "The pack-low motor cutoff is voltage_shutdown_threshold_v
+        # = 44.0 (the old 39.0 V was below the 40.0 V BMS trip and could
+        # never fire)."
+        self.assertEqual(config.vesc.voltage_shutdown_threshold_v, 44.0)
+        self.assertGreater(config.vesc.voltage_shutdown_threshold_v, 40.0,
+                           "a cutoff at or below the 40.0 V BMS trip can never fire")
+
+    def test_heading_hold_dterm_filter_is_not_lowered(self):
+        # CLAUDE.md: "dterm_ema_alpha is the weight of the OLD value (0.9 =
+        # about 0.2 s). Do not lower it toward 0.3: the heading-hold D term
+        # then passes gyro noise to the tracks and the RC drive twitches."
+        self.assertGreaterEqual(config.imu_steering.dterm_ema_alpha, 0.9)
+
+    def test_rc_pivot_scale_is_not_below_half(self):
+        # CLAUDE.md: "rc_map.pivot_scale (0.5) ... Below 0.5 the turn gets
+        # weaker as the sticks move apart, so it is clamped."
+        self.assertGreaterEqual(config.rc_map.pivot_scale, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
