@@ -102,7 +102,10 @@ Electrical facts:
   on the shield (D13 stands).
 - Failsafe: the HotRC manuals of related receivers give a preset position
   on signal loss, set on the transmitter. No document gives the behaviour
-  of the F-06A with the DS600 V3. Checks 6 and 7 stay open.
+  of the F-06A with the DS600 V3. Checks 6 and 7 stay open. On 2026-12-17
+  the receiver sent ch1 and ch2 at 1500 µs, ch3 at 2000 µs and ch4 and ch5
+  near 1000 µs with the transmitter off (section 9, finding 2). Do not set
+  the transmitter's throttle failsafe (finding 3).
 
 ## 5. Model X code in the sketch (board removed, code removed from the repo sketch)
 
@@ -304,8 +307,10 @@ the next flash (section 9.1).
   back with the arm switch still up. Now it needs CH3 held low for 0.2 s,
   then held high. The phone cannot go around the latch: the controller
   sends neutral while it is disarmed, and only the RC arm switch arms it.
-- Known residual (check 6): when the transmitter is switched off, the
-  receiver's failsafe sends about 1000 µs on CH3 (stand test, 2026-11-11).
+- Known residual (check 6), SUPERSEDED 2026-12-17 (section 9, finding 2:
+  radio loss no longer disarms; the text below is the 2026-11-11 result):
+  when the transmitter is switched off, the receiver's failsafe sends about
+  1000 µs on CH3 (stand test, 2026-11-11).
   To the Pi this is the same as the operator putting the arm switch OFF.
   The robot disarms, the low is held for more than 0.2 s, so the latch
   clears, and the robot arms again when the transmitter comes back with the
@@ -392,15 +397,45 @@ and an RC-stale link sets the re-arm latch (section 7).
    failsafe preset or the last frame of the transmitter as it switches off.
    A link loss with the transmitter on (out of range, or a blocked antenna)
    has no test (section 10, check 6).
+   **2026-12-17: the same test gave a different result.** Stand test,
+   wheels free, 16:45:14: Kevin switched the transmitter (HotRC DS600 V3,
+   receiver F-06A in 333 Hz mode) off while holding full stick. The
+   receiver kept sending pulses. ch1 and ch2 went to exactly 1500 µs within
+   one log line. ch3 stayed at 2000 µs to 2004 µs. ch4 and ch5 stayed near
+   1000 µs. The motors ramped to neutral in 0.33 s. The robot stayed armed
+   for 10 minutes, until the idle auto-disarm at 16:55:14. There was no
+   `RC CHn NO SIGNAL` line. **The two tests disagree.** On 2026-11-11 ch3
+   read 1004 µs within 0.05 s and the robot disarmed. What changed between
+   them is not known. Suspects: a stored failsafe on the receiver, and the
+   333 Hz mode. Until the cause is known, trust the newer test: radio loss
+   does not disarm. Consequences:
+   - In FOLLOW_ME, WAYPOINT_NAV and gate pass, a transmitter that is off,
+     out of range or flat is not noticed. The robot gets neutral on
+     ch1 and ch2, and nothing else changes.
+   - The residual of 2026-11-11 (the robot re-arms when the transmitter
+     comes back) does not apply as written: the robot never disarmed.
+   - Kevin's decision, 2026-12-17: no software workaround for the remote.
+     The remote will be replaced by phone-only control
+     (`docs/phone_link_20261217.md`). Until then keep the phone Drive page
+     open as the second stop in FOLLOW_ME, routes and gate pass.
+   - Channel 3 is a toggle button on the remote, not a two-position
+     switch.
 3. **The receiver failsafe covers one channel.** The manual (page 2) says
    that the "loss of control protection" protects "the throttle channel".
    The manual does not give the value of the other channels at a link loss.
-   With the CH1/CH2 tank mix, the throttle channel is Unknown. To set the
-   protection, hold OK while you switch the transmitter on.
+   With the CH1/CH2 tank mix, the throttle channel is Unknown.
+   **WARNING: do not use this setting.** A stored throttle that is not
+   neutral would drive the robot on a link loss, and the robot stays armed
+   (finding 2, 2026-12-17). The manual's procedure, for the record: hold OK
+   while you switch the transmitter on. OK is not labelled on the remote.
+   By the manual's "Constant speed" page it is the trigger on the underside
+   (not verified on the remote).
 4. **The transmitter switches off after 15 minutes without operation**
-   (manual page 4). It beeps 1 minute before. By finding 2, this disarms the
-   robot. Thus a FOLLOW_ME run with no stick or button input stops at
-   15 minutes.
+   (manual page 4). It beeps 1 minute before. By the first test in finding 2
+   (2026-11-11) this would disarm the robot and stop a FOLLOW_ME run at
+   15 minutes. **That is no longer true:** the test of 2026-12-17 shows that
+   a transmitter that is off does not disarm the robot. The robot keeps
+   running its mode with neutral on ch1 and ch2 and no other change.
 5. **An out-of-range pulse reads as a valid neutral.** The sketch changes
    a width outside 800 µs to 2200 µs to 1500 µs. The Pi accepts 1500 µs as
    valid, so its own "last valid value" rule never runs. A CH5 pulse above
@@ -556,7 +591,10 @@ WARNING: Do checks 6 and 7 with the robot on the stand, wheels free, and
    (an unplugged microwave oven is sufficient) for 5 s. Record ch1 to ch5.
    Do it again with the stick released. With the new firmware, `NOSIG`
    means that the receiver stops its outputs at a link loss. Values mean
-   that it sends failsafe positions: record them. Known residual: a
+   that it sends failsafe positions: record them. The transmitter-off result
+   of 2026-12-17 (section 9, finding 2) touches this check: the receiver
+   kept sending pulses with ch3 at 2000 µs, so a link loss with the
+   transmitter on needs the same look. Known residual: a
    failsafe CH3 of about 1000 µs looks to the Pi exactly like the operator
    switching off, so it clears the re-arm latch, and the robot can arm
    again when the link returns with the arm switch up (section 7).

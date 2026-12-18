@@ -1,5 +1,16 @@
 # Next session: start here
 
+Updated 2026-12-17. Open items, in this order:
+
+1. Stand test of the camera start hold with a held reverse stick and a held pivot (the release is fixed in code, not yet seen on the stand).
+2. First real video from a drive. Watch `loop_dt_ms` at the session end and `recording_video.dropped`. Also check the camera numbers while a session records, and an RTK fix outdoors with video on.
+3. Read and remove the USB capture after the first fault: decode with `/opt/oak-usb-capture/decode.py`, then run its `uninstall.sh` (`docs/oak_disconnect_root_cause.md`).
+4. Bluetooth and BLE stand session: pairing, E-STOP on each link, killing each link, the too-old counters (`docs/phone_link_20261217.md`). Nothing is installed; the work is on branches.
+5. Verify the 2 s of blind depth at the first gate at dusk (2026-12-17 17:19:34-36, usable depth 0 %, stream at 15 fps, no stale floor). Then the fence post comparison, and gate pass near midday.
+6. Follow-up: move the MCAP writer out of the control loop.
+
+Radio loss does not disarm (stand test 2026-12-17, `docs/rc_arduino_gps_wiring.md` section 9, finding 2). Keep the phone Drive page open as the second stop in FOLLOW_ME, routes and gate pass.
+
 Updated 2026-12-12: the OAK runs at USB 3 for good (`max_usb_speed = "SUPER"`, 3 ft Tripp Lite cord with ferrites; Kevin: no going back to USB 2). The USB 2 cap notes of 2026-11-06 below are history. If the RTK corrections drop, check the cord and the ferrites first. Per-satellite GSV logging is live (`gsv_logging_enabled = True`, `logs/gsv_YYYYMMDD.jsonl`; first results in `docs/rtk_float_investigation.md` 2.3h, analyzer `tools/analyze_gsv.py`). Next for RTK: the antenna high on a metal plate at the handlebars.
 
 Updated 2026-11-25: the current audit is `docs/status_audit_2026-11-25.md`. Start there. It has the open safety gaps in priority order and the list of stale statements. The older audit, `docs/status_audit_2026-11-10.md`, is history (it has the UPS battery incident of 2026-11-08). Kevin's answers on 2026-11-10: the BMS targets in `docs/battery_settings.md` are applied; VESC part A was applied on 2026-11-11 (commit `886bbb6`, `docs/battery_settings.md`); the new UPS cells stay; the east-field test plan is still wanted, but not now. This document does not have the 2026-11-08 drive review or the RTK sunset work (refer to `docs/rtk_float_investigation.md`).

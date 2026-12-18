@@ -34,6 +34,8 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 
 ### Open safety items
 - The pack-low motor cutoff is `voltage_shutdown_threshold_v = 44.0` in `config.py` and on the robot (the old 39.0 V was below the 40.0 V BMS trip and could never fire). Closed in code (`docs/status_audit_2026-11-25.md`); a real trip, the limp and the autonomous stop are not seen yet.
+- The camera start hold's release is fixed in code (`3caa823`, `fd0a120`) but not yet seen on the stand with a held reverse stick and a held pivot.
+- Reported 2026-12-17, not verified: usable depth fell to 0 % for 2 s at the first gate at dusk (17:19:34-36) while the depth stream stayed at 15 fps, so no stale floor applied and the obstacle scale stayed 1.0.
 - The IMU-stall watchdog is not verified on a real stall. The new Arduino RC sketch (CRC-8 + 6-ch 100 ms no-signal timeout) was flashed and bench-verified on 2026-12-12 and reflashed on 2026-12-15: the 12-12 version read pulses up to 50 µs short and twitched the motors (107 times a minute at rest, now 0). Keep one `micros()` per interrupt for all channels, never one handler per channel; still open on the stand: physical lead-pull / USB-pull checks (`docs/rc_arduino_gps_wiring.md` §9.1 steps 5–8).
 
 ## Do not (each has cost a drive or nearly hurt someone)
@@ -59,7 +61,7 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 - Do not capture the MANUAL heading-hold target while the robot still rotates (`manual_capture_max_yaw_rate_dps`, 2026-11-30): the robot coasts on and the hold drives it back (80 of 254 engagements that day). While a capture waits, the old target must never reach the PID: every path that ends the wait captures first (Grok db9763a5, f47f7ab9).
 - `rc_map.pivot_scale` (0.5, 2026-11-30) slows RC MANUAL turns and keeps the turn radius. Below 0.5 the turn gets weaker as the sticks move apart, so it is clamped. Phone teleop is not scaled.
 - Do not move the charger hold to the BMS percentage: it undercounts the idle drain by about 16 % and the pack walks down about 20 points a day (2026-11-16). No automatic full charge either: the robot flags, Kevin taps CHARGE FULL.
-- Accepted residual risk: with the transmitter switched off, the receiver failsafe reads like switch-off on ch3, so the robot re-arms when the transmitter comes back with the switch up.
+- Radio loss does not disarm (stand test 2026-12-17, wheels free; it contradicts the test of 2026-11-11). With the transmitter off, the receiver keeps sending pulses: ch1 and ch2 go to exactly 1500 µs, ch3 stays at 2000 µs, ch4 and ch5 stay near 1000 µs; the motors ramp to neutral in 0.33 s and the robot stays armed until the idle auto-disarm. So in FOLLOW_ME, WAYPOINT_NAV and gate pass a transmitter that is off, out of range or flat is not noticed, and the transmitter switches itself off after 15 minutes without input. Keep the phone Drive page open as the second stop in those modes. Do not use the remote's own failsafe setting (hold OK while switching on): a stored non-neutral throttle would drive the robot on a link loss while it stays armed. No software workaround; the remote will be replaced by phone-only control (Kevin, 2026-12-17). Details: `docs/rc_arduino_gps_wiring.md` section 9, finding 2.
 
 ## Incidents (details in `docs/known-issues-history.md`)
 - 2026-12-12: GPS displacement heading lock froze -102.3° (57.3° off) after a reverse and turn; COG verifier corrected 5 min later. Displacement lock now off by default.
@@ -79,9 +81,11 @@ WALL-E is a real robot that can injure a person. The safety rules below are the 
 Python control stack on a Raspberry Pi 5. Entry point `pi_app/app/main.py`: a fast control loop (about 30 Hz) plus an SSE web server on port 8080. Subsystems run in threads and share state through small dataclasses; the main loop reads the latest snapshots and publishes motor commands. Vision runs at 15 fps. All settings are in one frozen `Config` dataclass in `config.py` (repo root).
 
 - Motors: VESC over CAN (`can0`) is the only drive path. Commands are bytes 0–254, 126 = stop. The VESC stops on its own after ~1 s without a command.
-- RC: an Arduino streams the RC channels over USB. ch3 arms (held high), ch5 is the e-stop (it powers the Pi off), ch4 starts FOLLOW_ME. A stale RC link latches re-arm: ch3 must be held low for 0.2 s, then high. Every FOLLOW_ME exit latches ch4: held low 0.2 s, then a rising edge, before a restart (`3b92e4e`). Details: `docs/rc_arduino_gps_wiring.md`.
+- RC: an Arduino streams the RC channels over USB. ch3 arms (held high; a toggle button on the remote, not a two-position switch), ch5 is the e-stop (it powers the Pi off), ch4 starts FOLLOW_ME. A stale RC link latches re-arm: ch3 must be held low for 0.2 s, then high. Every FOLLOW_ME exit latches ch4: held low 0.2 s, then a rising edge, before a restart (`3b92e4e`). Details: `docs/rc_arduino_gps_wiring.md`.
 - RTK GPS: DFRobot KIT0198 rover (Quectel LC29HDA behind an I2C co-processor at 0x20; base LC29HBS on the barn roof, corrections over 915 MHz LoRa). Per-satellite GSV logging is live (`gsv_logging_enabled = True`, `pi_app/hardware/rtk_gsv.py`, `logs/gsv_YYYYMMDD.jsonl`; the register 92 check at open passed on 2026-12-11); analyze with `tools/analyze_gsv.py`. 2026-12-11: the antenna off the robot or on a metal plate held the fix 30-91 min against 4 min in its usual place, and on a plate on top it kept the fix through a 72 m drive; the mount is the main lever (`docs/rtk_float_investigation.md` 2.3h).
 - Camera: OAK-D Lite for depth corridor, YOLOv8n person/animal detection and the onboard BMI270 IMU (no magnetometer). Geometry comes from the EEPROM via `OakDepthReader.get_intrinsics()`.
+- Video: no video was recorded before 2026-12-17 (the encoder was skipped whenever hand tracking ran). Since then the encoder runs next to hand tracking (`oak_recording.video_with_gestures = True`) and the robot records whenever it is armed and moving; old sessions are pruned by size, free disk and age. Not yet seen: a real `video.mp4` from a drive, or the camera numbers while a session records.
+- `oak-usb-capture.service` (root, `/opt/oak-usb-capture`) runs on the robot since 2026-12-17 to catch the next XLink stream fault. After the first saved fault, decode it and remove the service (`docs/oak_disconnect_root_cause.md`).
 - Heading: gyro-integrated, clockwise-positive, relative to boot; GPS COG alignment can lock it to true north.
 - Follow-me: direct pursuit only; a lost target pivots in place, then stops.
 - Waypoint nav: ALIGN / DRIVE / ARRIVE; needs RTK fixed, a fresh heading and fresh vision to start.
@@ -117,6 +121,8 @@ Use pytest, not `unittest discover` (it collects zero cases from the pytest-styl
 - `docs/charger_plug.md`: before you change the charger plug, its hold, its health gates or its alerts. `docs/charger_plug_research_2026-11-16.md` has the measurements.
 - `docs/depthai_upgrade.md`: depthai 3.6.1, IMU report types, VIO.
 - `docs/auto_deploy.md`: the deploy script.
+- `docs/oak_disconnect_root_cause.md`: before work on camera faults and disconnects.
+- `docs/phone_link_20261217.md`: before work on phone control: the Wi-Fi failures of 2026-12-17, the phone E-STOP test, and the phone-only branches.
 - `docs/phone_app_tailscale.md`: the phone app (drive page over Tailscale HTTPS), its settings and how to undo it.
 - `docs/logging_troubleshooting.md`: log line formats.
 - `docs/wheel_speed_scale_2026-11-10.md`: `wheel_ground_scale` 0.815; do not change one speed constant alone.
