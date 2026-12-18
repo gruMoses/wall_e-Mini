@@ -149,7 +149,7 @@ Undo: set `WALL_E_SPP_RELAY_ENABLED=0` on the unit and restart `wall-e-spp`; the
 
 ### 6.1 Why a second Bluetooth transport
 
-SPP (RFCOMM) is a reliable byte stream like TCP. When the radio degrades, frames queue and arrive late in a clump; the hub drops them by age, so the link simply stops driving, and Android can take many seconds to declare a dead RFCOMM link. A deadman stream wants datagrams: lose a frame, take the next one. BLE gives that: the phone writes WITHOUT response (no retransmission queue at the GATT layer), the robot notifies. BLE is added beside SPP on the same hub; SPP is unchanged. One stand session compares both (6.9).
+SPP (RFCOMM) is a reliable byte stream like TCP. When the radio degrades, frames queue and arrive late in a clump; the hub drops them by age, so the link simply stops driving, and Android can take many seconds to declare a dead RFCOMM link. A deadman stream wants datagrams: lose a frame, take the next one. BLE gives that: the phone writes WITHOUT response (no retransmission queue at the GATT layer) and reads the newest status (a read returns the newest, never a backlog). BLE is added beside SPP on the same hub; SPP is unchanged. One stand session compares both (6.9).
 
 ### 6.2 Research facts (2026-12-17)
 
@@ -190,68 +190,94 @@ Radio sharing:
 - A registration failure logs and exits; systemd tries again after 15 s. If bluetoothd restarts, the service exits and registers again. If the advertisement is refused, the GATT service stays and the advertisement is retried every 60 s.
 - It never disconnects a device, never scans, pairs, or touches adapter settings. The BMS link is not touched. It does not call `Device1.Disconnect` even for an outsider, because a dual-mode phone's BLE and SPP links can share one device object and that call would drop the SPP link too.
 
-### 6.4 GATT service
+### 6.4 Threat model (round-3 review, 2026-12-17)
+
+In plain words:
+
+- Anyone within radio range can connect to the robot's BLE service; the pairing agent accepts everyone, so pairing proves nothing. They can also listen to the air and, with special radio tools, try to inject packets into someone else's connection.
+- What must never happen: an outsider drives, arms, clears an E-STOP, keeps the robot alive after the phone has gone, or switches the phone's BLE link off for good.
+- The drive token is the only secret. It never crosses the air.
+
+The first BLE build (commit `917b3d5`) failed this. BlueZ sends a notification to every subscribed central, so an attacker could read the phone's tag, start his own handshake with that tag, let the phone answer the attacker's nonce on the air, replay that answer and become the phone's driver. He could also make the robot broadcast an "unauthorized" error with the phone's tag, which switched the page's BLE off. And two attacker connections re-sending LINK could keep the phone refused for ever.
+
+What stops it now:
+
+1. No notifications. The phone READS its mailbox from TX. BlueZ 5.66 passes the reading central (`device`) to `ReadValue`, so a HELLO, an error or a status meant for one central is never sent to another. AcquireNotify was checked and does not help: in BlueZ 5.66 the AcquireNotify socket also ends in `send_notification_to_devices`, which sends to every central (`src/gatt-database.c`, https://raw.githubusercontent.com/bluez/bluez/5.66/src/gatt-database.c). Reads allow several connected centrals, so no "one central at a time" rule is needed, and nothing ever disconnects a device. The BMS is a different connection (the robot is the central there) and is not touched.
+2. Both sides bring a nonce. The phone sends a 16-byte nonce in LINK; the robot sends its own in HELLO. The answer is HMAC-SHA256(token, "walle-ble-v2|auth|Nr|Np|pid"), and the session key is K = HMAC-SHA256(token, "walle-ble-v2|key|Nr|Np|pid").
+3. Every frame carries a 6-byte MAC, HMAC(K, "F" + frame). The relay checks it in constant time and drops and counts a bad one. Within a session the rising sequence number stops a replay; a new session has a new K, so a frame recorded in another session fails. Every status carries HMAC(K, "S" + status), and AUTH_OK carries HMAC(K, "A" + 0x82): the page acts only on what verifies. A forged status cannot fake an E-STOP or disarm acknowledgement or a fresh status counter.
+4. The page answers ONE HELLO, only while it is in its own handshake on the connection it opened, and never after AUTH_OK. An error outside its handshake is ignored; an error inside it means "retry later" with backoff. Nothing the robot or an attacker sends can change the saved CONNECT choice: only the button does (`bleHandshake`).
+5. Slots: the age that protects a young connection counts from the BLE connection, not from its LINK; one LINK per connection (a second one is refused, closes that session and starts a 5 s cool-down); an address whose handshake failed or timed out, or that disconnected before authenticating, gets no unauthenticated slot for 5 s (`COOLDOWN_S`). Same cool-down on the serial relay.
+6. Link encryption is on by default (`encrypt-write` on RX, `encrypt-read` on TX; `WALL_E_BLE_REQUIRE_ENCRYPTION=0` turns it off for a bench test only).
+
+What encryption gives here: the robot's agent is NoInputNoOutput, so pairing is "Just Works". With LE Secure Connections (the controller has `secure-conn` on; Pixel phones support it) Just Works protects against listening and against injection by someone who did not take part in the pairing. It does NOT authenticate: anyone can pair, and a man in the middle during the first pairing is not detected. The authenticated flag variants need a pairing with a passkey or numeric comparison, which this agent cannot do, so they are not used. The MACs in item 3 are the real gate; encryption keeps the statuses and the frames from being read on the air. The first CONNECT BLE shows Android's pairing prompt once.
+
+What an attacker in radio range can still do:
+
+- Jam the radio, or keep connecting and disconnecting with a new random address each time so the handshake slots stay busy: the BLE link then does not work. The phone's other links and the deadman are unaffected (neutral in 500 ms, disarm at 5 s). This is the same as jamming and cannot be prevented by protocol.
+- Read the compact statuses when encryption is off (armed, E-STOP, battery). He cannot act on them.
+- Relay the phone's own encrypted traffic with delay: frames older than the age bound are not executed.
+
+### 6.5 GATT service
 
 - Service `5a1e0001-77a1-4c3e-9d1f-6b2f0e7a1c55`, advertised with the local name `walle`.
-- RX `5a1e0002-...`: flags `write`, `write-without-response` (plus `encrypt-write` when `WALL_E_BLE_REQUIRE_ENCRYPTION=1`). The phone writes frames here.
-- TX `5a1e0003-...`: flag `notify`. The robot sends the nonce, the handshake answer and the statuses here.
-- BlueZ sends a notification to every central that subscribed, so every notification carries the 16-bit tag the phone chose in its LINK packet; the page ignores the others. An outsider who subscribes can read the compact statuses of the phone (armed, E-STOP, battery). Accepted: it shows nothing that the robot itself does not show, and it cannot act.
-- Pairing is not needed and not relied on. Encryption is off by default: with it on, Android shows a "Just Works" pairing prompt on first connect (the robot's agent accepts everyone, so it authenticates nothing); it does protect against reading and injecting frames on the air. Without encryption, a skilled attacker with radio tools could in principle inject frames into a running, authenticated BLE connection (the handshake protects only its start). The SPP link is encrypted by its pairing. Recommendation after the first stand test: turn `WALL_E_BLE_REQUIRE_ENCRYPTION=1` on.
+- RX `5a1e0002-...`: flags `write`, `write-without-response`, `encrypt-write`. The phone writes LINK, AUTH (with response) and command frames (without response).
+- TX `5a1e0003-...`: flags `read`, `encrypt-read`. Each central reads its own mailbox: nothing, HELLO, ERROR, AUTH_OK, then the newest status.
+- The page reads every 100 ms during the handshake and every 200 ms after (`READ_UP_MS`), between frame writes: Chrome on Android runs one GATT operation at a time, so the page runs one queue: the newest frame of each kind, or a read when one is due.
+- A status counts for the link only when its MAC verifies, its status counter is new (the same status read twice does not count: a stuck relay cannot look alive) and its `rx_seq` (the newest frame the robot received on this link) is within 50 of what the page sent (`bleStatusFresh`): a link that only delivers downwards does not count either.
 
-### 6.5 Handshake
+### 6.5a Handshake (version 2)
 
-Same rule as serial, run by the same code on the wall-e side (`BtLinkConnection`, now with `link="ble"`):
+1. The page connects, then writes LINK `[0x10, 2, Np (16)]` with response.
+2. The relay opens one connection to the wall-e listener: `{"ev":"open","addr":...,"link":"ble"}`, `{"type":"link","v":2,"pn":Np}`.
+3. wall-e answers `hello` with Nr; the central's mailbox becomes HELLO `[0x81, Nr]`.
+4. The page writes AUTH in three parts with response: pid (8 bytes) + the 32-byte answer.
+5. wall-e checks it (constant time); on success it hands the relay K (on the local Unix socket only; K never goes on the air) and the mailbox becomes AUTH_OK `[0x82, MAC]`. On failure the mailbox becomes ERROR and the session closes.
 
-1. The page connects, subscribes to TX, then writes LINK `[0x10, 1, tag lo, tag hi]`.
-2. The bridge opens one connection to the wall-e listener and sends `{"ev":"open","addr":...,"link":"ble"}` and `{"type":"link","v":1}`.
-3. wall-e answers `hello` with a 16-byte nonce; the bridge notifies HELLO `[0x81, tag, nonce]`.
-4. The page writes AUTH in three parts: pid (8 bytes) + HMAC-SHA256(token, "walle-bt-v1|nonce|pid") (32 bytes), 18 bytes per part `[0x11, part, ...]`. The bridge reassembles them in order and sends the JSON `auth` line.
-5. wall-e checks it (constant time) and answers `auth_ok` or `error`; the bridge notifies AUTH_OK or ERROR and closes on an error.
+Before AUTH_OK the relay forwards nothing but the handshake; wall-e ignores everything else too, the E-STOP included (as on serial). No answer in 3 s: wall-e closes; an unauthenticated session lives at most 5 s.
 
-Before `auth_ok` the bridge forwards nothing but the handshake, and the wall-e side ignores everything else too, E-STOP included (as on serial). No answer in 3 s: wall-e closes; the bridge drops a session still unauthenticated after 5 s.
+Handshake writes are WITH response: they happen once, must arrive whole and in order, and a failure must show at once. Frames are WITHOUT response: a lost one is replaced by the next.
 
-The handshake packets are written WITH response. Reason: they happen once per connection, are not time-critical, and must arrive complete and in order; a write with response fails visibly in the page (and is retried by a reconnect), while a dropped write without response would only show as a 4 s handshake timeout. Command frames are written WITHOUT response: a lost one is replaced by the next.
+### 6.6 Packet format (every packet 20 bytes or less: works at ATT MTU 23)
 
-Slots: the SPP relay's `ConnTable` with the same numbers, keyed by the BlueZ device path: at most 3 sessions, at most 2 unauthenticated, an unauthenticated one lives 5 s, a session younger than 1 s is never evicted (6.8 has the second review). A refused LINK gets ERROR `busy`; the page retries with its backoff. A new LINK from the same central replaces its old session.
+Little endian. Python: `pi_app/io/ble_link_proto.py`; page: the PURE block of `teleop.py`; tested against each other under node, the MACs included.
 
-### 6.6 Frame format (every packet 20 bytes or less: works at ATT MTU 23)
-
-Little endian. Python: `pi_app/io/ble_link_proto.py`; page: `bleEncodeFrame` / `bleDecodeNotify` in the PURE block of `teleop.py`; both tested against each other.
-
-Phone to robot, command frame, 17 bytes, write without response:
+Command frame, 19 bytes:
 
 | bytes | field | meaning |
 |---|---|---|
 | 0 | kind | 1 hb, 2 drive, 3 arm, 4 disarm, 5 estop, 6 clear_estop, 7 speed |
 | 1 | flags | bit 0 rc_in_hand (arm), bit 1 sc/sh present |
 | 2-5 | seq | uint32, the page's one sequence counter |
-| 6-9 | t | uint32, phone monotonic ms, floored (diagnosis only) |
-| 10-11 | sc | uint16, newest status counter the phone holds |
-| 12 | sh | uint8, how long it held it, 4 ms steps, floored; 255 = 1020 ms or more = OLD |
-| 13-14 | a | int16: drive left x 10000; arm hold_ms (uint16); speed index (0 slow, 1 normal, 2 fast) |
-| 15-16 | b | int16: drive right x 10000 |
+| 6-7 | sc | uint16, newest status counter the phone holds |
+| 8 | sh | uint8, how long it held it, 4 ms steps, floored; 255 = 1020 ms or more = OLD |
+| 9-10 | a | int16: drive left x 10000; arm hold_ms (uint16); speed index |
+| 11-12 | b | int16: drive right x 10000 |
+| 13-18 | mac | HMAC-SHA256(K, "F" + bytes 0-12), first 6 bytes |
 
-The E-STOP and the disarm are their own kind byte, so one packet tells them from a drive frame. A neutral is exactly 0 in both tracks. The bridge adds the session's `pid` and passes the frame as the same JSON the other links carry; `normalize_frame` in the hub checks every field.
+Budget: 13 bytes of fields + 6 of MAC = 19 of 20. The phone time `t` (4 bytes, diagnosis only) was dropped to make room; BLE frames reach the hub without `t`, which only the gap log uses. The E-STOP and the disarm have their own kind byte. A 6-byte (48-bit) MAC: a forger has one guess per frame, about 25 a second; 2^47 guesses take 180,000 years.
 
-Robot to phone, notifications on TX:
+Mailbox (TX reads):
 
 | packet | bytes |
 |---|---|
-| HELLO | 0x81, tag u16, nonce 16 bytes (19) |
-| AUTH_OK | 0x82, tag u16 (3) |
-| ERROR | 0x83, tag u16, code: 1 unauthorized, 2 bt_needs_token, 3 busy (4) |
-| STATUS | 0x84, tag u16, flags (armed, estop_latched, estop_clear_gated, link_hold, has_driver, is_driver, rc present, sc present), rc bits + speed index, tripped reason code, heartbeat age ms u16, echo_ts ms u32, battery cV u16, deadman ms u16, speed cap %, sc u16 (19) |
+| empty | 0 |
+| HELLO | 0x81, Nr (16) = 17 |
+| ERROR | 0x83, code (1 unauthorized, 2 bt_needs_token, 3 busy) = 2 |
+| AUTH_OK | 0x82, HMAC(K, "A" + 0x82)[:6] = 7 |
+| STATUS | 0x84, flags (armed, estop_latched, estop_clear_gated, link_hold, has_driver, is_driver, rc present, sc present), rc bits + speed index, tripped reason, heartbeat age ms u16, battery cV u16, sc u16, rx_seq u16, HMAC(K, "S" + bytes 0-11)[:6] = 18 |
 
-The compact status carries what the page acts on (E-STOP and disarm acknowledgements, arm state, link hold, speed acknowledgement, the status counter, the battery). The page merges it over the last full status, so camera and link details shown in the panel come from Wi-Fi when Wi-Fi is up. The status rate is the same 5 Hz pump as serial.
+The compact status carries what the page acts on; the page merges it over the last full status. The RTT echo, the speed cap and the deadman number come only over Wi-Fi.
 
-Larger MTU: not needed and not negotiated by this code. BlueZ answers the phone's MTU request with up to 517 (`ExchangeMTU` default); the frames do not depend on it.
+### 6.6a The relay never blocks
+
+- Lines to wall-e go through a bounded queue (64) and a writer thread with a 0.5 s send timeout; connecting has a 0.5 s timeout. A wall-e that stops reading closes the session; the GLib loop (every write and read of every central) never waits on wall-e. The page notices no fresh status within 3 s, reconnects with backoff, and a new LINK opens a new upstream connection, so a restarted wall-e is picked up.
 
 ### 6.7 Page
 
 - MORE panel, the Bluetooth card now has two sections: BLUETOOTH SERIAL (unchanged) and BLUETOOTH LE with its own CONNECT BLE button, badge and counters (frames sent, write errors). The choice is kept in the page's storage.
 - Header indicator: `linkView` takes the BLE status time as a fifth argument and names every link that delivered a status within 1 s: WIFI, BT, BLE, joined with `+`, or LINK DOWN (same rule, same 2 s grace).
-- Sending: `send()` hands every message to BLE too. The same `btQueuePush` queue: one write in flight, the newest frame of each kind wins, a neutral, a disarm and an E-STOP always go out. The E-STOP and disarm repeat (every 100 ms until a status from any link shows it) therefore covers BLE, and a BLE status acknowledges them.
-- Reconnect within the page: on `gattserverdisconnected`, a refused or failed connect, a handshake with no answer in 4 s, or an authenticated link with no status for 3 s, the page drops the link and calls `device.gatt.connect()` again after 0.5, 1, 2, 4, then 5 s (`bleBackoffMs`). Not while the page is hidden. After a reload: `getDevices()` if Chrome has it, else the card asks for a tap.
+- Sending: `send()` hands every message to BLE too. The same `btQueuePush` queue: one GATT operation in flight, the newest frame of each kind wins, a neutral, a disarm and an E-STOP always go out. Each frame gets its MAC just before it is written. The E-STOP and disarm repeat (every 100 ms until a status from any link shows it) covers BLE, and a verified BLE status acknowledges them.
+- Reconnect within the page: on `gattserverdisconnected`, a refused or failed connect, a robot error during its handshake, a handshake with no answer in 4 s, or an authenticated link with no fresh verified status for 3 s, the page disconnects and calls `device.gatt.connect()` again after 0.5, 1, 2, 4, then 5 s (`bleBackoffMs`); each try is a new BLE connection. Not while the page is hidden. After a reload: `getDevices()` if Chrome has it, else the card asks for a tap. None of this changes the saved CONNECT choice.
 
 ### 6.8 Connection parameters
 
@@ -273,7 +299,7 @@ Install (nothing new from apt or pip):
 Stand test, robot on the stand, wheels off the ground, Kevin starts each step. Run every step once with serial only (stop `wall-e-ble`), once with BLE only (DISCONNECT BLUETOOTH serial), the same measurements each time, on 5 GHz and on 2.4 GHz Wi-Fi.
 
 0. Gate: the phone's CONNECT BLE chooser lists "walle" while the BMS is connected (journal: BMS polls). If not: the controller cannot advertise with the BMS link up; stop.
-1. Connect: CONNECT BLE, the card goes HANDSHAKE then UP, the header shows WIFI+BLE. Reload the page: note whether it reconnects without a tap. Same in the installed app.
+1. Connect: CONNECT BLE; Android shows its pairing prompt once (encryption, 6.4); the card goes HANDSHAKE then UP, the header shows WIFI+BLE. Note the status read rate the card's counters imply and the round trip of a read (it adds to the age bound). Reload the page: note whether it reconnects without a tap. Same in the installed app.
 2. E-STOP over BLE alone (Wi-Fi off on the phone, serial off): latch and the journal line `E-STOP pressed: latched (link ble`. Disarm over BLE alone.
 3. Frames too old and gaps: 5 minutes of driving on the stand with Wi-Fi off; from the journal summaries per link: too old, late, max gap, gaps over 500 ms; and the card's write errors.
 4. Range on foot, phone Wi-Fi off: walk away; note where the card goes STALLED and where the deadman trips; compare with serial at the same spot.
@@ -282,3 +308,4 @@ Stand test, robot on the stand, wheels off the ground, Kevin starts each step. R
 7. Lock the phone for 2 minutes on the page, wake it (no reload), arm.
 8. While a laptop opens GATT connections to "walle" in a loop (and, separately, RFCOMM connections), connect the phone over BLE: it must get through within a few retries.
 9. A second phone with the page but a wrong token: refused, journal line, the first phone unaffected.
+10. A second central connected and reading TX while the phone drives (for example nRF Connect on another phone): it reads nothing but its own handshake mailbox; the phone's card shows no bad status MACs.

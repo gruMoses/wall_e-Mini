@@ -54,6 +54,8 @@ import time
 from collections import OrderedDict
 from typing import Callable, Dict, List, Optional, Tuple
 
+from pi_app.io import ble_link_proto as _ble
+
 logger = logging.getLogger(__name__)
 
 LINK_WIFI = "wifi"
@@ -71,6 +73,7 @@ _MAX_PHONES = 8
 
 _PID_RE = re.compile(r"^[0-9a-f]{8,32}$")
 _MAC_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_NONCE_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _MAX_SEQ = 2 ** 53  # JavaScript's exact integer range
 
 # Age filter (2026-12-17 review; round-trip bound since the second review).
@@ -596,6 +599,7 @@ class BtLinkConnection:
         self._nonce = nonce_fn()
         self._started = now_fn()
         self.pid: Optional[str] = None
+        self._pn: Optional[str] = None   # BLE phone nonce (hex)
         self.closed = False
 
     @property
@@ -637,19 +641,35 @@ class BtLinkConnection:
         mtype = msg.get("type")
         if not self.authed:
             if mtype == "link":
-                return []   # the phone's opening line
+                # BLE (version 2, round-3 review): the phone contributes its
+                # own nonce, so the answer and the session key depend on both.
+                pn = msg.get("pn")
+                if self.link == LINK_BLE and self._pn is None and isinstance(pn, str) \
+                        and _NONCE_RE.match(pn):
+                    self._pn = pn.lower()
+                return []
             if mtype != "auth":
                 return []   # nothing counts before the handshake
             pid = msg.get("pid")
             mac = msg.get("mac")
+            if self.link == LINK_BLE:
+                expect = (_ble.ble_auth_mac(self._token, self._nonce, self._pn, pid)
+                          if self._pn is not None and valid_pid(pid) else None)
+            else:
+                expect = bt_auth_mac(self._token, self._nonce, pid) if valid_pid(pid) else None
             # Shape first: compare_digest raises on a non-ASCII str.
-            if (valid_pid(pid) and isinstance(mac, str) and _MAC_RE.match(mac)
-                    and hmac.compare_digest(
-                        mac.lower(), bt_auth_mac(self._token, self._nonce, pid))):
+            if (expect is not None and isinstance(mac, str) and _MAC_RE.match(mac)
+                    and hmac.compare_digest(mac.lower(), expect)):
                 self.pid = pid
                 self._hub.open_link(pid, self.link, self.conn_id,
                                     detail="from " + self.peer_addr)
-                return [json.dumps({"type": "auth_ok", "pid": pid})]
+                ok = {"type": "auth_ok", "pid": pid}
+                if self.link == LINK_BLE:
+                    # The per-session frame key, for the BLE relay only (a
+                    # root process on this machine); it never goes on air.
+                    ok["key"] = _ble.session_key(self._token, self._nonce,
+                                                 self._pn, pid).hex()
+                return [json.dumps(ok)]
             logger.warning("phone %s link from %s: bad auth, closed",
                            self.link, self.peer_addr)
             self.closed = True

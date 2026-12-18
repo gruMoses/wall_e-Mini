@@ -1,14 +1,19 @@
-"""BLE phone link (2026-12-17): frames, the GATT bridge, the third link.
+"""BLE phone link, version 2 (2026-12-17, round-3 review).
 
-Design: docs/phone_bluetooth_link_design.md section 6. Nothing here needs a
-Bluetooth adapter: the bridge (pi_app/cli/ble_server.py) is driven with
-bytes, and its upstream is a socketpair served by the real wall-e listener
-code (phone_link.BtLinkListener._serve) feeding a real PhoneLinkHub.
+Design and threat model: docs/phone_bluetooth_link_design.md section 6.
+Nothing here needs a Bluetooth adapter. The transport is modelled as it is:
+several centrals on one GATT server; each central's READ returns only its
+own mailbox (BlueZ passes the reading device to ReadValue); every write the
+phone makes can be sniffed by an attacker when link encryption is off (the
+tests assume it is off, the worst case). The bridge's upstream is a
+socketpair served by the real wall-e listener code
+(phone_link.BtLinkListener._serve) feeding a real PhoneLinkHub.
 """
 
 from __future__ import annotations
 
 import json
+import secrets
 import shutil
 import socket
 import subprocess
@@ -22,35 +27,32 @@ from pi_app.cli import spp_server as spp
 from pi_app.control.mapping import CENTER_OUTPUT_VALUE
 from pi_app.io import ble_link_proto as P
 from pi_app.web import phone_link as pl
-from pi_app.web.teleop import (
-    DEADMAN_TIMEOUT_S, TeleopSession, _DRIVE_HTML,
-)
+from pi_app.web.teleop import DEADMAN_TIMEOUT_S, TeleopSession, _DRIVE_HTML
 
 NEUTRAL = (CENTER_OUTPUT_VALUE, CENTER_OUTPUT_VALUE)
 PID = "0123456789abcdef"
 TOKEN = "test-token-not-real"
 NODE = shutil.which("node")
+KEY = bytes(range(32))
 
 
-# -- 1. frame encoding --------------------------------------------------------
+# -- 1. packets -----------------------------------------------------------------
 
 FRAMES = [
-    {"type": "hb", "seq": 1, "t": 1234.7, "sc": 77, "sh": 13},
-    {"type": "drive", "seq": 2, "t": 1300.0, "sc": 65535, "sh": 1019,
-     "left": 0.25, "right": -1.0},
-    {"type": "drive", "seq": 3, "t": 0.0, "sc": 0, "sh": 0, "left": 0.0, "right": 0.0},
-    {"type": "arm", "seq": 4, "t": 9.9, "sc": 5, "sh": 40, "hold_ms": 600, "rc_in_hand": True},
-    {"type": "arm", "seq": 5, "t": 9.9, "sc": 5, "sh": 40, "hold_ms": 50000},
-    {"type": "disarm", "seq": 6, "t": 10.0, "sc": 5, "sh": 44},
-    {"type": "estop", "seq": 4294967295, "t": 4294967295.0},
-    {"type": "clear_estop", "seq": 8, "t": 11.0, "sc": 9, "sh": 8},
-    {"type": "speed", "seq": 9, "t": 12.0, "sc": 9, "sh": 8, "level": "fast"},
+    {"type": "hb", "seq": 1, "sc": 77, "sh": 13},
+    {"type": "drive", "seq": 2, "sc": 65535, "sh": 1019, "left": 0.25, "right": -1.0},
+    {"type": "drive", "seq": 3, "sc": 0, "sh": 0, "left": 0.0, "right": 0.0},
+    {"type": "arm", "seq": 4, "sc": 5, "sh": 40, "hold_ms": 600, "rc_in_hand": True},
+    {"type": "arm", "seq": 5, "sc": 5, "sh": 40, "hold_ms": 50000},
+    {"type": "disarm", "seq": 6, "sc": 5, "sh": 44},
+    {"type": "estop", "seq": 4294967295},
+    {"type": "clear_estop", "seq": 8, "sc": 9, "sh": 8},
+    {"type": "speed", "seq": 9, "sc": 9, "sh": 8, "level": "fast"},
 ]
 
 
 def _expect(m):
-    """What decode_frame should give back for an encoded ``m``."""
-    out = {"type": m["type"], "seq": m["seq"], "t": float(int(m["t"]))}
+    out = {"type": m["type"], "seq": m["seq"]}
     if "sc" in m:
         out["sc"] = m["sc"]
         b = min(255, m["sh"] // 4)
@@ -66,64 +68,77 @@ def _expect(m):
 
 
 @pytest.mark.parametrize("m", FRAMES)
-def test_frame_round_trip_and_fits_the_smallest_mtu(m):
-    data = P.encode_frame(m)
-    assert len(data) <= P.MAX_PACKET == 23 - 3
-    assert P.decode_frame(data) == _expect(m)
+def test_frame_round_trip_with_mac_fits_20_bytes(m):
+    data = P.encode_frame(m, KEY)
+    assert len(data) == P.FRAME_LEN == 19 <= P.MAX_PACKET
+    assert P.decode_frame(data, KEY) == _expect(m)
 
 
-def test_estop_and_disarm_are_told_apart_from_a_drive_in_one_packet():
-    kinds = {P.decode_frame(P.encode_frame(m))["type"] for m in FRAMES}
-    assert {"estop", "disarm", "drive", "hb"} <= kinds
-    assert P.encode_frame(FRAMES[6])[0] == 5 and P.encode_frame(FRAMES[5])[0] == 4
+def test_frame_mac_is_checked():
+    data = bytearray(P.encode_frame(FRAMES[1], KEY))
+    with pytest.raises(P.FrameError, match="mac"):
+        P.decode_frame(bytes(data), bytes(32))          # another key
+    data[3] ^= 1                                       # one bit of seq
+    with pytest.raises(P.FrameError, match="mac"):
+        P.decode_frame(bytes(data), KEY)
+
+
+def test_estop_and_disarm_are_their_own_kind():
+    assert P.encode_frame(FRAMES[6], KEY)[0] == 5 and P.encode_frame(FRAMES[5], KEY)[0] == 4
 
 
 def test_a_saturated_hold_reads_as_too_long():
     m = dict(FRAMES[0], sh=5000)
-    assert P.decode_frame(P.encode_frame(m))["sh"] > pl.STATUS_HOLD_MAX_MS
+    assert P.decode_frame(P.encode_frame(m, KEY), KEY)["sh"] > pl.STATUS_HOLD_MAX_MS
 
 
-@pytest.mark.parametrize("bad", [b"", b"\x01" * 16, b"\x01" * 18, b"\x09" + b"\x00" * 16])
-def test_bad_frames_raise_frame_error(bad):
+def test_mailbox_packets_fit_and_round_trip():
+    st = {"armed": True, "link_hold": True, "is_driver": True, "rc_state": [True, False],
+          "speed_level": "normal", "tripped_reason": "deadman", "heartbeat_age_ms": 123,
+          "battery_v": 48.27, "sc": 4242, "links": {"x": 1}, "echo_ts": 5.0}
+    pk = [P.encode_hello("ab" * 16), P.encode_auth_ok(KEY), P.encode_error("busy"),
+          P.encode_status(st, KEY, 777)]
+    assert [len(p) for p in pk] == [17, 7, 2, 18]
+    d = P.decode_read(pk[3], KEY)
+    assert d["mac_ok"] and d["armed"] and d["link_hold"] and not d["estop_latched"]
+    assert d["sc"] == 4242 and d["rx_seq"] == 777 and d["battery_v"] == 48.27
+    assert d["tripped_reason"] == "deadman" and d["rc_state"] == [True, False]
+    assert P.decode_read(pk[3], bytes(32))["mac_ok"] is False
+    assert P.decode_read(pk[1], KEY)["mac_ok"] and not P.decode_read(pk[1], bytes(32))["mac_ok"]
+    assert P.decode_read(b"") == {"type": "empty"}
+
+
+def test_link_and_auth_parts():
+    np = bytes(range(16))
+    assert P.parse_link(P.encode_link(np)) == np.hex()
+    assert len(P.encode_link(np)) == 18
     with pytest.raises(P.FrameError):
-        P.decode_frame(bad)
-
-
-def test_notifications_fit_the_smallest_mtu_and_round_trip():
-    st = {"armed": True, "estop_latched": False, "estop_clear_gated": True,
-          "link_hold": True, "has_driver": True, "is_driver": True,
-          "rc_state": [True, False], "speed_level": "normal", "speed_cap": 0.6,
-          "tripped_reason": "deadman", "heartbeat_age_ms": 123, "echo_ts": 98765.4,
-          "battery_v": 48.27, "deadman_ms": 500, "sc": 4242, "links": {"x": 1}}
-    pk = [P.encode_hello(0xBEEF, "ab" * 16), P.encode_auth_ok(0xBEEF),
-          P.encode_error(0xBEEF, "busy"), P.encode_status(0xBEEF, st)]
-    assert all(len(p) <= P.MAX_PACKET for p in pk)
-    d = P.decode_notify(pk[3])
-    assert d["armed"] and d["link_hold"] and d["is_driver"] and not d["estop_latched"]
-    assert d["rc_state"] == [True, False] and d["speed_level"] == "normal"
-    assert d["tripped_reason"] == "deadman" and d["heartbeat_age_ms"] == 123
-    assert d["echo_ts"] == 98765 and d["battery_v"] == 48.27 and d["sc"] == 4242
-    assert d["speed_cap"] == 0.6 and d["deadman_ms"] == 500 and d["tag"] == 0xBEEF
-    assert P.decode_notify(pk[0]) == {"type": "hello", "tag": 0xBEEF, "nonce": "ab" * 16}
-    assert P.decode_notify(pk[2])["error"] == "busy"
-    empty = P.decode_notify(P.encode_status(1, {}))
-    assert empty["sc"] is None and empty["battery_v"] is None and empty["rc_state"] is None
-
-
-def test_auth_parts_reassemble_in_order_only():
-    mac = pl.bt_auth_mac(TOKEN, "cd" * 16, PID)
+        P.parse_link(bytes([0x10, 1]) + np)             # version 1 refused
+    mac = P.ble_auth_mac(TOKEN, "cd" * 16, "ef" * 16, PID)
     parts = P.auth_parts(PID, mac)
-    assert len(parts) == 3 and all(len(p) <= P.MAX_PACKET for p in parts)
+    assert len(parts) == 3 and all(len(x) <= 20 for x in parts)
     a = P.AuthAssembler()
-    assert a.feed(parts[0]) is None and a.feed(parts[1]) is None
-    assert a.feed(parts[2]) == (PID, mac)
-    a = P.AuthAssembler()
-    assert a.feed(parts[1]) is None          # out of order: ignored
-    assert a.feed(parts[0]) is None and a.feed(parts[2]) is None   # gap: restart
-    assert [a.feed(p) for p in parts][-1] == (PID, mac)
+    assert [a.feed(x) for x in parts][-1] == (PID, mac)
 
 
-# -- 1b. the page's JavaScript twin -----------------------------------------
+def test_keys_depend_on_both_nonces():
+    k = P.session_key(TOKEN, "aa" * 16, "bb" * 16, PID)
+    assert k != P.session_key(TOKEN, "aa" * 16, "cc" * 16, PID)
+    assert k != P.session_key(TOKEN, "dd" * 16, "bb" * 16, PID)
+    assert P.ble_auth_mac(TOKEN, "aa" * 16, "bb" * 16, PID) != k.hex()
+
+
+def test_encryption_is_on_by_default(monkeypatch):
+    monkeypatch.delenv(B.BLE_ENCRYPT_ENV, raising=False)
+    assert B.encryption_required()
+    rx, tx = B.rx_tx_flags(True)
+    assert "encrypt-write" in rx and "encrypt-read" in tx
+    assert "notify" not in tx                    # no notifications at all
+    monkeypatch.setenv(B.BLE_ENCRYPT_ENV, "0")
+    assert not B.encryption_required()
+
+
+# -- 1b. the page's JavaScript twin -----------------------------------------------
 
 def _pure_src() -> str:
     a = _DRIVE_HTML.index("/* PURE:begin")
@@ -132,8 +147,8 @@ def _pure_src() -> str:
 
 
 def run_js(body: str):
-    src = _pure_src() + "\nconst __r = (function(){" + body + "})();\n" \
-        "process.stdout.write(JSON.stringify(__r));\n"
+    src = _pure_src() + "\n(async function(){" + body + "})().then(function(r){" \
+        "process.stdout.write(JSON.stringify(r));});\n"
     out = subprocess.run([NODE, "-e", src], capture_output=True, text=True, timeout=20)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
@@ -143,56 +158,98 @@ needs_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
 
 
 @needs_node
-def test_js_frames_decode_in_python():
-    got = run_js("return %s.map(bleEncodeFrame);" % json.dumps(FRAMES))
+def test_js_frames_with_mac_decode_in_python():
+    got = run_js("var key = %s; var out = [];"
+                 "for (const o of %s) { const b = bleEncodeBody(o);"
+                 " out.push(b.concat(await bleMac6(key, 'F', b))); } return out;"
+                 % (json.dumps(list(KEY)), json.dumps(FRAMES)))
     for m, arr in zip(FRAMES, got):
-        assert bytes(arr) == P.encode_frame(m), m
-        assert P.decode_frame(bytes(arr)) == _expect(m)
+        assert bytes(arr) == P.encode_frame(m, KEY), m
+        assert P.decode_frame(bytes(arr), KEY) == _expect(m)
 
 
 @needs_node
-def test_js_frame_without_a_counter_and_unencodable_frames():
-    r = run_js("return [bleEncodeFrame({type:'hb', seq:3, t:5}),"
-               " bleEncodeFrame({type:'fly', seq:3}), bleEncodeFrame({type:'hb'}),"
-               " bleEncodeFrame({type:'hb', seq: 4294967296})];")
-    d = P.decode_frame(bytes(r[0]))
-    assert "sc" not in d and "sh" not in d
-    assert r[1:] == [None, None, None]
+def test_js_keys_and_auth_match_python():
+    r = run_js("return await bleKeys(%s, %s, %s, %s);"
+               % tuple(json.dumps(x) for x in (TOKEN, "aa" * 16, "bb" * 16, PID)))
+    assert bytes(r["key"]) == P.session_key(TOKEN, "aa" * 16, "bb" * 16, PID)
+    assert r["authHex"] == P.ble_auth_mac(TOKEN, "aa" * 16, "bb" * 16, PID)
+    parts = run_js("return bleAuthParts(%s, %s);" % (json.dumps(PID), json.dumps(r["authHex"])))
+    assert [bytes(x) for x in parts] == P.auth_parts(PID, r["authHex"])
+    np = list(range(16))
+    assert bytes(run_js("return bleLinkFrame(%s);" % json.dumps(np))) == P.encode_link(bytes(np))
 
 
 @needs_node
-def test_js_decodes_python_notifications():
+def test_js_parses_and_verifies_python_mailbox_packets():
     st = {"armed": True, "estop_latched": True, "rc_state": [False, True],
-          "speed_level": "fast", "tripped_reason": "estop", "echo_ts": 5.0,
-          "battery_v": 47.5, "deadman_ms": 500, "sc": 7, "speed_cap": 1.0,
-          "heartbeat_age_ms": None}
-    pk = [P.encode_hello(7, "0f" * 16), P.encode_auth_ok(7), P.encode_error(7, "unauthorized"),
-          P.encode_status(7, st), P.encode_status(9, {})]
-    got = run_js("return %s.map(bleDecodeNotify);" % json.dumps([list(p) for p in pk]))
-    assert got == [P.decode_notify(p) for p in pk]
+          "speed_level": "fast", "tripped_reason": "estop", "battery_v": 47.5, "sc": 7}
+    pk = [P.encode_hello("0f" * 16), P.encode_error("unauthorized"), P.encode_auth_ok(KEY),
+          P.encode_status(st, KEY, 300), P.encode_status({}, KEY, 0), b""]
+    got = run_js(
+        "var key = %s; var out = [];"
+        "for (const a of %s) { const m = bleParseRead(a);"
+        " if (m.mac) { const p = m.type === 'status' ? 'S' : 'A';"
+        "  m.mac_ok = bleSameBytes(await bleMac6(key, p, m.body), m.mac);"
+        "  m.bad_key_ok = bleSameBytes(await bleMac6(new Array(32).fill(0), p, m.body), m.mac);"
+        "  delete m.body; delete m.mac; }"
+        " out.push(m); } return out;" % (json.dumps(list(KEY)), json.dumps([list(p) for p in pk])))
+    for p, g in zip(pk, got):
+        exp = P.decode_read(p, KEY)
+        if "mac_ok" in exp:
+            assert g.pop("bad_key_ok") is False
+        assert g == exp
 
 
 @needs_node
-def test_js_handshake_packets_match():
-    mac = pl.bt_auth_mac(TOKEN, "ab" * 16, PID)
-    r = run_js("return [bleAuthParts(%s, %s), bleLinkFrame(0xBEEF)];"
-               % (json.dumps(PID), json.dumps(mac)))
-    assert [bytes(x) for x in r[0]] == P.auth_parts(PID, mac)
-    assert bytes(r[1]) == P.encode_link(0xBEEF)
+def test_js_page_answers_one_hello_only_in_its_own_handshake():
+    r = run_js(
+        "var st = {phase: 'link', answered: false}; var acts = [];"
+        "function step(m) { var x = bleHandshake(st, m); st = x.st; acts.push(x.act); }"
+        "step({type:'hello', nonce:'aa'}); step({type:'hello', nonce:'bb'});"   # a second HELLO
+        "step({type:'auth_ok'});"
+        "st = {phase:'up', answered:true};"
+        "step({type:'hello', nonce:'cc'}); step({type:'error', error:'unauthorized'});"
+        "step({type:'auth_ok'});"
+        "return acts;")
+    assert r == ["answer", "none", "check_auth_ok", "none", "none", "none"]
+
+
+@needs_node
+def test_js_switch_off_attack_never_changes_the_saved_choice():
+    # An ERROR "unauthorized" during the page's own handshake means: retry.
+    r = run_js("return [bleHandshake({phase:'link', answered:false}, {type:'error', error:'unauthorized'}),"
+               " bleHandshake({phase:'auth', answered:true}, {type:'error', error:'unauthorized'}),"
+               " bleHandshake({phase:'off', answered:false}, {type:'error', error:'unauthorized'})];")
+    assert [x["act"] for x in r] == ["retry", "retry", "none"]
+    # In the BLE module only the CONNECT / DISCONNECT button writes the
+    # saved choice.
+    a = _DRIVE_HTML.index("/* BLE link (2026-12-17")
+    mod = _DRIVE_HTML[a:_DRIVE_HTML.index("</script>", a)]
+    handler = mod[mod.index("$('m-ble-btn').addEventListener('click'"):]
+    assert mod.count("wanted = false;") == handler.count("wanted = false;") == 1
+    assert mod.count("wanted = true;") == handler.count("wanted = true;") == 1
+    assert mod.count("save()") - 1 == handler.count("save()")   # minus the definition
+
+
+@needs_node
+def test_js_status_freshness_needs_a_new_counter_and_recent_frames():
+    r = run_js("return [bleStatusFresh({sc: 5, rx_seq: 100}, 4, 110),"
+               " bleStatusFresh({sc: 5, rx_seq: 100}, 5, 110),"        # same status read again
+               " bleStatusFresh({sc: 6, rx_seq: 40}, 5, 110),"         # robot lost our frames
+               " bleStatusFresh({sc: 6, rx_seq: 65530}, 5, 10),"       # wrap
+               " bleStatusFresh({sc: null, rx_seq: 0}, 5, 0)];")
+    assert r == [True, False, False, True, False]
 
 
 @needs_node
 def test_js_three_link_indicator_keeps_the_one_second_rule():
     r = run_js(
         "return ["
-        " linkView(5000, 4500, 0, 0, 0),"
-        " linkView(5000, 0, 0, 0, 4800),"
-        " linkView(5000, 4500, 4600, 0, 4800),"
-        " linkView(5000, 4500, 0, 0, 3900),"     # BLE silent for over 1 s
-        " linkView(5000, 0, 4800, 0, 4900),"
-        " linkView(5000, 3000, 3000, 0, 3999),"  # all silent: down, overlay
-        " linkView(5000, 4500, 4500, 0)"         # old callers: no BLE argument
-        "];")
+        " linkView(5000, 4500, 0, 0, 0), linkView(5000, 0, 0, 0, 4800),"
+        " linkView(5000, 4500, 4600, 0, 4800), linkView(5000, 4500, 0, 0, 3900),"
+        " linkView(5000, 0, 4800, 0, 4900), linkView(5000, 3000, 3000, 0, 3999),"
+        " linkView(5000, 4500, 4500, 0)];")
     assert [v["name"] for v in r] == ["WIFI", "BLE", "WIFI+BT+BLE", "WIFI", "BT+BLE",
                                       "LINK DOWN", "WIFI+BT"]
     assert r[5]["overlay"] is True and r[5]["connected"] is False
@@ -204,25 +261,21 @@ def test_js_backoff_is_bounded():
 
 
 def test_page_ble_wiring():
-    # Every message goes out on BLE too, through the same coalescing queue.
     assert "if (window.__bleSend) window.__bleSend(o, btKind(o));" in _DRIVE_HTML
-    assert "queue = btQueuePush(queue, {kind: kind, bytes: b});" in _DRIVE_HTML
+    assert "queue = btQueuePush(queue, {kind: kind, body: b, seq: o.seq & 0xffff});" in _DRIVE_HTML
     assert "rx.writeValueWithoutResponse(data)" in _DRIVE_HTML
-    # Handshake with response, statuses into the one handler.
-    assert "rx.writeValueWithResponse(new Uint8Array(bleLinkFrame(tag)))" in _DRIVE_HTML
+    assert "tx.readValue()" in _DRIVE_HTML and "startNotifications" not in _DRIVE_HTML.split(
+        "/* BLE link (2026-12-17")[1].split("</script>")[0]
     assert "window.__onStatus(m, 'ble');" in _DRIVE_HTML
-    assert "if (m.compact) m = Object.assign({}, lastSt, m);" in _DRIVE_HTML
-    # Separate controls for BLE and serial.
     assert 'id="m-ble-btn"' in _DRIVE_HTML and 'id="m-bt-btn"' in _DRIVE_HTML
-    # Same UUIDs as the robot.
     for u in (P.SERVICE_UUID, P.RX_UUID, P.TX_UUID):
         assert u in _DRIVE_HTML
 
 
-# -- 2. the bridge against the real wall-e listener code --------------------
+# -- 2. the air: several centrals, the bridge, the real wall-e listener ----------
 
 class Rig:
-    """Bridge -> socketpair -> BtLinkListener._serve -> PhoneLinkHub -> session."""
+    """Centrals -> bridge -> socketpair -> BtLinkListener._serve -> hub -> session."""
 
     def __init__(self, token=TOKEN):
         self.motor = []
@@ -233,70 +286,83 @@ class Rig:
             self.hub, token,
             lambda pid: {"armed": self.s.armed, "estop_latched": self.s.estop_latched,
                          "link_hold": self.s.link_hold, "sc": self.hub.stamp_status(pid)})
-        self.notes = []
-        self.lock = threading.Lock()
         self.n = 0
-        self.bridge = B.BleBridge(self._notify, self._connect)
-
-    def _notify(self, data):
-        with self.lock:
-            self.notes.append(bytes(data))
+        self.bridge = B.BleBridge(self._connect)
+        self.sniffed = []          # (central, bytes) of every write: encryption off
 
     def _connect(self):
         a, b = socket.socketpair()
+        a.settimeout(B.UPSTREAM_SEND_TIMEOUT_S)
         self.n += 1
         threading.Thread(target=self.listener._serve, args=(b, "relay%d" % self.n),
                          daemon=True).start()
         return a
 
-    def wait(self, pred, timeout=3.0):
+    def write(self, central, data):
+        self.sniffed.append((central, bytes(data)))
+        self.bridge.on_write(central, data)
+
+    def read(self, central):
+        return self.bridge.on_read(central)
+
+    def wait_read(self, central, pred, key=None, timeout=3.0):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            with self.lock:
-                for n in self.notes:
-                    try:
-                        d = P.decode_notify(n)
-                    except P.FrameError:
-                        continue
-                    if pred(d):
-                        return d
+            d = P.decode_read(self.read(central), key)
+            if pred(d):
+                return d
             time.sleep(0.01)
         return None
 
 
 class BlePhone:
-    def __init__(self, rig, key="/org/bluez/hci0/dev_11_22_33_44_55_66", tag=0x1234, pid=PID):
-        self.rig, self.key, self.tag, self.pid = rig, key, tag, pid
+    """The page over BLE: its own connection (BlueZ device path)."""
+
+    def __init__(self, rig, central="/org/bluez/hci0/dev_11_22_33_44_55_66", pid=PID,
+                 token=TOKEN):
+        self.rig, self.central, self.pid, self.token = rig, central, pid, token
         self.seq = 1
         self.sc = None
         self.sc_at = None
+        self.key = None
+        self.np = None
+        self.sent = []
 
     def link(self):
-        self.rig.bridge.on_write(self.key, P.encode_link(self.tag))
-        return self.rig.wait(lambda d: d["type"] == "hello" and d["tag"] == self.tag)
+        self.np = secrets.token_bytes(16)
+        self.rig.write(self.central, P.encode_link(self.np))
+        return self.rig.wait_read(self.central, lambda d: d["type"] in ("hello", "error"))
 
-    def auth(self, token=TOKEN):
+    def auth(self):
         hello = self.link()
-        assert hello is not None
-        for part in P.auth_parts(self.pid, pl.bt_auth_mac(token, hello["nonce"], self.pid)):
-            self.rig.bridge.on_write(self.key, part)
-        return self.rig.wait(lambda d: d["type"] in ("auth_ok", "error") and d["tag"] == self.tag)
+        assert hello is not None and hello["type"] == "hello"
+        nr = hello["nonce"]
+        self.key = P.session_key(self.token, nr, self.np.hex(), self.pid)
+        for part in P.auth_parts(self.pid, P.ble_auth_mac(self.token, nr, self.np.hex(), self.pid)):
+            self.rig.write(self.central, part)
+        return self.rig.wait_read(self.central, lambda d: d["type"] in ("auth_ok", "error"),
+                                  key=self.key)
 
     def take_status(self):
-        d = self.rig.wait(lambda d: d["type"] == "status" and d["tag"] == self.tag
-                          and d["sc"] is not None)
+        d = self.rig.wait_read(self.central, lambda d: d["type"] == "status"
+                               and d["sc"] is not None and d["mac_ok"], key=self.key)
         assert d is not None
         self.sc, self.sc_at = d["sc"], time.monotonic()
         return d
 
-    def send(self, mtype, **kw):
-        m = {"type": mtype, "seq": self.seq, "t": time.monotonic() * 1000.0}
+    def frame(self, mtype, **kw):
+        m = {"type": mtype, "seq": self.seq}
         if self.sc is not None:
             m["sc"] = self.sc
             m["sh"] = int((time.monotonic() - self.sc_at) * 1000.0)
         m.update(kw)
         self.seq += 1
-        self.rig.bridge.on_write(self.key, P.encode_frame(m))
+        return P.encode_frame(m, self.key)
+
+    def send(self, mtype, **kw):
+        data = self.frame(mtype, **kw)
+        self.sent.append(data)
+        self.rig.write(self.central, data)
 
 
 def _until(pred, timeout=3.0):
@@ -308,10 +374,11 @@ def _until(pred, timeout=3.0):
     return False
 
 
-def test_bridge_handshake_then_arm_drive_and_estop_over_ble_alone():
+def test_handshake_then_arm_drive_estop_over_ble_alone():
     rig = Rig()
     ph = BlePhone(rig)
-    assert ph.auth()["type"] == "auth_ok"
+    d = ph.auth()
+    assert d["type"] == "auth_ok" and d["mac_ok"]
     assert rig.hub.link_status(PID)["ble"]["open"]
     ph.take_status()
     ph.send("arm", hold_ms=600)
@@ -321,12 +388,11 @@ def test_bridge_handshake_then_arm_drive_and_estop_over_ble_alone():
     assert _until(lambda: rig.s._intent == (0.4, 0.4))
     ph.send("estop")
     assert _until(lambda: rig.s.estop_latched and not rig.s.armed)
-    # The phone's repeat stops on a status that shows the latch.
-    assert rig.wait(lambda d: d["type"] == "status" and d["estop_latched"]) is not None
-    assert rig.hub.link_status(PID)["ble"]["won"] >= 3
+    assert rig.wait_read(ph.central, lambda d: d["type"] == "status" and d["estop_latched"]
+                         and d["mac_ok"], key=ph.key) is not None
 
 
-def test_bridge_disarm_over_ble_alone():
+def test_disarm_over_ble_alone():
     rig = Rig()
     ph = BlePhone(rig)
     ph.auth()
@@ -337,45 +403,131 @@ def test_bridge_disarm_over_ble_alone():
     assert _until(lambda: not rig.s.armed)
 
 
-def test_bridge_nothing_counts_before_authentication():
+def test_relay_attack_end_to_end_fails_at_authentication():
+    """Round-3 attack 1: the attacker copies the phone's LINK onto his own
+    connection, hopes the phone answers his HELLO, and replays the answer."""
     rig = Rig()
     ph = BlePhone(rig)
-    assert ph.link() is not None
-    ph.sc, ph.sc_at = 0, time.monotonic()
+    atk = "/org/bluez/hci0/dev_66_66_66_66_66_66"
+    hello_p = ph.link()
+    # The attacker sniffed the phone's LINK and sends it on his connection.
+    rig.write(atk, rig.sniffed[-1][1])
+    hello_a = rig.wait_read(atk, lambda d: d["type"] == "hello")
+    assert hello_a["nonce"] != hello_p["nonce"]
+    # The phone reads only its own mailbox: never the attacker's HELLO.
+    assert P.decode_read(rig.read(ph.central)) == hello_p
+    # The phone answers ITS hello; the attacker sniffs and replays the parts.
+    nr = hello_p["nonce"]
+    ph.key = P.session_key(TOKEN, nr, ph.np.hex(), PID)
+    parts = P.auth_parts(PID, P.ble_auth_mac(TOKEN, nr, ph.np.hex(), PID))
+    for part in parts:
+        rig.write(ph.central, part)
+    for part in parts:
+        rig.write(atk, part)
+    d = rig.wait_read(atk, lambda d: d["type"] == "error")
+    assert d["error"] == "unauthorized"
+    assert not (atk in rig.bridge.sessions and rig.bridge.sessions[atk].authed)
+    # The phone is in, and only its own connection carries its link.
+    assert rig.wait_read(ph.central, lambda d: d["type"] == "auth_ok", key=ph.key)["mac_ok"]
+    assert rig.hub.link_status(PID)["ble"]["open"]
+    # The attacker's mailbox never holds a status.
+    time.sleep(0.5)
+    assert P.decode_read(rig.read(atk))["type"] != "status"
+    # His address is cooling down: a new connection from it gets no slot.
+    rig.bridge.on_disconnect(atk)
+    rig.write(atk, P.encode_link(secrets.token_bytes(16)))
+    assert P.decode_read(rig.read(atk)) == {"type": "error", "error": "busy"}
+
+
+def test_forged_frame_with_right_seq_and_counter_but_no_key_is_dropped():
+    rig = Rig()
+    ph = BlePhone(rig)
+    ph.auth()
+    ph.take_status()
+    ph.send("arm", hold_ms=600)
+    assert _until(lambda: rig.s.armed)
+    ph.send("drive", left=0.0, right=0.0)
+    # Injected into the phone's own connection: the next sequence number and
+    # the fresh status counter, but no key.
+    forged = P.encode_frame({"type": "drive", "seq": ph.seq, "sc": ph.sc, "sh": 10,
+                             "left": 1.0, "right": 1.0}, secrets.token_bytes(32))
+    rig.write(ph.central, forged)
+    sess = rig.bridge.sessions[ph.central]
+    assert sess.bad_mac == 1
+    time.sleep(0.1)
+    assert rig.s._intent == (0.0, 0.0)
+    # The real phone's next frame (same seq) still works.
+    ph.send("drive", left=0.3, right=0.3)
+    assert _until(lambda: rig.s._intent == (0.3, 0.3))
+
+
+def test_replay_of_a_captured_session_on_a_new_session_is_dropped():
+    rig = Rig()
+    ph = BlePhone(rig)
+    ph.auth()
+    ph.take_status()
+    ph.send("arm", hold_ms=600)
+    ph.send("drive", left=0.0, right=0.0)
+    ph.send("drive", left=0.9, right=0.9)
+    assert _until(lambda: rig.s._intent == (0.9, 0.9))
+    captured = list(ph.sent)
+    ph.send("disarm")
+    assert _until(lambda: not rig.s.armed)
+    # The phone reconnects (new BLE connection: new path): a new session key.
+    rig.bridge.on_disconnect(ph.central)
+    ph2 = BlePhone(rig, central="/org/bluez/hci0/dev_11_22_33_44_55_77")
+    assert ph2.auth()["type"] == "auth_ok"
+    for data in captured:
+        rig.write(ph2.central, data)
+    assert rig.bridge.sessions[ph2.central].bad_mac == len(captured)
+    time.sleep(0.1)
+    assert not rig.s.armed
+
+
+def test_switch_off_attack_does_not_reach_the_phone():
+    """Round-3 attack 2: LINK + a bad AUTH on the attacker's connection."""
+    rig = Rig()
+    ph = BlePhone(rig)
+    ph.auth()
+    ph.take_status()
+    atk = "/org/bluez/hci0/dev_66_66_66_66_66_66"
+    rig.write(atk, P.encode_link(secrets.token_bytes(16)))
+    rig.wait_read(atk, lambda d: d["type"] == "hello")
+    for part in P.auth_parts(PID, "00" * 32):
+        rig.write(atk, part)
+    assert rig.wait_read(atk, lambda d: d["type"] == "error")["error"] == "unauthorized"
+    # The phone's mailbox still holds its own verified statuses.
+    d = rig.wait_read(ph.central, lambda d: d["type"] == "status", key=ph.key)
+    assert d["mac_ok"] and ph.central in rig.bridge.sessions
+
+
+def test_nothing_counts_before_authentication():
+    rig = Rig()
+    ph = BlePhone(rig)
+    ph.link()
+    ph.key, ph.sc, ph.sc_at = secrets.token_bytes(32), 0, time.monotonic()
     ph.send("arm", hold_ms=600)
     ph.send("estop")
-    sess = rig.bridge.sessions[ph.key]
-    assert sess.dropped_before_auth == 2
+    assert rig.bridge.sessions[ph.central].dropped_before_auth == 2
     time.sleep(0.2)
     assert not rig.s.armed and not rig.s.estop_latched
-    assert not rig.hub.link_status(PID)["ble"]["open"]
 
 
-def test_bridge_bad_token_is_refused_and_closed():
+def test_bad_token_is_refused_and_cooled_down():
     rig = Rig()
-    ph = BlePhone(rig)
-    d = ph.auth(token="wrong")
-    assert d["type"] == "error" and d["error"] == "unauthorized"
-    assert _until(lambda: ph.key not in rig.bridge.sessions)
+    ph = BlePhone(rig, token="wrong")
+    assert ph.auth()["error"] == "unauthorized"
+    assert _until(lambda: ph.central not in rig.bridge.sessions)
+    assert rig.bridge.table.cooling(B.device_addr(ph.central), time.monotonic())
 
 
-def test_bridge_refused_when_the_token_is_off():
+def test_refused_when_the_token_is_off():
     rig = Rig(token="")
     ph = BlePhone(rig)
-    rig.bridge.on_write(ph.key, P.encode_link(ph.tag))
-    d = rig.wait(lambda d: d["type"] == "error")
-    assert d["error"] == "bt_needs_token"
+    assert ph.link() == {"type": "error", "error": "bt_needs_token"}
 
 
-def test_bridge_wall_e_not_listening_leaves_nothing_behind():
-    def refuse():
-        raise ConnectionRefusedError("no listener")
-    br = B.BleBridge(lambda d: None, refuse)
-    br.on_write("/dev_A", P.encode_link(1))
-    assert br.sessions == {} and br.table._conns == {}
-
-
-def test_bridge_silent_ble_link_stops_the_robot_and_a_disconnect_closes_it():
+def test_silent_ble_link_stops_the_robot_and_a_disconnect_closes_it():
     rig = Rig()
     ph = BlePhone(rig)
     ph.auth()
@@ -386,39 +538,34 @@ def test_bridge_silent_ble_link_stops_the_robot_and_a_disconnect_closes_it():
     ph.send("drive", left=0.5, right=0.5)
     assert _until(lambda: rig.s._intent == (0.5, 0.5))
     rig.s.tick()
-    # The link goes silent (phone out of range, no disconnect yet).
     time.sleep(DEADMAN_TIMEOUT_S + 0.1)
     assert rig.s.tick() == "deadman_paused"
     assert rig.motor[-1] == NEUTRAL
     time.sleep(0.6)
     assert not rig.hub.link_status(PID)["ble"]["up"]
-    # BlueZ reports the central gone: the session and the hub link close,
-    # and with no other link the driver is released (full disarm).
-    rig.bridge.on_disconnect(ph.key)
+    rig.bridge.on_disconnect(ph.central)
     assert _until(lambda: not rig.hub.link_status(PID)["ble"]["open"])
     assert not rig.s.armed
 
 
-def test_bridge_frames_carry_the_session_pid_not_the_packet():
-    rig = Rig()
-    ph = BlePhone(rig)
-    ph.auth()
-    assert rig.bridge.sessions[ph.key].pid == PID
-
-
-# -- 3. slots: the SPP relay's rules on BLE too ------------------------------
+# -- 3. slots without the wall-e side (fake upstream, fake clock) ------------------
 
 class FakeUp:
-    def __init__(self):
+    def __init__(self, block=None):
         self.sent = []
         self.closed = False
+        self.block = block
 
     def sendall(self, data):
+        if self.block is not None:
+            self.block.wait()          # a hung wall-e: never returns
         if self.closed:
             raise OSError("closed")
         self.sent.append(data)
 
     def recv(self, n):
+        if self.block is not None:
+            self.block.wait()
         return b""
 
     def shutdown(self, how):
@@ -428,83 +575,187 @@ class FakeUp:
         self.closed = True
 
 
-def _fake_bridge(clock):
-    notes = []
+def _fake_bridge(clock, block=None, threads=False):
     ups = []
 
     def connect():
-        u = FakeUp()
+        u = FakeUp(block)
         ups.append(u)
         return u
-    br = B.BleBridge(notes.append, connect, now_fn=lambda: clock[0], start_reader=False)
-    return br, notes, ups
+    br = B.BleBridge(connect, now_fn=lambda: clock[0], start_threads=threads)
+    return br, ups
 
 
-def test_ble_outsiders_cannot_evict_a_phone_in_its_handshake():
+def _link(br, central, clock):
+    br.on_connected(central)
+    br.on_write(central, P.encode_link(secrets.token_bytes(16)))
+    return P.decode_read(br.on_read(central))
+
+
+def test_staggered_relink_loop_cannot_keep_the_phone_out():
+    """Round-3 attack 3: two attacker centrals re-send LINK every 0.99 s,
+    staggered, so both unauthenticated slots always looked younger than 1 s."""
     clock = [0.0]
-    br, notes, ups = _fake_bridge(clock)
-    br.on_write("/phone", P.encode_link(1))
-    for i in range(8):            # outsiders connect every 50 ms
-        clock[0] += 0.05
-        br.on_write("/x%d" % i, P.encode_link(100 + i))
-    assert "/phone" in br.sessions
-    busy = [P.decode_notify(n) for n in notes]
-    assert any(d["error"] == "busy" for d in busy)
-    # The phone authenticates; its slot is safe from then on.
-    br.sessions["/phone"].on_line(json.dumps({"type": "hello", "nonce": "ab" * 16}))
-    br.sessions["/phone"].pid = PID
-    br.sessions["/phone"].on_line(json.dumps({"type": "auth_ok", "pid": PID}))
-    for i in range(20):
-        clock[0] += 0.3
-        br.on_write("/y%d" % i, P.encode_link(200 + i))
+    br, ups = _fake_bridge(clock)
+    atk = ["/dev_A1", "/dev_A2"]
+    br.on_connected(atk[0]); br.on_connected(atk[1])
+    next_link = {atk[0]: 0.0, atk[1]: 0.5}
+    phone_in = None
+    attempt = 0
+    phone_next = 2.0
+    fails = 0
+    while clock[0] < 30.0 and phone_in is None:
+        clock[0] = round(clock[0] + 0.01, 3)
+        for a in atk:
+            if clock[0] >= next_link[a]:
+                br.on_write(a, P.encode_link(secrets.token_bytes(16)))
+                next_link[a] = clock[0] + 0.99
+        if clock[0] >= phone_next:
+            attempt += 1
+            central = "/dev_P%d" % attempt        # each page try: a new connection
+            d = _link(br, central, clock)
+            if central in br.sessions:
+                phone_in = clock[0]
+            else:
+                assert d == {"type": "error", "error": "busy"}
+                br.on_disconnect(central)
+                fails += 1
+                phone_next = clock[0] + min(5.0, 0.5 * 2 ** fails)
         br.reap()
-    assert "/phone" in br.sessions and br.sessions["/phone"].authed
+    assert phone_in is not None and phone_in < 10.0, (phone_in, attempt)
 
 
-def test_ble_one_slot_only_an_authenticated_phone_can_hold():
+def test_second_link_on_one_connection_is_refused_and_cooled_down():
     clock = [0.0]
-    br, notes, ups = _fake_bridge(clock)
+    br, ups = _fake_bridge(clock)
+    assert _link(br, "/dev_X", clock)["type"] != "error" and "/dev_X" in br.sessions
+    clock[0] = 0.5
+    br.on_write("/dev_X", P.encode_link(secrets.token_bytes(16)))
+    assert "/dev_X" not in br.sessions and ups[0].closed
+    assert P.decode_read(br.on_read("/dev_X")) == {"type": "error", "error": "busy"}
+    # A new connection from the same address waits out the cool-down.
+    br.on_disconnect("/dev_X")
+    clock[0] = 2.0
+    _link(br, "/dev_X", clock)
+    assert "/dev_X" not in br.sessions
+    br.on_disconnect("/dev_X")
+    clock[0] = 0.5 + spp.COOLDOWN_S + 0.1
+    _link(br, "/dev_X", clock)
+    assert "/dev_X" in br.sessions
+
+
+def test_slot_age_counts_from_the_ble_connection():
+    clock = [0.0]
+    br, ups = _fake_bridge(clock)
+    br.on_connected("/dev_A")
+    br.on_connected("/dev_B")
+    clock[0] = 3.0
+    _link(br, "/dev_A", clock)        # connected at 0: 3 s old, not young
+    _link(br, "/dev_B", clock)
+    clock[0] = 3.1
+    _link(br, "/dev_P", clock)
+    assert "/dev_P" in br.sessions    # evicted A although its LINK was 0.1 s ago
+
+
+def test_one_slot_only_an_authenticated_phone_can_hold():
+    clock = [0.0]
+    br, ups = _fake_bridge(clock)
     for i in range(10):
         clock[0] += 2.0
-        br.on_write("/u%d" % i, P.encode_link(i))
+        _link(br, "/dev_u%d" % i, clock)
     assert len(br.sessions) == spp.MAX_UNAUTH < spp.MAX_CLIENTS
 
 
-def test_ble_unauthenticated_session_lives_five_seconds():
+def test_unauthenticated_session_lives_five_seconds():
     clock = [0.0]
-    br, notes, ups = _fake_bridge(clock)
-    br.on_write("/u", P.encode_link(1))
+    br, ups = _fake_bridge(clock)
+    _link(br, "/dev_u", clock)
     clock[0] = spp.UNAUTH_MAX_S - 0.1
     br.reap()
-    assert "/u" in br.sessions
+    assert "/dev_u" in br.sessions
     clock[0] = spp.UNAUTH_MAX_S + 0.1
     br.reap()
-    assert "/u" not in br.sessions and ups[0].closed
+    assert "/dev_u" not in br.sessions and ups[0].closed
 
 
-def test_ble_relink_from_the_same_central_replaces_its_session():
+def test_reads_are_per_central():
     clock = [0.0]
-    br, notes, ups = _fake_bridge(clock)
-    br.on_write("/p", P.encode_link(1))
-    clock[0] += 0.2
-    br.on_write("/p", P.encode_link(2))
-    assert ups[0].closed and br.sessions["/p"].tag == 2
-    assert json.loads(ups[1].sent[0]) == {"ev": "open", "addr": "p", "link": "ble"}
+    br, ups = _fake_bridge(clock)
+    _link(br, "/dev_P", clock)
+    br.sessions["/dev_P"].on_line(json.dumps({"type": "hello", "nonce": "ab" * 16}))
+    assert P.decode_read(br.on_read("/dev_P"))["type"] == "hello"
+    assert br.on_read("/dev_other") == b""
+
+
+def test_wall_e_not_listening_leaves_nothing_behind():
+    def refuse():
+        raise ConnectionRefusedError("no listener")
+    br = B.BleBridge(refuse)
+    br.on_write("/dev_A", P.encode_link(bytes(16)))
+    assert br.sessions == {} and br.table._conns == {}
+    assert P.decode_read(br.on_read("/dev_A"))["error"] == "busy"
+
+
+def test_hung_wall_e_never_blocks_the_main_loop():
+    """Round-3 item 4: a wall-e that stops reading must not freeze the GLib
+    loop (every on_write / on_read runs there)."""
+    clock = [0.0]
+    hang = threading.Event()
+    br, ups = _fake_bridge(clock, block=hang, threads=True)
+    try:
+        t0 = time.monotonic()
+        _link(br, "/dev_P", clock)
+        sess = br.sessions["/dev_P"]
+        sess.authed, sess.key_bytes, sess.pid = True, KEY, PID   # as if authenticated
+        for i in range(B.UPSTREAM_QUEUE + 20):
+            br.on_write("/dev_P", P.encode_frame({"type": "hb", "seq": i + 1}, KEY))
+            br.on_read("/dev_P")
+        assert time.monotonic() - t0 < 0.5
+        assert sess.closed                       # queue full: closed, not stuck
+        assert "/dev_P" not in br.sessions
+        # The loop goes on serving other centrals.
+        _link(br, "/dev_Q", clock)
+        assert "/dev_Q" in br.sessions
+    finally:
+        hang.set()
+
+
+def test_real_socket_send_timeout_closes_the_session():
+    a, b = socket.socketpair()                   # b is never read: a hung wall-e
+    a.settimeout(0.2)
+    sess = B.BleSession("/dev_P", "P", "ab" * 16, a, lambda: None, lambda s: None)
+    sess.start()
+    big = {"type": "x", "pad": "y" * 60000}
+    t0 = time.monotonic()
+    while not sess.closed and time.monotonic() - t0 < 5.0:
+        sess._send_up(big)
+        time.sleep(0.01)
+    assert sess.closed
+    b.close()
 
 
 def test_device_addr_from_the_bluez_path():
     assert B.device_addr("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF") == "AA:BB:CC:DD:EE:FF"
 
 
-def test_wall_e_listener_names_the_ble_link():
+def test_wall_e_side_needs_the_phone_nonce_and_names_the_link():
     s = TeleopSession(command_sink=lambda l, r: None, require_rc_arm=False)
     hub = pl.PhoneLinkHub(s)
     c = pl.BtLinkConnection(hub, TOKEN, "relay9", link=pl.LINK_BLE, nonce_fn=lambda: "ab" * 16)
     c.start()
-    c.feed_line(json.dumps({"type": "auth", "pid": PID,
-                            "mac": pl.bt_auth_mac(TOKEN, "ab" * 16, PID)}))
+    # Without the phone nonce even a v1-correct answer is refused.
+    c.feed_line(json.dumps({"type": "link", "v": 1}))
+    out = c.feed_line(json.dumps({"type": "auth", "pid": PID,
+                                  "mac": pl.bt_auth_mac(TOKEN, "ab" * 16, PID)}))
+    assert json.loads(out[0])["error"] == "unauthorized"
+    c = pl.BtLinkConnection(hub, TOKEN, "relay10", link=pl.LINK_BLE, nonce_fn=lambda: "ab" * 16)
+    c.start()
+    c.feed_line(json.dumps({"type": "link", "v": 2, "pn": "cd" * 16}))
+    out = c.feed_line(json.dumps({"type": "auth", "pid": PID,
+                                  "mac": P.ble_auth_mac(TOKEN, "ab" * 16, "cd" * 16, PID)}))
+    ok = json.loads(out[0])
+    assert ok["type"] == "auth_ok"
+    assert bytes.fromhex(ok["key"]) == P.session_key(TOKEN, "ab" * 16, "cd" * 16, PID)
     st = hub.link_status(PID)
     assert st["ble"]["open"] and not st["bt"]["open"]
-    with pytest.raises(ValueError):
-        pl.BtLinkConnection(hub, TOKEN, "x", link=pl.LINK_WIFI)
     assert pl.LINKS == ("wifi", "bt", "ble")

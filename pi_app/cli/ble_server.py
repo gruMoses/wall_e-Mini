@@ -1,29 +1,36 @@
 #!/usr/bin/env python3
 """WALL-E BLE phone link: a GATT server that relays to the drive session.
 
-Design: ``docs/phone_bluetooth_link_design.md`` section 6. Root service
-``wall-e-ble`` (``bin/wall-e-ble.service``), installed and started by hand.
+Design and threat model: ``docs/phone_bluetooth_link_design.md`` section 6.
+Root service ``wall-e-ble`` (``bin/wall-e-ble.service``), installed and
+started by hand.
 
-The Drive page (Web Bluetooth in Chrome) writes small binary frames to the
-RX characteristic and gets notifications on the TX characteristic
-(``pi_app/io/ble_link_proto.py``). This process does not judge them. For each
-phone it opens one connection to the wall-e process's relay listener
-(``phone_link.BtLinkListener``, the same Unix socket and the same JSON line
-protocol the SPP relay uses, with ``"link": "ble"``), turns frames into JSON
-lines and the wall-e side's JSON lines into notifications. The wall-e side
-runs the token handshake and the hub; nothing here can arm or drive by
-itself, and this process never writes the command file.
+The Drive page (Web Bluetooth in Chrome) writes small binary packets to the
+RX characteristic and READS its own mailbox from the TX characteristic
+(``pi_app/io/ble_link_proto.py``, version 2). There are no notifications:
+BlueZ 5.66 sends a notification to every subscribed central, the
+AcquireNotify path included (``send_notification_to_devices`` in
+``src/gatt-database.c``), so a HELLO or a status for the phone reached any
+other central. ``ReadValue`` gets the reading central's device path, so each
+central reads only what is meant for it.
 
-Why a separate process (not inside ``wall-e-spp``, not inside wall-e): a
-D-Bus / GLib failure, a hang or a crash here cannot stop the SPP relay or
-the drive session; it can be stopped on its own to compare the transports;
-and a wall-e auto-deploy restart does not drop a BLE link.
+For each phone this process opens one connection to the wall-e process's
+relay listener (``phone_link.BtLinkListener``, the JSON line protocol of the
+SPP relay, with ``"link": "ble"``). The wall-e side runs the token handshake
+(robot nonce + phone nonce) and hands back the per-session key; this process
+then checks the 6-byte MAC of every frame (constant time) and drops a bad
+one, and MACs every status. Nothing here can arm or drive by itself, and it
+never writes the command file.
 
-Failure to register with BlueZ is logged and the process exits; systemd
-retries after ``RestartSec``. Nothing else depends on it.
+Why a separate process: a D-Bus / GLib failure, a hang or a crash here
+cannot stop the SPP relay or the drive session; it can be stopped on its own
+to compare the transports; a wall-e auto-deploy restart does not drop it.
+It never blocks its main loop on wall-e: frames go up through a bounded
+queue and a writer thread with a send timeout.
 
 It never disconnects a device, never scans, pairs, or changes an adapter
-setting: the battery BMS link (BLE central, bleak in wall-e) is untouched.
+setting: the battery BMS link (the robot as BLE central, bleak in wall-e) is
+a different connection and is untouched.
 """
 
 from __future__ import annotations
@@ -31,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import socket
 import sys
 import threading
@@ -40,23 +48,43 @@ from typing import Callable, Dict, Optional
 
 try:
     from pi_app.io import ble_link_proto as P
-    from pi_app.cli.spp_server import ConnTable, PHONE_LINK_ADDR, UNAUTH_MAX_S
+    from pi_app.cli.spp_server import ConnTable, PHONE_LINK_ADDR, UNAUTH_MAX_S, COOLDOWN_S
 except ModuleNotFoundError:
     sys.path.append(str(Path(__file__).resolve().parents[2]))
     from pi_app.io import ble_link_proto as P  # type: ignore
-    from pi_app.cli.spp_server import ConnTable, PHONE_LINK_ADDR, UNAUTH_MAX_S  # type: ignore
+    from pi_app.cli.spp_server import (  # type: ignore
+        ConnTable, PHONE_LINK_ADDR, UNAUTH_MAX_S, COOLDOWN_S)
 
 logger = logging.getLogger("wall_e_ble")
 
 BLE_ENABLED_ENV = "WALL_E_BLE_ENABLED"            # default on; 0 turns it off
-BLE_ENCRYPT_ENV = "WALL_E_BLE_REQUIRE_ENCRYPTION"  # default off (see design doc)
+BLE_ENCRYPT_ENV = "WALL_E_BLE_REQUIRE_ENCRYPTION"  # default ON (round-3 review)
 _TRUTHY = {"1", "true", "yes", "on"}
-UPSTREAM_SEND_TIMEOUT_S = 0.5
+UPSTREAM_SEND_TIMEOUT_S = 0.5   # a wall-e that does not read for this long: close
+UPSTREAM_CONNECT_TIMEOUT_S = 0.5
+UPSTREAM_QUEUE = 64             # lines waiting for wall-e; full: close
 REAP_PERIOD_MS = 500
 
 
 def _env_flag(name: str, default: str) -> bool:
     return os.environ.get(name, default).strip().lower() in _TRUTHY
+
+
+def encryption_required() -> bool:
+    """On unless WALL_E_BLE_REQUIRE_ENCRYPTION=0 (bench only)."""
+    return _env_flag(BLE_ENCRYPT_ENV, "1")
+
+
+def rx_tx_flags(encrypt: bool):
+    """Characteristic flags. Encryption by default; Just Works only, since
+    the robot's agent is NoInputNoOutput (the authenticated variants need a
+    MITM-protected pairing it cannot do)."""
+    rx = ["write", "write-without-response"]
+    tx = ["read"]
+    if encrypt:
+        rx.append("encrypt-write")
+        tx.append("encrypt-read")
+    return rx, tx
 
 
 def device_addr(path: str) -> str:
@@ -67,46 +95,56 @@ def device_addr(path: str) -> str:
 
 def connect_wall_e(addr: str = PHONE_LINK_ADDR) -> socket.socket:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(UPSTREAM_CONNECT_TIMEOUT_S)   # a hung listener's full backlog
     try:
         s.connect(addr)
     except OSError:
         s.close()
         raise
+    s.settimeout(UPSTREAM_SEND_TIMEOUT_S)
     return s
 
 
 class BleSession:
     """One phone (one BLE central) relayed to the wall-e process.
 
-    ``notify`` sends one notification packet; it may be called from the
-    upstream reader thread (the D-Bus glue hops to the main loop).
+    ``mailbox`` is what this central reads next: HELLO, ERROR, AUTH_OK, then
+    the newest status. Writes up to wall-e never block the caller: they go
+    into a bounded queue that a writer thread sends with a timeout.
     """
 
-    def __init__(self, key: str, addr: str, tag: int, upstream,
-                 notify: Callable[[bytes], None],
-                 on_authed: Callable[[], None], on_closed: Callable[[], None]) -> None:
+    def __init__(self, key: str, addr: str, np_hex: str, upstream,
+                 on_authed: Callable[[], None], on_closed: Callable[["BleSession"], None],
+                 *, start_threads: bool = True) -> None:
         self.key = key
         self.addr = addr
-        self.tag = tag
+        self.np = np_hex
         self._up = upstream
-        self._notify = notify
         self._on_authed = on_authed
         self._on_closed = on_closed
-        self._send_lock = threading.Lock()
+        self._q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=UPSTREAM_QUEUE)
+        self._threads = start_threads
         self._auth = P.AuthAssembler()
+        self._lock = threading.Lock()
+        self.mailbox = b""
         self.pid: Optional[str] = None
+        self.key_bytes: Optional[bytes] = None
+        self.rx_seq = 0
         self.authed = False
         self.closed = False
+        self.failed = False          # the handshake failed (cool-down)
         self.dropped_before_auth = 0
+        self.bad_mac = 0
         self.bad_frames = 0
 
     # -- phone -> wall-e ----------------------------------------------------
 
-    def start(self, *, reader: bool = True) -> None:
+    def start(self) -> None:
+        if self._threads:
+            threading.Thread(target=self._writer, name="BleUpW", daemon=True).start()
+            threading.Thread(target=self._reader, name="BleUpR", daemon=True).start()
         self._send_up({"ev": "open", "addr": self.addr, "link": "ble"})
-        self._send_up({"type": "link", "v": P.PROTO_VERSION})
-        if reader and not self.closed:
-            threading.Thread(target=self._reader, name="BleUp", daemon=True).start()
+        self._send_up({"type": "link", "v": P.PROTO_VERSION, "pn": self.np})
 
     def write(self, data: bytes) -> None:
         if self.closed or not data:
@@ -124,25 +162,52 @@ class BleSession:
             self.bad_frames += 1
             return
         if not self.authed:
-            # Nothing but the handshake before authentication (the wall-e
-            # side drops it too; this keeps it off the socket).
+            # Nothing but the handshake before authentication.
             self.dropped_before_auth += 1
             return
         try:
-            msg = P.decode_frame(data)
-        except P.FrameError:
-            self.bad_frames += 1
+            msg = P.decode_frame(data, self.key_bytes)
+        except P.FrameError as e:
+            if str(e) == "mac":
+                self.bad_mac += 1
+                if self.bad_mac in (1, 10, 100, 1000):
+                    logger.warning("BLE phone %s: %d frames with a bad MAC dropped",
+                                   self.addr, self.bad_mac)
+            else:
+                self.bad_frames += 1
             return
         msg["pid"] = self.pid
+        self.rx_seq = msg["seq"] & 0xFFFF
         self._send_up(msg)
 
     def _send_up(self, obj) -> None:
+        if self.closed:
+            return
         data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
-        try:
-            with self._send_lock:
+        if not self._threads:
+            try:
                 self._up.sendall(data)
-        except OSError:
-            self.close("wall-e side not reachable")
+            except OSError:
+                self.close("wall-e side not reachable")
+            return
+        try:
+            self._q.put_nowait(data)
+        except queue.Full:
+            self.close("wall-e side not reading (queue full)")
+
+    def _writer(self) -> None:
+        while not self.closed:
+            try:
+                data = self._q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if data is None:
+                return
+            try:
+                self._up.sendall(data)   # the socket has a send timeout
+            except OSError:              # socket.timeout included
+                self.close("wall-e side not reading (send timed out)")
+                return
 
     # -- wall-e -> phone ----------------------------------------------------
 
@@ -159,27 +224,41 @@ class BleSession:
         t = m.get("type")
         try:
             if t == "hello":
-                self._notify(P.encode_hello(self.tag, str(m.get("nonce", ""))))
+                with self._lock:
+                    self.mailbox = P.encode_hello(str(m.get("nonce", "")))
             elif t == "auth_ok":
-                if m.get("pid") != self.pid:
+                key = m.get("key")
+                if m.get("pid") != self.pid or not isinstance(key, str) or len(key) != 64:
                     return
+                self.key_bytes = bytes.fromhex(key)
                 self.authed = True
                 self._on_authed()
                 logger.warning("BLE phone %s authenticated (phone %s)", self.addr, self.pid)
-                self._notify(P.encode_auth_ok(self.tag))
+                with self._lock:
+                    self.mailbox = P.encode_auth_ok(self.key_bytes)
             elif t == "error":
-                self._notify(P.encode_error(self.tag, str(m.get("error", ""))))
+                with self._lock:
+                    self.mailbox = P.encode_error(str(m.get("error", "")))
+                self.failed = True
                 self.close("refused by wall-e: %s" % m.get("error"))
             elif t == "status" and self.authed:
-                self._notify(P.encode_status(self.tag, m))
+                with self._lock:
+                    self.mailbox = P.encode_status(m, self.key_bytes, self.rx_seq)
         except (P.FrameError, ValueError):
-            logger.exception("BLE notify encode failed")
+            logger.exception("BLE mailbox encode failed")
+
+    def read(self) -> bytes:
+        with self._lock:
+            return self.mailbox
 
     def _reader(self) -> None:
         buf = b""
         try:
             while not self.closed:
-                chunk = self._up.recv(4096)
+                try:
+                    chunk = self._up.recv(4096)
+                except socket.timeout:
+                    continue
                 if not chunk:
                     break
                 buf += chunk
@@ -194,11 +273,16 @@ class BleSession:
             self.close("wall-e side closed")
 
     def close(self, why: str = "") -> None:
-        if self.closed:
-            return
-        self.closed = True
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
         logger.warning("BLE phone %s session closed%s", self.addr,
                        (": " + why) if why else "")
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
         try:
             self._up.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -208,32 +292,58 @@ class BleSession:
         except OSError:
             pass
         try:
-            self._on_closed()
+            self._on_closed(self)
         except Exception:
             logger.exception("BLE session close hook failed")
 
 
 class BleBridge:
-    """Sessions per BLE central, with the SPP relay's slot rules (ConnTable):
-    at most 3, at most 2 unauthenticated, an unauthenticated one lives 5 s,
-    and one younger than 1 s is never evicted (second review 2026-12-17)."""
+    """Sessions per BLE central (BlueZ device path), with the SPP relay's
+    slot rules (ConnTable): at most 3, at most 2 unauthenticated, an
+    unauthenticated one lives 5 s, one younger than 1 s is never evicted.
+    Round-3 review: the age counts from the BLE connection (first seen),
+    one LINK per connection (a second one is refused and starts the
+    cool-down), and an address whose handshake failed gets no
+    unauthenticated slot for COOLDOWN_S."""
 
-    def __init__(self, notify: Callable[[bytes], None],
-                 connect_upstream: Callable[[], object] = connect_wall_e, *,
+    def __init__(self, connect_upstream: Callable[[], object] = connect_wall_e, *,
                  now_fn: Callable[[], float] = time.monotonic,
-                 table: Optional[ConnTable] = None, start_reader: bool = True) -> None:
-        self._notify = notify
+                 table: Optional[ConnTable] = None, start_threads: bool = True) -> None:
         self._connect = connect_upstream
         self._now = now_fn
         self.table = table or ConnTable()
         self._lock = threading.RLock()
         self.sessions: Dict[str, BleSession] = {}
-        self._start_reader = start_reader
+        self.first_seen: Dict[str, float] = {}
+        self.linked: Dict[str, float] = {}       # key -> LINK time (this connection)
+        self.last_words: Dict[str, bytes] = {}   # mailbox after a session closed
+        self._threads = start_threads
+
+    # -- BlueZ events -------------------------------------------------------
+
+    def on_connected(self, key: str) -> None:
+        with self._lock:
+            self.first_seen.setdefault(key, self._now())
+
+    def on_disconnect(self, key: str) -> None:
+        self.close(key, "the central disconnected")
+        with self._lock:
+            self.first_seen.pop(key, None)
+            self.linked.pop(key, None)
+            self.last_words.pop(key, None)
+
+    def on_read(self, key: str) -> bytes:
+        with self._lock:
+            sess = self.sessions.get(key)
+            if sess is not None:
+                return sess.read()
+            return self.last_words.get(key, b"")
 
     def on_write(self, key: str, data: bytes) -> None:
         data = bytes(data)
         if not data:
             return
+        self.on_connected(key)
         if data[0] == P.K_LINK:
             self._link(key, data)
             return
@@ -242,19 +352,39 @@ class BleBridge:
         if sess is not None:
             sess.write(data)
 
+    # -- sessions -----------------------------------------------------------
+
     def _link(self, key: str, data: bytes) -> None:
-        if len(data) != 4 or data[1] != P.PROTO_VERSION:
+        now = self._now()
+        addr = device_addr(key)
+        try:
+            np_hex = P.parse_link(data)
+        except P.FrameError:
             return
-        tag = data[2] | (data[3] << 8)
-        self.close(key, "the phone linked again")
         with self._lock:
-            ok, evict = self.table.admit(key, self._now())
+            if key in self.linked:
+                # A second LINK on the same connection: refused, the session
+                # (if any) closed, the address cooled down.
+                if key in self.sessions or now - self.linked[key] < COOLDOWN_S:
+                    self.linked[key] = now
+                    sess = self.sessions.pop(key, None)
+                    self.table.remove(key)
+                    self.table.penalize(addr, now)
+                    self.last_words[key] = P.encode_error("busy")
+                    logger.warning("BLE phone %s: second LINK on one connection, "
+                                   "refused (cool-down %.0f s)", addr, COOLDOWN_S)
+                    if sess is not None:
+                        sess.close("second LINK")
+                    return
+            ok, evict = self.table.admit(key, now, opened=self.first_seen.get(key, now),
+                                         addr=addr)
+            self.linked[key] = now
         for k in evict:
             self.close(k, "evicted for a new connection (unauthenticated)")
-        addr = device_addr(key)
         if not ok:
-            logger.warning("BLE phone %s refused: all slots busy", addr)
-            self._notify(P.encode_error(tag, "busy"))
+            logger.warning("BLE phone %s refused: slots busy or cooling down", addr)
+            with self._lock:
+                self.last_words[key] = P.encode_error("busy")
             return
         try:
             up = self._connect()
@@ -262,32 +392,33 @@ class BleBridge:
             logger.warning("BLE phone %s: wall-e not listening (%s)", addr, e)
             with self._lock:
                 self.table.remove(key)
+                self.last_words[key] = P.encode_error("busy")
             return
-        sess = BleSession(
-            key, addr, tag, up, self._notify,
-            on_authed=lambda: self.table.mark_authed(key),
-            on_closed=lambda: self._forget(key))
+        sess = BleSession(key, addr, np_hex, up,
+                          on_authed=lambda: self.table.mark_authed(key),
+                          on_closed=self._closed, start_threads=self._threads)
         with self._lock:
             self.sessions[key] = sess
-        logger.warning("BLE phone %s linked (tag %04x)", addr, tag)
-        sess.start(reader=self._start_reader)
+            self.last_words.pop(key, None)
+        logger.warning("BLE phone %s linked", addr)
+        sess.start()
 
-    def _forget(self, key: str) -> None:
+    def _closed(self, sess: BleSession) -> None:
         with self._lock:
-            sess = self.sessions.get(key)
-            if sess is not None and sess.closed:
-                del self.sessions[key]
-            self.table.remove(key)
+            if self.sessions.get(sess.key) is sess:
+                del self.sessions[sess.key]
+                self.last_words[sess.key] = sess.read() if sess.failed else b""
+            self.table.remove(sess.key)
+            if sess.failed or not sess.authed:
+                self.table.penalize(sess.addr, self._now())
 
     def close(self, key: str, why: str) -> None:
         with self._lock:
-            sess = self.sessions.pop(key, None)
-            self.table.remove(key)
+            sess = self.sessions.get(key)
         if sess is not None:
             sess.close(why)
-
-    def on_disconnect(self, key: str) -> None:
-        self.close(key, "the central disconnected")
+        with self._lock:
+            self.table.remove(key)
 
     def reap(self) -> None:
         for key in self.table.expired(self._now()):
@@ -343,7 +474,8 @@ def run_server() -> int:  # pragma: no cover - needs BlueZ
         logger.error("no adapter with GattManager1 and LEAdvertisingManager1")
         return 2
 
-    encrypt = _env_flag(BLE_ENCRYPT_ENV, "0")
+    encrypt = encryption_required()
+    bridge = BleBridge()
 
     class Characteristic(dbus.service.Object):
         def __init__(self, path, uuid, flags, service_path):
@@ -351,8 +483,6 @@ def run_server() -> int:  # pragma: no cover - needs BlueZ
             self.uuid = uuid
             self.flags = flags
             self.service_path = service_path
-            self.notifying = False
-            self.on_write = None
             dbus.service.Object.__init__(self, bus, path)
 
         def props(self):
@@ -368,35 +498,25 @@ def run_server() -> int:  # pragma: no cover - needs BlueZ
 
         @dbus.service.method(GATT_CHRC_IFACE, in_signature="aya{sv}")
         def WriteValue(self, value, options):
-            if self.on_write is None:
-                return
-            dev = str(options.get("device", "unknown"))
+            if self.uuid != P.RX_UUID:
+                raise dbus.exceptions.DBusException("org.bluez.Error.NotPermitted")
             try:
-                self.on_write(dev, bytes(bytearray(value)))
+                bridge.on_write(str(options.get("device", "unknown")),
+                                bytes(bytearray(value)))
             except Exception:
                 logger.exception("BLE write handler failed")
 
         @dbus.service.method(GATT_CHRC_IFACE, in_signature="a{sv}", out_signature="ay")
         def ReadValue(self, options):
-            return dbus.Array([], signature="y")
-
-        @dbus.service.method(GATT_CHRC_IFACE)
-        def StartNotify(self):
-            self.notifying = True
-
-        @dbus.service.method(GATT_CHRC_IFACE)
-        def StopNotify(self):
-            self.notifying = False
-
-        @dbus.service.signal(DBUS_PROP_IFACE, signature="sa{sv}as")
-        def PropertiesChanged(self, interface, changed, invalidated):
-            pass
-
-        def notify(self, data: bytes):
-            if self.notifying:
-                self.PropertiesChanged(GATT_CHRC_IFACE,
-                                       {"Value": dbus.Array(data, signature="y")}, [])
-            return False   # one-shot when called through GLib.idle_add
+            # Per central: BlueZ passes the reading device (5.66 ReadValue
+            # option "device"). Never anything for another central.
+            data = b""
+            if self.uuid == P.TX_UUID and int(options.get("offset", 0)) == 0:
+                try:
+                    data = bridge.on_read(str(options.get("device", "unknown")))
+                except Exception:
+                    logger.exception("BLE read handler failed")
+            return dbus.Array(data, signature="y")
 
     class Service(dbus.service.Object):
         def __init__(self, path, uuid):
@@ -445,20 +565,23 @@ def run_server() -> int:  # pragma: no cover - needs BlueZ
             logger.warning("BLE advertisement released by BlueZ")
 
     svc = Service(APP_PATH + "/service0", P.SERVICE_UUID)
-    rx_flags = ["write", "write-without-response"] + (["encrypt-write"] if encrypt else [])
+    rx_flags, tx_flags = rx_tx_flags(encrypt)
     rx = Characteristic(svc.path + "/rx", P.RX_UUID, rx_flags, svc.path)
-    tx = Characteristic(svc.path + "/tx", P.TX_UUID, ["notify"], svc.path)
+    tx = Characteristic(svc.path + "/tx", P.TX_UUID, tx_flags, svc.path)
     svc.chrcs = [rx, tx]
     app = Application([svc])
     adv = Advertisement()
 
-    bridge = BleBridge(lambda data: GLib.idle_add(tx.notify, data))
-    rx.on_write = bridge.on_write
-
     def on_props(interface, changed, invalidated, path=None):
-        if interface == "org.bluez.Device1" and "Connected" in changed \
-                and not bool(changed["Connected"]) and str(path) in bridge.sessions:
-            bridge.on_disconnect(str(path))
+        # Track connection start (slot age) and end of the centrals we know.
+        # Only bookkeeping: nothing here acts on a device.
+        if interface != "org.bluez.Device1" or "Connected" not in changed:
+            return
+        key = str(path)
+        if bool(changed["Connected"]):
+            bridge.on_connected(key)
+        elif key in bridge.first_seen or key in bridge.sessions:
+            bridge.on_disconnect(key)
 
     bus.add_signal_receiver(on_props, dbus_interface=DBUS_PROP_IFACE,
                             signal_name="PropertiesChanged", arg0="org.bluez.Device1",
@@ -495,7 +618,7 @@ def run_server() -> int:  # pragma: no cover - needs BlueZ
         dbus.ObjectPath(APP_PATH), {},
         reply_handler=lambda: (logger.warning(
             "BLE GATT service registered on %s (encryption %s)", adapter_path,
-            "required" if encrypt else "off"), register_adv()),
+            "required" if encrypt else "OFF"), register_adv()),
         error_handler=lambda e: fail("BLE GATT registration failed: %s" % e))
 
     try:

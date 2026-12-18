@@ -13,7 +13,8 @@ Type=simple
 ExecStart=/usr/bin/python3 /home/pi/wall_e-Mini/pi_app/cli/ble_server.py
 WorkingDirectory=/home/pi/wall_e-Mini
 Environment=PYTHONUNBUFFERED=1
-# Environment=WALL_E_BLE_REQUIRE_ENCRYPTION=1
+# Encryption is on by default; WALL_E_BLE_REQUIRE_ENCRYPTION=0 turns it off (bench only).
+# Environment=WALL_E_BLE_REQUIRE_ENCRYPTION=0
 Restart=always
 RestartSec=15
 User=root

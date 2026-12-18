@@ -1,44 +1,52 @@
-"""Binary frames of the Drive page's BLE link (2026-12-17).
+"""Binary packets of the Drive page's BLE link, version 2 (2026-12-17).
 
-Design and the byte tables: ``docs/phone_bluetooth_link_design.md`` section 6.
-The page's JavaScript twin lives in the PURE block of ``pi_app/web/teleop.py``
-(``bleEncodeFrame``, ``bleDecodeNotify``); ``test_ble_link.py`` runs both
-against each other under node.
+Design, threat model and byte tables: ``docs/phone_bluetooth_link_design.md``
+section 6. The page's JavaScript twin is in the PURE block of
+``pi_app/web/teleop.py``; ``test_ble_link.py`` runs both against each other.
 
-Every packet fits 20 bytes, so it works at the smallest ATT MTU (23) with no
-MTU exchange. Little endian throughout.
+Every packet fits 20 bytes (ATT MTU 23), little endian.
 
-Phone to robot, written to the RX characteristic:
+Version 2 (round-3 review): no notifications. BlueZ 5.66 sends a
+notification to EVERY subscribed central (``send_notification_to_devices``
+in ``src/gatt-database.c``, also on the AcquireNotify path), so a HELLO or a
+status meant for the phone reached an attacker. The phone READS the TX
+characteristic instead; BlueZ passes the reading central (``device``) to
+``ReadValue``, so each central reads only its own mailbox.
 
-* a command frame (17 bytes, write WITHOUT response)::
+Phone to robot (RX, written):
+
+* LINK, with response: ``0x10, version 2, phone nonce (16)``            18
+* AUTH, with response, 3 parts: ``0x11, part, <= 18 bytes`` of
+  pid (8) + HMAC-SHA256(token, "walle-ble-v2|auth|Nr|Np|pid") (32)
+* command frame, without response::
 
     0      kind   1 hb, 2 drive, 3 arm, 4 disarm, 5 estop, 6 clear_estop, 7 speed
     1      flags  bit0 rc_in_hand (arm), bit1 sc/sh present
     2-5    seq    uint32
-    6-9    t      uint32, phone monotonic ms (performance.now(), floored)
-    10-11  sc     uint16, newest status counter the phone holds
-    12     sh     uint8, how long it has held it, 4 ms steps (255 = saturated)
-    13-14  a      int16: drive left x 10000 | arm hold_ms (uint16) | speed index
-    15-16  b      int16: drive right x 10000
+    6-7    sc     uint16, newest status counter the phone holds
+    8      sh     uint8, how long it has held it, 4 ms steps (255 = saturated)
+    9-10   a      int16: drive left x 10000 | arm hold_ms (uint16) | speed index
+    11-12  b      int16: drive right x 10000
+    13-18  mac    HMAC-SHA256(K, "F" + bytes 0-12), first 6 bytes      = 19
 
-* the handshake (write WITH response, see the design doc for why)::
+  K = HMAC-SHA256(token, "walle-ble-v2|key|Nr|Np|pid"), 32 bytes, per
+  session (both nonces fresh). The phone time ``t`` is not carried (it is
+  diagnosis only).
 
-    LINK   0x10, version 1, tag uint16       (4 bytes)
-    AUTH   0x11, part 0..2, up to 18 bytes of pid(8) + mac(32)
+Robot to phone (TX, read; the reading central's own mailbox):
 
-Robot to phone, notifications on the TX characteristic, each with the tag
-the phone chose in LINK (notifications go to every subscribed central)::
-
-    HELLO   0x81, tag, nonce (16 bytes)                         19 bytes
-    AUTH_OK 0x82, tag                                            3 bytes
-    ERROR   0x83, tag, code                                      4 bytes
-    STATUS  0x84, tag, flags, rc+speed, tripped, hb_age u16,
-            echo_ts u32, battery cV u16, deadman ms u16,
-            speed cap %, sc u16                                 19 bytes
+* empty                                  nothing for this central yet
+* HELLO   ``0x81, robot nonce (16)``                                    17
+* ERROR   ``0x83, code``                                                 2
+* AUTH_OK ``0x82, HMAC(K, "A" + 0x82)[:6]``                              7
+* STATUS  ``0x84, flags, rc+speed, tripped, hb_age u16, battery cV u16,
+  sc u16, rx_seq u16, HMAC(K, "S" + bytes 0-11)[:6]``                   18
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 import struct
 from typing import Dict, List, Optional
@@ -46,10 +54,11 @@ from typing import Dict, List, Optional
 # 128-bit UUIDs of the WALL-E phone link service (random, 2026-12-17).
 SERVICE_UUID = "5a1e0001-77a1-4c3e-9d1f-6b2f0e7a1c55"
 RX_UUID = "5a1e0002-77a1-4c3e-9d1f-6b2f0e7a1c55"   # phone writes
-TX_UUID = "5a1e0003-77a1-4c3e-9d1f-6b2f0e7a1c55"   # robot notifies
+TX_UUID = "5a1e0003-77a1-4c3e-9d1f-6b2f0e7a1c55"   # phone reads its mailbox
 
 MAX_PACKET = 20          # ATT_MTU 23 - 3
-PROTO_VERSION = 1
+PROTO_VERSION = 2
+LABEL = "walle-ble-v2"
 
 KINDS = {1: "hb", 2: "drive", 3: "arm", 4: "disarm", 5: "estop",
          6: "clear_estop", 7: "speed"}
@@ -69,11 +78,15 @@ TRIPPED = ("", "estop", "deadman", "link_hold", "driver_left", "rc_override", "u
 ERRORS = {"unauthorized": 1, "bt_needs_token": 2, "busy": 3}
 ERROR_NAMES = {v: k for k, v in ERRORS.items()}
 
+MAC_LEN = 6
+NONCE_LEN = 16
 HOLD_STEP_MS = 4
 HOLD_SATURATED = 255
-_FRAME = struct.Struct("<BBIIHBhh")      # 17 bytes
-_STATUS = struct.Struct("<BHBBBHIHHBH")   # 19 bytes
-AUTH_BLOB = 40                           # pid 8 bytes + HMAC 32 bytes
+_BODY = struct.Struct("<BBIHBhh")          # 13 bytes
+FRAME_LEN = _BODY.size + MAC_LEN           # 19
+_STATUS = struct.Struct("<BBBBHHHH")        # 12 bytes
+STATUS_LEN = _STATUS.size + MAC_LEN        # 18
+AUTH_BLOB = 40                             # pid 8 bytes + HMAC 32 bytes
 AUTH_CHUNK = MAX_PACKET - 2
 
 
@@ -81,11 +94,29 @@ class FrameError(ValueError):
     pass
 
 
-def _u16(v, none=0xFFFF):
-    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-        return none
-    return max(0, min(none - 1, int(v)))
+# -- keys and MACs -------------------------------------------------------------
 
+def ble_auth_mac(token: str, nr_hex: str, np_hex: str, pid: str) -> str:
+    """The phone's handshake answer (hex). Same formula in the page."""
+    msg = "%s|auth|%s|%s|%s" % (LABEL, nr_hex, np_hex, pid)
+    return hmac.new(token.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def session_key(token: str, nr_hex: str, np_hex: str, pid: str) -> bytes:
+    """Per-session MAC key K from the token and BOTH nonces."""
+    msg = "%s|key|%s|%s|%s" % (LABEL, nr_hex, np_hex, pid)
+    return hmac.new(token.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def mac6(key: bytes, prefix: bytes, body: bytes) -> bytes:
+    return hmac.new(key, prefix + body, hashlib.sha256).digest()[:MAC_LEN]
+
+
+def _check(key: bytes, prefix: bytes, body: bytes, tag: bytes) -> bool:
+    return hmac.compare_digest(mac6(key, prefix, body), tag)
+
+
+# -- phone packets ----------------------------------------------------------------
 
 def _unit_i16(v) -> int:
     v = float(v)
@@ -94,10 +125,8 @@ def _unit_i16(v) -> int:
     return int(round(max(-1.0, min(1.0, v)) * 10000))
 
 
-# -- phone frames ------------------------------------------------------------
-
-def encode_frame(msg: dict) -> bytes:
-    """Python twin of the page's bleEncodeFrame (tests, tools)."""
+def encode_frame(msg: dict, key: bytes) -> bytes:
+    """Python twin of the page's frame encoder (tests, tools)."""
     kind = KIND_CODE[msg["type"]]
     flags = 0
     a = b = 0
@@ -116,24 +145,26 @@ def encode_frame(msg: dict) -> bytes:
     elif msg["type"] == "speed":
         lvl = msg.get("level")
         a = SPEED_LEVELS.index(lvl) if lvl in SPEED_LEVELS else -1
-    t = int(math.floor(msg.get("t", 0.0))) & 0xFFFFFFFF
-    return _FRAME.pack(kind, flags, int(msg["seq"]) & 0xFFFFFFFF, t, int(sc) & 0xFFFF,
-                       sh_b, a, b)
+    body = _BODY.pack(kind, flags, int(msg["seq"]) & 0xFFFFFFFF, int(sc) & 0xFFFF, sh_b, a, b)
+    return body + mac6(key, b"F", body)
 
 
-def decode_frame(data: bytes) -> dict:
-    """One command frame to the JSON message the hub takes (no ``pid``).
+def decode_frame(data: bytes, key: bytes) -> dict:
+    """Verify (constant time) and decode one command frame.
 
-    Raises FrameError for a packet of the wrong length or kind. The hub's
-    ``normalize_frame`` still checks every field afterwards.
+    Returns the JSON message the hub takes (no ``pid``, no ``t``). Raises
+    FrameError("mac") for a bad MAC, FrameError for a bad length or kind.
     """
-    if len(data) != _FRAME.size:
+    if len(data) != FRAME_LEN:
         raise FrameError("length %d" % len(data))
-    kind, flags, seq, t, sc, sh_b, a, b = _FRAME.unpack(data)
+    body, tag = data[:_BODY.size], data[_BODY.size:]
+    if not _check(key, b"F", body, tag):
+        raise FrameError("mac")
+    kind, flags, seq, sc, sh_b, a, b = _BODY.unpack(body)
     mtype = KINDS.get(kind)
     if mtype is None:
         raise FrameError("kind %d" % kind)
-    msg = {"type": mtype, "seq": seq, "t": float(t)}
+    msg = {"type": mtype, "seq": seq}
     if flags & FLAG_SC:
         msg["sc"] = sc
         # 255 means "held 1020 ms or more": over STATUS_HOLD_MAX_MS, so OLD.
@@ -149,8 +180,17 @@ def decode_frame(data: bytes) -> dict:
     return msg
 
 
-def encode_link(tag: int) -> bytes:
-    return struct.pack("<BBH", K_LINK, PROTO_VERSION, tag & 0xFFFF)
+def encode_link(np: bytes) -> bytes:
+    if len(np) != NONCE_LEN:
+        raise FrameError("phone nonce")
+    return bytes([K_LINK, PROTO_VERSION]) + np
+
+
+def parse_link(data: bytes) -> str:
+    """Phone nonce (hex) of a LINK packet, or FrameError."""
+    if len(data) != 2 + NONCE_LEN or data[0] != K_LINK or data[1] != PROTO_VERSION:
+        raise FrameError("link")
+    return data[2:].hex()
 
 
 def auth_parts(pid_hex: str, mac_hex: str) -> List[bytes]:
@@ -186,29 +226,35 @@ class AuthAssembler:
         return None
 
 
-# -- robot notifications -----------------------------------------------------
+# -- robot mailbox packets ------------------------------------------------------
 
-def encode_hello(tag: int, nonce_hex: str) -> bytes:
+def encode_hello(nonce_hex: str) -> bytes:
     nonce = bytes.fromhex(nonce_hex)
-    if len(nonce) != 16:
+    if len(nonce) != NONCE_LEN:
         raise FrameError("nonce")
-    return struct.pack("<BH", N_HELLO, tag & 0xFFFF) + nonce
+    return bytes([N_HELLO]) + nonce
 
 
-def encode_auth_ok(tag: int) -> bytes:
-    return struct.pack("<BH", N_AUTH_OK, tag & 0xFFFF)
+def encode_auth_ok(key: bytes) -> bytes:
+    return bytes([N_AUTH_OK]) + mac6(key, b"A", bytes([N_AUTH_OK]))
 
 
-def encode_error(tag: int, error: str) -> bytes:
-    return struct.pack("<BHB", N_ERROR, tag & 0xFFFF, ERRORS.get(error, 0))
+def encode_error(error: str) -> bytes:
+    return bytes([N_ERROR, ERRORS.get(error, 0)])
 
 
-def encode_status(tag: int, st: dict) -> bytes:
-    """Compress the wall-e status JSON to the fields the page acts on."""
+def _u16(v, none=0xFFFF):
+    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return none
+    return max(0, min(none - 1, int(v)))
+
+
+def encode_status(st: dict, key: bytes, rx_seq: int) -> bytes:
+    """The fields the page acts on, with the session MAC."""
     flags = 0
-    for bit, key in ((0, "armed"), (1, "estop_latched"), (2, "estop_clear_gated"),
-                     (3, "link_hold"), (4, "has_driver"), (5, "is_driver")):
-        if st.get(key):
+    for bit, k in ((0, "armed"), (1, "estop_latched"), (2, "estop_clear_gated"),
+                   (3, "link_hold"), (4, "has_driver"), (5, "is_driver")):
+        if st.get(k):
             flags |= 1 << bit
     rc = st.get("rc_state")
     rcb = 0
@@ -224,40 +270,35 @@ def encode_status(tag: int, st: dict) -> bytes:
         sc = 0
     tr = st.get("tripped_reason") or ""
     tripped = TRIPPED.index(tr) if tr in TRIPPED else 255
-    echo = st.get("echo_ts")
-    echo_u = 0xFFFFFFFF
-    if isinstance(echo, (int, float)) and not isinstance(echo, bool) and math.isfinite(echo):
-        echo_u = int(math.floor(echo)) & 0xFFFFFFFF
-        if echo_u == 0xFFFFFFFF:
-            echo_u = 0xFFFFFFFE
     bv = st.get("battery_v")
-    batt = _u16(None if bv is None else round(bv * 100))
-    cap = st.get("speed_cap")
-    cap_b = 255 if not isinstance(cap, (int, float)) or isinstance(cap, bool) \
-        else max(0, min(254, int(round(cap * 100))))
-    return _STATUS.pack(N_STATUS, tag & 0xFFFF, flags, rcb, tripped,
-                        _u16(st.get("heartbeat_age_ms")), echo_u, batt,
-                        _u16(st.get("deadman_ms")), cap_b, sc)
+    batt = _u16(None if not isinstance(bv, (int, float)) or isinstance(bv, bool)
+                else round(bv * 100))
+    body = _STATUS.pack(N_STATUS, flags, rcb, tripped, _u16(st.get("heartbeat_age_ms")),
+                        batt, sc, int(rx_seq) & 0xFFFF)
+    return body + mac6(key, b"S", body)
 
 
-def decode_notify(data: bytes) -> Dict:
-    """Python twin of the page's bleDecodeNotify (tests)."""
+def decode_read(data: bytes, key: Optional[bytes] = None) -> Dict:
+    """Python twin of the page's mailbox parser (tests). With ``key`` the
+    AUTH_OK and STATUS MACs are checked (``mac_ok``)."""
     if not data:
-        raise FrameError("empty")
+        return {"type": "empty"}
     k = data[0]
-    if k == N_HELLO and len(data) == 19:
-        return {"type": "hello", "tag": struct.unpack_from("<H", data, 1)[0],
-                "nonce": data[3:].hex()}
-    if k == N_AUTH_OK and len(data) == 3:
-        return {"type": "auth_ok", "tag": struct.unpack_from("<H", data, 1)[0]}
-    if k == N_ERROR and len(data) == 4:
-        _, tag, code = struct.unpack("<BHB", data)
-        return {"type": "error", "tag": tag, "error": ERROR_NAMES.get(code, "error")}
-    if k == N_STATUS and len(data) == _STATUS.size:
-        (_, tag, flags, rcb, tripped, hb, echo, batt, dm, cap, sc) = _STATUS.unpack(data)
+    if k == N_HELLO and len(data) == 1 + NONCE_LEN:
+        return {"type": "hello", "nonce": data[1:].hex()}
+    if k == N_ERROR and len(data) == 2:
+        return {"type": "error", "error": ERROR_NAMES.get(data[1], "error")}
+    if k == N_AUTH_OK and len(data) == 1 + MAC_LEN:
+        out = {"type": "auth_ok"}
+        if key is not None:
+            out["mac_ok"] = _check(key, b"A", data[:1], data[1:])
+        return out
+    if k == N_STATUS and len(data) == STATUS_LEN:
+        body = data[:_STATUS.size]
+        (_, flags, rcb, tripped, hb, batt, sc, rx) = _STATUS.unpack(body)
         sp = rcb >> 4
-        return {
-            "type": "status", "tag": tag, "compact": True,
+        out = {
+            "type": "status", "compact": True,
             "armed": bool(flags & 1), "estop_latched": bool(flags & 2),
             "estop_clear_gated": bool(flags & 4), "link_hold": bool(flags & 8),
             "has_driver": bool(flags & 16), "is_driver": bool(flags & 32),
@@ -265,10 +306,11 @@ def decode_notify(data: bytes) -> Dict:
             "speed_level": SPEED_LEVELS[sp] if sp < len(SPEED_LEVELS) else None,
             "tripped_reason": (TRIPPED[tripped] or None) if tripped < len(TRIPPED) else "other",
             "heartbeat_age_ms": None if hb == 0xFFFF else hb,
-            "echo_ts": None if echo == 0xFFFFFFFF else echo,
             "battery_v": None if batt == 0xFFFF else batt / 100.0,
-            "deadman_ms": None if dm == 0xFFFF else dm,
-            "speed_cap": None if cap == 255 else cap / 100.0,
             "sc": sc if flags & 128 else None,
+            "rx_seq": rx,
         }
-    raise FrameError("notify kind %d length %d" % (k, len(data)))
+        if key is not None:
+            out["mac_ok"] = _check(key, b"S", body, data[_STATUS.size:])
+        return out
+    raise FrameError("read kind %d length %d" % (k, len(data)))

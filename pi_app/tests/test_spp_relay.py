@@ -167,6 +167,26 @@ def test_conn_table_refusal_evicts_nothing():
     assert t.admit("c", 1.1) == (True, ["a"])
 
 
+def test_conn_table_failed_address_cools_down():
+    """Round-3 review: an address whose handshake failed gets no
+    unauthenticated slot for COOLDOWN_S."""
+    t = spp.ConnTable()
+    assert t.admit("a1", 0.0, addr="AA")[0]
+    t.remove("a1")
+    t.penalize("AA", 0.0)
+    assert t.admit("a2", 1.0, addr="AA") == (False, [])
+    assert t.admit("b1", 1.0, addr="BB")[0]
+    assert t.admit("a3", spp.COOLDOWN_S + 0.1, addr="AA")[0]
+
+
+def test_conn_table_age_counts_from_the_transport_connection():
+    t = spp.ConnTable()
+    t.admit("x1", 5.0, opened=0.0)          # connected at 0, admitted at 5
+    t.admit("x2", 5.0, opened=0.0)
+    ok, ev = t.admit("phone", 5.1)
+    assert ok and ev == ["x1"]
+
+
 class _ChoppySock:
     """send() takes at most 3 bytes, like a congested RFCOMM socket."""
 

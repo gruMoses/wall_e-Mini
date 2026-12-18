@@ -2148,9 +2148,11 @@ function linkView(now, atWifi, atBt, t0, atBle) {
     overlay: !up && now - t0 > 2000
   };
 }
-/* BLE frames (pi_app/io/ble_link_proto.py has the byte tables and the
-   Python twin; test_ble_link.py checks both ways). Every packet fits 20
-   bytes, so the smallest ATT MTU (23) works without an MTU exchange. */
+/* BLE packets, version 2 (pi_app/io/ble_link_proto.py has the byte tables
+   and the Python twin; test_ble_link.py checks both ways). Every packet fits
+   20 bytes. The phone READS its own mailbox (no notifications: BlueZ sends
+   those to every central). Every frame carries a 6-byte HMAC keyed with the
+   session key K (token + both nonces); every status the robot answers too. */
 var BLE_KINDS = {hb: 1, drive: 2, arm: 3, disarm: 4, estop: 5, clear_estop: 6, speed: 7};
 var BLE_SPEEDS = ['slow', 'normal', 'fast'];
 var BLE_TRIPPED = ['', 'estop', 'deadman', 'link_hold', 'driver_left', 'rc_override', 'user'];
@@ -2159,11 +2161,11 @@ function bleUnit(v) {
   if (!isFinite(v)) v = 0;
   return Math.round(Math.max(-1, Math.min(1, v)) * 10000);
 }
-/* A command frame, 17 bytes, or null when it cannot be encoded. */
-function bleEncodeFrame(o) {
+/* The 13 bytes of a command frame before its MAC, or null. */
+function bleEncodeBody(o) {
   var k = BLE_KINDS[o.type];
   if (!k || typeof o.seq !== 'number' || !(o.seq >= 0) || o.seq > 0xffffffff) return null;
-  var d = new DataView(new ArrayBuffer(17));
+  var d = new DataView(new ArrayBuffer(13));
   var flags = 0, a = 0, r = 0;
   if (o.rc_in_hand) flags |= 1;
   var hasSc = typeof o.sc === 'number' && typeof o.sh === 'number';
@@ -2176,19 +2178,19 @@ function bleEncodeFrame(o) {
   d.setUint8(0, k);
   d.setUint8(1, flags);
   d.setUint32(2, o.seq, true);
-  d.setUint32(6, Math.floor(Math.max(0, Number(o.t) || 0)) % 4294967296, true);
-  d.setUint16(10, hasSc ? (o.sc & 0xffff) : 0, true);
-  d.setUint8(12, hasSc ? Math.min(255, Math.floor(Math.max(0, o.sh) / 4)) : 0);
-  d.setInt16(13, a, true);
-  d.setInt16(15, r, true);
+  d.setUint16(6, hasSc ? (o.sc & 0xffff) : 0, true);
+  d.setUint8(8, hasSc ? Math.min(255, Math.floor(Math.max(0, o.sh) / 4)) : 0);
+  d.setInt16(9, a, true);
+  d.setInt16(11, r, true);
   return Array.prototype.slice.call(new Uint8Array(d.buffer));
 }
-function bleLinkFrame(tag) { return [0x10, 1, tag & 0xff, (tag >> 8) & 0xff]; }
+function bleLinkFrame(np) { return [0x10, 2].concat(np); }
 function bleHexBytes(h) {
   var out = [];
   for (var i = 0; i + 1 < h.length; i += 2) out.push(parseInt(h.substr(i, 2), 16));
   return out;
 }
+function bleHex(arr) { return arr.map(function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
 /* The handshake answer: pid (8 bytes) + HMAC (32 bytes) in parts of 18. */
 function bleAuthParts(pidHex, macHex) {
   var blob = bleHexBytes(pidHex).concat(bleHexBytes(macHex));
@@ -2196,42 +2198,88 @@ function bleAuthParts(pidHex, macHex) {
   for (var i = 0, o = 0; o < blob.length; i++, o += 18) parts.push([0x11, i].concat(blob.slice(o, o + 18)));
   return parts;
 }
-/* One notification to an object shaped like the Wi-Fi messages, or null. */
-function bleDecodeNotify(a) {
+/* One mailbox read: {type, ..., body, mac} (MAC not checked here), or null. */
+function bleParseRead(a) {
   var n = a.length;
-  if (!n) return null;
+  if (!n) return {type: 'empty'};
   var d = new DataView(new Uint8Array(a).buffer);
   var k = a[0];
-  function hx(arr) { return arr.map(function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
-  if (k === 0x81 && n === 19) return {type: 'hello', tag: d.getUint16(1, true), nonce: hx(a.slice(3))};
-  if (k === 0x82 && n === 3) return {type: 'auth_ok', tag: d.getUint16(1, true)};
-  if (k === 0x83 && n === 4) {
-    return {type: 'error', tag: d.getUint16(1, true),
-            error: ({1: 'unauthorized', 2: 'bt_needs_token', 3: 'busy'})[a[3]] || 'error'};
-  }
-  if (k === 0x84 && n === 19) {
-    var f = a[3], rcb = a[4], tr = a[5], sp = rcb >> 4;
-    var hb = d.getUint16(6, true), echo = d.getUint32(8, true), bat = d.getUint16(12, true);
-    var dm = d.getUint16(14, true), cap = a[16];
+  if (k === 0x81 && n === 17) return {type: 'hello', nonce: bleHex(a.slice(1))};
+  if (k === 0x83 && n === 2) return {type: 'error', error: ({1: 'unauthorized', 2: 'bt_needs_token', 3: 'busy'})[a[1]] || 'error'};
+  if (k === 0x82 && n === 7) return {type: 'auth_ok', body: a.slice(0, 1), mac: a.slice(1)};
+  if (k === 0x84 && n === 18) {
+    var f = a[1], rcb = a[2], tr = a[3], sp = rcb >> 4;
+    var hb = d.getUint16(4, true), bat = d.getUint16(6, true);
     return {
-      type: 'status', tag: d.getUint16(1, true), compact: true,
+      type: 'status', compact: true, body: a.slice(0, 12), mac: a.slice(12),
       armed: !!(f & 1), estop_latched: !!(f & 2), estop_clear_gated: !!(f & 4),
       link_hold: !!(f & 8), has_driver: !!(f & 16), is_driver: !!(f & 32),
       rc_state: (f & 64) ? [!!(rcb & 1), !!(rcb & 2)] : null,
       speed_level: sp < BLE_SPEEDS.length ? BLE_SPEEDS[sp] : null,
       tripped_reason: tr < BLE_TRIPPED.length ? (BLE_TRIPPED[tr] || null) : 'other',
       heartbeat_age_ms: hb === 0xffff ? null : hb,
-      echo_ts: echo === 0xffffffff ? null : echo,
       battery_v: bat === 0xffff ? null : bat / 100,
-      deadman_ms: dm === 0xffff ? null : dm,
-      speed_cap: cap === 255 ? null : cap / 100,
-      sc: (f & 128) ? d.getUint16(17, true) : null
+      sc: (f & 128) ? d.getUint16(8, true) : null,
+      rx_seq: d.getUint16(10, true)
     };
   }
   return null;
 }
+/* The page's handshake gate (round-3 review). st: {phase, answered}; phase
+   'link' (LINK written, waiting for HELLO), 'auth' (answer written),
+   'up'. It answers ONE HELLO, only in its own handshake, never after
+   auth_ok; an ERROR outside its handshake is ignored; an ERROR in it means
+   retry later. Nothing here can change the saved CONNECT choice. */
+function bleHandshake(st, m) {
+  if (!m) return {st: st, act: 'none'};
+  if (m.type === 'hello') {
+    if (st.phase === 'link' && !st.answered) return {st: {phase: 'auth', answered: true}, act: 'answer'};
+    return {st: st, act: 'none'};
+  }
+  if (m.type === 'auth_ok') {
+    if (st.phase === 'auth') return {st: st, act: 'check_auth_ok'};
+    return {st: st, act: 'none'};
+  }
+  if (m.type === 'error') {
+    if (st.phase === 'link' || st.phase === 'auth') return {st: st, act: 'retry', reason: m.error};
+    return {st: st, act: 'none'};
+  }
+  return {st: st, act: 'none'};
+}
+/* A verified status counts for the link only when it is new (another
+   counter than the last one read) and the robot has seen this link's recent
+   frames (rx_seq within 50 of the newest sequence number written on it). */
+function bleStatusFresh(m, lastSc, lastSent) {
+  if (m.sc == null || m.sc === lastSc) return false;
+  return ((lastSent - m.rx_seq) & 0xffff) < 50;
+}
 /* Reconnect delay after the n-th failure in a row: 0.5, 1, 2, 4, 5, 5 ... s. */
 function bleBackoffMs(n) { return Math.min(5000, 500 * Math.pow(2, Math.max(0, n))); }
+/* HMAC-SHA256 helpers (crypto.subtle: the browser, and node for the tests). */
+function bleHmacRaw(keyBytes, dataBytes) {
+  return crypto.subtle.importKey('raw', new Uint8Array(keyBytes), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign'])
+    .then(function (k) { return crypto.subtle.sign('HMAC', k, new Uint8Array(dataBytes)); })
+    .then(function (buf) { return Array.prototype.slice.call(new Uint8Array(buf)); });
+}
+function bleUtf8(s) { return Array.prototype.slice.call(new TextEncoder().encode(s)); }
+/* Session key K and the auth answer, from the token and both nonces. */
+function bleKeys(token, nrHex, npHex, pid) {
+  var tk = bleUtf8(token);
+  return Promise.all([
+    bleHmacRaw(tk, bleUtf8('walle-ble-v2|key|' + nrHex + '|' + npHex + '|' + pid)),
+    bleHmacRaw(tk, bleUtf8('walle-ble-v2|auth|' + nrHex + '|' + npHex + '|' + pid))
+  ]).then(function (r) { return {key: r[0], authHex: bleHex(r[1])}; });
+}
+/* 6-byte MAC: HMAC(K, prefix + body). Prefixes: F frame, S status, A auth_ok. */
+function bleMac6(key, prefix, body) {
+  return bleHmacRaw(key, [prefix.charCodeAt(0)].concat(body)).then(function (m) { return m.slice(0, 6); });
+}
+function bleSameBytes(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  var x = 0;
+  for (var i = 0; i < a.length; i++) x |= a[i] ^ b[i];
+  return x === 0;
+}
 /* Round-trip age bound (2026-12-17 second review, phone_link.py): every
    status carries a counter sc; every frame carries the newest counter the
    page holds and how long it has held it (sh, ms). Take a status counter
@@ -3100,44 +3148,63 @@ connect();
 })();
 </script>
 <script>
-/* BLE link (2026-12-17, docs/phone_bluetooth_link_design.md section 6).
-   Web Bluetooth GATT to the robot's wall-e-ble service. Datagrams: a lost
-   packet is skipped, never queued behind a stalled one. Handshake as on
-   serial (nonce, HMAC of the drive token), with write-with-response for the
-   handshake packets and write-without-response for every command frame.
-   Every message send() puts on Wi-Fi and serial also goes out here, so the
-   E-STOP and disarm repeats cover this link too. */
+/* BLE link (2026-12-17, docs/phone_bluetooth_link_design.md section 6),
+   version 2 after the round-3 review. Web Bluetooth GATT to the robot's
+   wall-e-ble service. The page writes frames without response (a lost one
+   is skipped, never queued) and READS its own mailbox for the handshake and
+   the statuses. Every frame and every status carries a MAC with the
+   session key. Every message send() puts on Wi-Fi and serial also goes out
+   here, so the E-STOP and disarm repeats cover this link too. */
 (function () {
   var SVC = '5a1e0001-77a1-4c3e-9d1f-6b2f0e7a1c55';
   var RXU = '5a1e0002-77a1-4c3e-9d1f-6b2f0e7a1c55';
   var TXU = '5a1e0003-77a1-4c3e-9d1f-6b2f0e7a1c55';
+  var READ_UP_MS = 200, READ_HS_MS = 100;
   function $(id) { return document.getElementById(id); }
   var has = !!(navigator.bluetooth && window.crypto && window.crypto.subtle);
-  var enc = new TextEncoder();
-  var device = null, rx = null, tx = null, tag = 0;
+  var device = null, rx = null, tx = null, gen = 0;
+  var hs = {phase: 'off', answered: false}, np = null, key = null, pending = null;
   var authed = false, wanted = false, connecting = false;
-  var phase = 'off', note = '', fails = 0, retryTmr = null, hsTmr = null, authedAt = 0;
-  var nWrites = 0, nWriteErr = 0;
+  var note = '', fails = 0, retryTmr = null, hsTmr = null, authedAt = 0;
+  var lastSc = null, lastSent = 0, lastRead = 0;
+  var nWrites = 0, nWriteErr = 0, nBadMac = 0;
+  /* Only the CONNECT / DISCONNECT button changes this saved choice. */
   try { wanted = localStorage.getItem('walle-ble-wanted') === '1'; } catch (_) {}
   function save() { try { localStorage.setItem('walle-ble-wanted', wanted ? '1' : '0'); } catch (_) {} }
 
-  /* One write in flight, newest frame of each kind wins (btQueuePush):
-     a neutral, a disarm and an E-STOP always go out. */
-  var queue = [], inflight = false;
+  /* One GATT operation in flight (Chrome on Android allows one): the newest
+     frame of each kind (btQueuePush), or a mailbox read when one is due. */
+  var queue = [], busy = false;
   function pump() {
-    if (inflight || !rx || !authed || !queue.length) return;
-    var it = queue.shift();
-    inflight = true;
-    var data = new Uint8Array(it.bytes);
-    var p = rx.writeValueWithoutResponse ? rx.writeValueWithoutResponse(data) : rx.writeValue(data);
-    p.then(function () { inflight = false; nWrites++; pump(); },
-           function () { inflight = false; nWriteErr++; setTimeout(pump, 30); });
+    if (busy || !rx || !tx) return;
+    var g = gen, now = performance.now();
+    var readDue = now - lastRead >= (authed ? READ_UP_MS : READ_HS_MS);
+    if (authed && queue.length && !(readDue && queue.length < 2)) {
+      var it = queue.shift();
+      busy = true;
+      bleMac6(key, 'F', it.body).then(function (mac) {
+        if (g !== gen || !rx) throw new Error('gone');
+        var data = new Uint8Array(it.body.concat(mac));
+        return rx.writeValueWithoutResponse ? rx.writeValueWithoutResponse(data) : rx.writeValue(data);
+      }).then(function () { nWrites++; if (((it.seq - lastSent) & 0xffff) < 0x8000) lastSent = it.seq; },
+              function () { nWriteErr++; })
+        .then(function () { busy = false; if (g === gen) setTimeout(pump, 0); });
+      return;
+    }
+    if (readDue && hs.phase !== 'off') {
+      busy = true; lastRead = now;
+      tx.readValue().then(function (v) {
+        if (g !== gen) return;
+        onRead(Array.prototype.slice.call(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)), g);
+      }, function () {}).then(function () { busy = false; if (g === gen) setTimeout(pump, 0); });
+    }
   }
+  setInterval(pump, 50);
   window.__bleSend = function (o, kind) {
     if (!authed || !rx) return;
-    var b = bleEncodeFrame(o);
+    var b = bleEncodeBody(o);
     if (!b) return;
-    queue = btQueuePush(queue, {kind: kind, bytes: b});
+    queue = btQueuePush(queue, {kind: kind, body: b, seq: o.seq & 0xffff});
     pump();
   };
 
@@ -3153,89 +3220,105 @@ connect();
     btn.disabled = false;
     btn.textContent = wanted ? 'DISCONNECT BLE' : 'CONNECT BLE';
     btn.className = 'mbtn wide ' + (wanted ? 'stop' : 'go');
-    var counts = ' ' + nWrites + ' frames sent, ' + nWriteErr + ' write errors.';
+    var counts = ' ' + nWrites + ' frames sent, ' + nWriteErr + ' write errors, ' + nBadMac + ' bad status MACs.';
     if (authed && linkUp('ble')) { badge('UP', 'ok'); $('m-ble-line').textContent = 'BLE carries the drive.' + counts; return; }
-    if (authed) { badge('STALLED', 'warn'); $('m-ble-line').textContent = 'Connected, no status for over 1 s.' + counts; return; }
-    var t = {off: 'OFF', connecting: 'CONNECTING', handshake: 'HANDSHAKE', error: 'NOT CONNECTED'}[phase] || phase;
-    badge(t, phase === 'error' ? 'bad' : '');
+    if (authed) { badge('STALLED', 'warn'); $('m-ble-line').textContent = 'Connected, no fresh status for over 1 s.' + counts; return; }
+    var t = {off: 'OFF', link: 'HANDSHAKE', auth: 'HANDSHAKE'}[hs.phase] || 'NOT CONNECTED';
+    if (connecting) t = 'CONNECTING';
+    badge(t, (!connecting && wanted && hs.phase === 'off') ? 'bad' : '');
     $('m-ble-line').textContent = note || (wanted ? 'Reconnecting.' : 'Off.');
   }
-  function setPhase(p, n) { phase = p; if (n != null) note = n; render(); }
 
-  function hmacHex(keyStr, msg) {
-    return crypto.subtle.importKey('raw', enc.encode(keyStr), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign'])
-      .then(function (key) { return crypto.subtle.sign('HMAC', key, enc.encode(msg)); })
-      .then(function (buf) {
-        return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
-      });
-  }
-  function writeSeq(parts) {   /* handshake packets, with response, in order */
+  function writeSeq(parts, g) {   /* handshake packets, with response, in order */
     return parts.reduce(function (p, part) {
-      return p.then(function () { if (rx) return rx.writeValueWithResponse(new Uint8Array(part)); });
+      return p.then(function () {
+        if (g !== gen || !rx) throw new Error('gone');
+        return rx.writeValueWithResponse(new Uint8Array(part));
+      });
     }, Promise.resolve());
   }
 
-  function onNotify(ev) {
-    var v = ev.target.value;
-    var m = bleDecodeNotify(Array.prototype.slice.call(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)));
-    if (!m || m.tag !== tag) return;   /* notifications reach every subscribed central */
-    if (m.type === 'hello') {
-      if (!TOKEN) { wanted = false; save(); drop('Needs the drive token.'); return; }
-      hmacHex(TOKEN, 'walle-bt-v1|' + m.nonce + '|' + PID).then(function (mac) {
-        return writeSeq(bleAuthParts(PID, mac));
-      }).catch(function (e) { drop('Handshake write failed: ' + ((e && e.message) || e)); });
-    } else if (m.type === 'auth_ok') {
-      authed = true; fails = 0; authedAt = performance.now();
-      if (hsTmr) { clearTimeout(hsTmr); hsTmr = null; }
-      setPhase('up', '');
-      window.__updateConnected();
-    } else if (m.type === 'error') {
-      if (m.error === 'unauthorized' || m.error === 'bt_needs_token') { wanted = false; save(); }
-      drop('Robot refused: ' + m.error);
-    } else if (m.type === 'status' && authed) {
-      window.__onStatus(m, 'ble');
+  function onRead(bytes, g) {
+    var m = bleParseRead(bytes);
+    if (!m || m.type === 'empty') return;
+    if (m.type === 'status') {
+      if (!authed) return;
+      bleMac6(key, 'S', m.body).then(function (mac) {
+        if (g !== gen || !authed) return;
+        if (!bleSameBytes(mac, m.mac)) { nBadMac++; return; }
+        if (!bleStatusFresh(m, lastSc, lastSent)) return;
+        lastSc = m.sc;
+        window.__onStatus(m, 'ble');
+      });
+      return;
+    }
+    var r = bleHandshake(hs, m);
+    hs = r.st;
+    if (r.act === 'answer') {
+      if (!TOKEN) { drop('Needs the drive token.'); return; }
+      bleKeys(TOKEN, m.nonce, bleHex(np), PID).then(function (k) {
+        if (g !== gen) return;
+        pending = k.key;
+        return writeSeq(bleAuthParts(PID, k.authHex), g);
+      }).catch(function (e) { if (g === gen) drop('Handshake write failed: ' + ((e && e.message) || e)); });
+    } else if (r.act === 'check_auth_ok') {
+      if (!pending) return;
+      var k = pending;
+      bleMac6(k, 'A', m.body).then(function (mac) {
+        if (g !== gen || authed) return;
+        if (!bleSameBytes(mac, m.mac)) { drop('Handshake answer did not verify.'); return; }
+        key = k; authed = true; fails = 0; authedAt = performance.now(); lastSc = null;
+        hs = {phase: 'up', answered: true};
+        if (hsTmr) { clearTimeout(hsTmr); hsTmr = null; }
+        note = '';
+        render();
+        window.__updateConnected();
+      });
+    } else if (r.act === 'retry') {
+      /* Never changes the saved choice: shows why and retries with backoff. */
+      drop('Robot answered: ' + r.reason + '; retrying.');
     }
   }
-  function onDisconnected() { if (device) drop(note || 'Link lost.', true); }
+  function onDisconnected() { if (device && hs.phase !== 'off') drop(note || 'Link lost.', true); }
 
   function start(dev) {
     if (connecting || authed) return;
     connecting = true;
+    var g = ++gen;
     if (device && device !== dev) device.removeEventListener('gattserverdisconnected', onDisconnected);
     device = dev;
     device.removeEventListener('gattserverdisconnected', onDisconnected);
     device.addEventListener('gattserverdisconnected', onDisconnected);
-    setPhase('connecting', '');
+    note = ''; render();
     dev.gatt.connect().then(function (srv) { return srv.getPrimaryService(SVC); })
       .then(function (svc) { return Promise.all([svc.getCharacteristic(RXU), svc.getCharacteristic(TXU)]); })
       .then(function (cs) {
-        rx = cs[0];
-        if (tx) tx.removeEventListener('characteristicvaluechanged', onNotify);
-        tx = cs[1];
-        tx.removeEventListener('characteristicvaluechanged', onNotify);
-        tx.addEventListener('characteristicvaluechanged', onNotify);
-        return tx.startNotifications();
+        if (g !== gen) throw new Error('gone');
+        rx = cs[0]; tx = cs[1];
+        np = Array.prototype.slice.call(crypto.getRandomValues(new Uint8Array(16)));
+        pending = null; key = null;
+        hs = {phase: 'link', answered: false};
+        return rx.writeValueWithResponse(new Uint8Array(bleLinkFrame(np)));
       })
       .then(function () {
-        var a = new Uint16Array(1); crypto.getRandomValues(a); tag = a[0];
-        setPhase('handshake', '');
-        return rx.writeValueWithResponse(new Uint8Array(bleLinkFrame(tag)));
+        connecting = false; lastRead = 0; render(); pump();
+        hsTmr = setTimeout(function () { hsTmr = null; if (g === gen && !authed) drop('No handshake answer.'); }, 4000);
       })
-      .then(function () {
-        connecting = false;
-        hsTmr = setTimeout(function () { hsTmr = null; if (!authed) drop('No handshake answer.'); }, 4000);
-      })
-      .catch(function (e) { connecting = false; drop('Connect failed: ' + ((e && e.message) || e)); });
+      .catch(function (e) { if (g === gen) { connecting = false; drop('Connect failed: ' + ((e && e.message) || e)); } });
   }
-  /* Close this link; reconnect with a bounded backoff while wanted. */
+  /* Close this link; reconnect with a bounded backoff while wanted. Each try
+     is a new BLE connection (the robot takes one LINK per connection). */
   function drop(why, already) {
     var was = authed;
-    authed = false; connecting = false; rx = null; queue = []; inflight = false; statusAt.ble = 0;
+    gen++;
+    authed = false; connecting = false; rx = null; tx = null; queue = []; busy = false;
+    key = null; pending = null; hs = {phase: 'off', answered: false}; statusAt.ble = 0;
     if (hsTmr) { clearTimeout(hsTmr); hsTmr = null; }
     if (!already && device && device.gatt && device.gatt.connected) { try { device.gatt.disconnect(); } catch (_) {} }
     if (was) window.__updateConnected();
     if (!was) fails++;
-    setPhase(wanted ? 'error' : 'off', why || '');
+    note = why || '';
+    render();
     schedule();
   }
   function schedule() {
@@ -3252,18 +3335,19 @@ connect();
     if (navigator.bluetooth.getDevices) {
       navigator.bluetooth.getDevices().then(function (list) {
         var d = list.filter(function (x) { return x.name === 'walle'; })[0];
-        if (d) start(d); else setPhase('error', 'Tap CONNECT BLE (the browser forgot the device).');
-      }, function () { setPhase('error', 'Tap CONNECT BLE.'); });
+        if (d) start(d); else { note = 'Tap CONNECT BLE (the browser forgot the device).'; render(); }
+      }, function () { note = 'Tap CONNECT BLE.'; render(); });
     } else {
-      setPhase('error', 'Tap CONNECT BLE (this browser cannot reconnect after a reload).');
+      note = 'Tap CONNECT BLE (this browser cannot reconnect after a reload).';
+      render();
     }
   }
-  /* A link that stays connected but stops delivering statuses is dropped
-     and reopened (the header already stopped counting it after 1 s). */
+  /* A link that stays connected but brings no fresh, verified status is
+     dropped and reopened (the header already stopped counting it after 1 s). */
   setInterval(function () {
     if (!authed) return;
     var last = statusAt.ble || authedAt;
-    if (performance.now() - last > 3000) drop('No status for 3 s.');
+    if (performance.now() - last > 3000) drop('No fresh status for 3 s.');
   }, 500);
 
   $('m-ble-btn').addEventListener('click', function () {
@@ -3276,7 +3360,7 @@ connect();
     }
     wanted = true; save(); fails = 0;
     navigator.bluetooth.requestDevice({filters: [{services: [SVC]}]}).then(start, function (e) {
-      setPhase('error', 'Not connected: ' + ((e && e.message) || e));
+      note = 'Not connected: ' + ((e && e.message) || e); render();
     });
   });
   setInterval(render, 500);
