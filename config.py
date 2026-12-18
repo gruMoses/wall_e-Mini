@@ -751,39 +751,55 @@ class ObstacleAvoidanceConfig:
     # (fewer than min_valid_pct valid pixels, or fewer than the support
     # floor) the reader publishes "clear". On 2026-12-17 17:19:34-36 a gate
     # at dusk gave corridor_valid_pct 0.0-2.1 for ~2 s at 15 fps and the
-    # throttle scale stayed 1.0. Kevin's decision: the AUTONOMOUS modes
-    # (FOLLOW_ME, WAYPOINT_NAV, GATE_PASS, route legs) stop when the
-    # corridor has been blind this long; MANUAL is unchanged. "Blind" is
-    # the corridor's own reject rule, not a new threshold. False removes the
-    # rule (the autonomous modes then drive on "clear" as before).
+    # throttle scale stayed 1.0. Kevin's decisions (2026-12-17): the
+    # AUTONOMOUS modes (FOLLOW_ME, WAYPOINT_NAV, GATE_PASS, route legs) act
+    # when the corridor has been blind; MANUAL is unchanged; the action is
+    # a CRAWL, not a stop (asked "He is following you at dusk and his depth
+    # camera goes blind for a moment. What should he do?", answered "Slow
+    # to a crawl"). "Blind" is the corridor's own reject rule, not a new
+    # threshold. False removes the rule (the autonomous modes then drive on
+    # "clear" as before).
     blind_depth_floor_enabled: bool = True
-    # Time the corridor must be blind before the stop. The same budget as
-    # stale_timeout_s (no depth at all stops the autonomous modes after
-    # 0.5 s): a blind corridor carries no more information than a stale one.
-    # 0.5 s at FOLLOW_ME's top ground speed (1.31 m/s) is 0.66 m, at its
-    # usual 0.9 m/s 0.45 m, at the waypoint and gate-pass speeds (~0.4 m/s)
-    # 0.2 m. A blink of one or two frames (67-133 ms) never reaches it.
-    # Replay (arm logs 2026-12-10..17, tools/blind_depth/, docs/
-    # blind_depth_floor.md): 1.0 s would cut the dusk engagements from 1.14
-    # to 0.42 a minute of driving but lets the robot drive 1.3 m blind at
-    # top speed; 0.3 s gives 1.45 a minute.
+    # Blind-time bucket: blind time adds, measured time (effective valid
+    # share >= blind_depth_release_valid_pct) subtracts at
+    # blind_depth_drain_rate, thin time (8-10 %) holds; capped at
+    # blind_depth_engage_s. Engage when it is full (on a blind poll),
+    # release when it is empty. 0.5 s is the budget the system already gives
+    # to no depth at all (stale_timeout_s). Blind travel before the crawl:
+    # 0.66 m at FOLLOW_ME's top ground speed (1.31 m/s), about 0.2 m at the
+    # waypoint and gate-pass speeds. A blink of one or two frames (67-133 ms)
+    # never fills it. The bucket replaced a "measured gap restarts the count"
+    # rule that a 7-blind / 4-measured flicker (blind 64 % of the time)
+    # never engaged.
     blind_depth_engage_s: float = 0.5
-    # A measured stretch shorter than this does not restart the blind count,
-    # so a corridor that flickers between rejected and measured (the
-    # reading published as clear on most polls) still engages. 0.2 s = 3
-    # polls at 15 fps.
-    blind_depth_gap_s: float = 0.2
-    # Release: every sample measured with at least this valid share
-    # (hysteresis above the corridor's own 8 percent floor: with 8 the dusk
-    # replay engaged 29 times instead of 21, because an open dusk corridor
-    # can sit at 8.0-8.5 percent for minutes, 2026-12-15 17:05) ...
+    # 1.0: measured time counts as much as blind time, so a corridor that is
+    # blind more of the time than it is measured engages, and 0.5 s of
+    # measured depth empties a full bucket (the release). A corridor that
+    # is measured at least every other poll still gives an obstacle reading
+    # at >= 7 Hz.
+    blind_depth_drain_rate: float = 1.0
+    # Measured = effective valid share at least this (hysteresis above the
+    # corridor's own 8 percent floor: an open dusk corridor can sit at
+    # 8.0-8.5 percent for minutes, 2026-12-15 17:05, and must not chatter).
     blind_depth_release_valid_pct: float = 10.0
-    # ... for this long. The release then ramps through the slew limiter.
-    blind_depth_release_s: float = 0.5
-    # Forward scale cap while engaged in the autonomous modes: 0.0 = stop,
-    # the same as stale depth in the autonomous modes (stale_policy "stop").
-    # A pivot in place passes (forward part only, as at the 0.8 m stop).
-    blind_depth_autonomous_scale: float = 0.0
+    # Forward cap while engaged in the autonomous modes, in motor bytes of
+    # common mode (forward) above neutral. The command is min(what the mode
+    # and every other law asked, this): a cap, never a boost; turn
+    # (differential) passes as at the other obstacle laws. 13 bytes is what
+    # a blind MANUAL robot gets at full stick: the stale-depth floor
+    # manual_stale_throttle_scale 0.10 x 128 = 12.8, rounded 13 (stand
+    # 2026-12-17: full stick under that floor gave motor byte 139). So a
+    # blind autonomous robot is never faster than blind MANUAL at full
+    # stick. It is a real crawl: MEASURED on the ground (VESC wheel speed,
+    # ground-scaled by wheel_ground_scale, MANUAL at 139/139 on 2026-12-12
+    # 15:39:49-50 and 2026-12-13 10:59:52-53) 0.13-0.14 m/s, median 0.133 m/s
+    # over 99 steady log lines (84 of them under the stale floor on the stand
+    # 2026-12-17 16:39, also 0.133). The tracks turn from about 6 bytes
+    # (0.06 m/s), so 13 is not below what moves them; waypoint
+    # motor_deadband_byte is 12. It is above GATE_PASS stall_speed_mps
+    # (0.117 m/s): GATE_PASS therefore aborts on its own corridor_unmeasured
+    # when the rule engages (Controller._gate_pass_tick), it does not crawl.
+    blind_depth_crawl_byte: int = 13
     # At most one journal line per this many seconds for the rule's
     # engage/release lines (the count of skipped changes is in the next one).
     blind_depth_log_min_interval_s: float = 2.0

@@ -1556,7 +1556,8 @@ class OakDepthReader:
         # Corridor quality of the latest poll, written on EVERY poll, also
         # when the reading is rejected and published as clear (the stats
         # are not refreshed then). (monotonic ts, rejected, valid_pct,
-        # support_px) or None before the first poll. Read by the blind-depth
+        # support_px, person_masked_px, corridor_px) or None before the
+        # first poll. Read by the blind-depth
         # floor (pi_app/control/blind_depth_floor.py, 2026-12-17).
         self._corridor_quality: tuple | None = None
         # 2 s moving rates for the vision thread (2026-09-20): the 14:58 run
@@ -1810,20 +1811,24 @@ class OakDepthReader:
         with self._lock:
             return self._depth_state.stats
 
-    def get_corridor_quality(self) -> "tuple[bool, float, int, float] | None":
-        """(rejected, valid_pct, support_px, age_s) of the latest depth poll, or None.
+    def get_corridor_quality(self) -> "tuple[bool, float, int, float, int, int] | None":
+        """(rejected, valid_pct, support_px, age_s, masked_px, corridor_px) of
+        the latest depth poll, or None.
 
         Written on every poll, also when the corridor reading is rejected for
         too little valid depth and the distance is published as clear (the
-        DepthStats are not refreshed then). None before the first poll.
-        Thread-safe. Used by the blind-depth floor (2026-12-17).
+        DepthStats are not refreshed then). ``masked_px``: corridor pixels
+        with valid depth that the person mask zeroed; ``corridor_px``: the
+        corridor's pixel count. None before the first poll. Thread-safe.
+        Used by the blind-depth floor (2026-12-17).
         """
         with self._lock:
             q = self._corridor_quality
         if q is None:
             return None
-        ts, rejected, valid_pct, support = q
-        return bool(rejected), float(valid_pct), int(support), time.monotonic() - ts
+        ts, rejected, valid_pct, support, masked, corridor_px = q
+        return (bool(rejected), float(valid_pct), int(support), time.monotonic() - ts,
+                int(masked), int(corridor_px))
 
     def get_depth_reading(self) -> tuple[float, float, "DepthStats | None"]:
         """(min_distance_m, age_s, stats of THAT poll or None), in one lock. Thread-safe.
@@ -4227,12 +4232,24 @@ class OakDepthReader:
                     (p.bbox, float(getattr(p, "z_m", 0.0) or 0.0))
                     for p in self._det_state.persons if p.bbox
                 ]
+            # Pixels with VALID depth that the person mask zeroed (blind-depth
+            # floor input, 2026-12-17): the floor takes them out of the
+            # corridor when it judges whether a rejected corridor is blind or
+            # only filled by the person. Invalid pixels inside a box stay
+            # counted as invalid. None = nothing masked.
+            person_masked = None
             if person_boxes:
                 # Returns a copy: the shared raw_frame is never written.
+                band_unmasked = band
                 band = _mask_person_boxes(
                     band, person_boxes, y0, h, w,
                     float(getattr(self._obs_cfg, "person_mask_depth_margin_m", 0.0)),
                 )
+                if band is not band_unmasked:
+                    person_masked = (
+                        (band_unmasked > int(getattr(self._obs_cfg, "min_depth_mm", 600)))
+                        & (band == 0)
+                    )
 
             robot_half_mm = getattr(self._obs_cfg, "robot_width_m", 0.0) * 500.0
             min_depth_mm = int(getattr(self._obs_cfg, "min_depth_mm", 600))
@@ -4368,12 +4385,23 @@ class OakDepthReader:
 
             if corridor_rejected:
                 self._corridor_persistence.reset()
+            # Masked pixels inside the corridor. A zeroed pixel has depth 0,
+            # and depth 0 counts as inside the corridor (robot_half_mm path),
+            # so every masked pixel is in the corridor's pixel count; in the
+            # fixed-ROI path only the ROI columns count.
+            corridor_masked_px = 0
+            if person_masked is not None:
+                if robot_half_mm > 0:
+                    corridor_masked_px = int(person_masked.sum())
+                else:
+                    corridor_masked_px = int(person_masked[:, x0:x1].sum())
             # Blind-depth floor input: written before either publish path
             # below, so a rejected ("clear") poll is visible too.
             with self._lock:
                 self._corridor_quality = (
                     time.monotonic(), bool(corridor_rejected),
                     float(corridor_valid_pct), int(corridor_support_px),
+                    int(corridor_masked_px), int(corridor_pixel_count),
                 )
 
             # Canonical YOLO person/animal stop tier — see

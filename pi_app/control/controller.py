@@ -396,19 +396,21 @@ class Controller:
         )
         self._netting_partial_cap = float(getattr(_oa_cfg, "netting_mute_partial_cap", 0.60))
         # Blind-depth floor (2026-12-17, pi_app/control/blind_depth_floor.py):
-        # the autonomous modes stop when the corridor has rejected its reading
-        # (too little valid depth, published as clear) for engage_s. Ticked in
-        # every mode; applied in the autonomous modes only. MANUAL unchanged.
+        # the autonomous modes crawl (Kevin, 2026-12-17) when the corridor has
+        # rejected its reading (too little valid depth, published as clear)
+        # for engage_s. Ticked in every mode; applied in the autonomous modes
+        # only. MANUAL unchanged.
         self._blind_depth = BlindDepthFloor(
             enabled=bool(getattr(_oa_cfg, "blind_depth_floor_enabled", False)),
             engage_s=float(getattr(_oa_cfg, "blind_depth_engage_s", 0.5)),
-            gap_s=float(getattr(_oa_cfg, "blind_depth_gap_s", 0.2)),
+            drain_rate=float(getattr(_oa_cfg, "blind_depth_drain_rate", 1.0)),
             release_valid_pct=float(getattr(_oa_cfg, "blind_depth_release_valid_pct", 10.0)),
-            release_s=float(getattr(_oa_cfg, "blind_depth_release_s", 0.5)),
+            occupied_min_valid_pct=float(getattr(_oa_cfg, "min_valid_pct", 8.0)),
             stale_s=float(getattr(_oa_cfg, "stale_timeout_s", 0.5)),
         )
-        self._blind_depth_scale = max(0.0, min(1.0, float(
-            getattr(_oa_cfg, "blind_depth_autonomous_scale", 0.0))))
+        # Forward cap in bytes above neutral; never negative (a cap of 0 is
+        # a stop, never a reverse).
+        self._blind_depth_crawl_byte = max(0, int(getattr(_oa_cfg, "blind_depth_crawl_byte", 0)))
         self._blind_depth_log_interval_s = float(
             getattr(_oa_cfg, "blind_depth_log_min_interval_s", 2.0))
         # None = no quality source (no OAK reader, unit tests): rule inactive.
@@ -1112,29 +1114,42 @@ class Controller:
             _logger.warning("person detections live again: stale floor lifted (slew ramps)")
         self._det_floor_reason = reason
 
-    def _apply_blind_depth_floor(self, mono_now: float, scale: float, telemetry: dict) -> float:
-        """Tick the blind-depth floor; cap ``scale`` while it is engaged in an
-        autonomous mode. MANUAL: ``scale`` is returned unchanged (the same
-        object), whatever the corridor (Kevin, 2026-12-17)."""
+    def _apply_blind_depth_floor(self, mono_now: float, telemetry: dict) -> bool:
+        """Tick the blind-depth floor. Returns True when the crawl cap applies
+        this tick (engaged AND an autonomous mode). MANUAL never gets True,
+        whatever the corridor (Kevin, 2026-12-17)."""
         st = self._blind_depth.update(mono_now, self._corridor_quality)
         applied = bool(st.engaged and self._is_autonomous_mode())
-        if applied:
-            scale = min(scale, self._blind_depth_scale)
         self._note_blind_depth(mono_now, applied, st)
         q = self._corridor_quality
         status = st.as_dict()
         status.update({
             "enabled": self._blind_depth.enabled,
             "applied": applied,
+            "crawl_byte": self._blind_depth_crawl_byte,
+            "capped": False,
             "corridor_rejected": None if q is None else bool(q.rejected),
             "corridor_valid_pct": None if q is None else round(float(q.valid_pct), 1),
+            "person_masked_px": None if q is None else int(q.masked_px),
         })
         self._blind_depth_status = status
         telemetry["blind_depth"] = status
-        return scale
+        return applied
+
+    def _blind_depth_cap_common(self, common: float, telemetry: dict) -> float:
+        """The crawl: the forward (common-mode) part is the SMALLER of what
+        was asked and the crawl. Never a boost: a smaller or zero forward
+        (stale depth, the 0.8 m stop, the detections floor) passes as is."""
+        cap = float(self._blind_depth_crawl_byte)
+        if common > cap:
+            st = telemetry.get("blind_depth")
+            if isinstance(st, dict):
+                st["capped"] = True
+            return cap
+        return common
 
     def _note_blind_depth(self, mono_now: float, applied: bool, st) -> None:
-        """Journal line when the blind-depth stop starts or ends in an
+        """Journal line when the blind-depth crawl starts or ends in an
         autonomous mode. At most one line per blind_depth_log_min_interval_s;
         changes in between are counted in the next line, which always gives
         the current state."""
@@ -1153,13 +1168,13 @@ class Controller:
         vp = "?" if q is None else "%.1f" % float(q.valid_pct)
         if applied:
             _logger.warning(
-                "blind depth floor ENGAGED in %s: corridor blind %.1f s (valid %s %%), "
-                "forward stopped until depth returns%s",
-                self._mode, st.blind_s, vp, extra,
+                "blind depth floor ENGAGED in %s: corridor blind (valid %s %%), "
+                "forward capped to a crawl (%d bytes) until depth returns%s",
+                self._mode, vp, self._blind_depth_crawl_byte, extra,
             )
         else:
             _logger.warning(
-                "blind depth floor released (%s, corridor valid %s %%); the release ramps%s",
+                "blind depth floor released, crawl ends (%s, corridor valid %s %%); the release ramps%s",
                 "depth measured again" if not st.engaged else "left the autonomous mode",
                 vp, extra,
             )
@@ -3026,6 +3041,13 @@ class Controller:
         oa_stale_s = float(getattr(getattr(config, "obstacle_avoidance", None), "stale_timeout_s", 0.5))
         depth_age = self._obstacle_age_s if self._obstacle_age_s is not None else float("inf")
         corridor = self._obstacle_distance_m if depth_age <= oa_stale_s else None
+        if corridor is not None and self._blind_depth.state.engaged:
+            # Blind-depth floor engaged (last tick's state): the corridor did
+            # not measure, whatever a far person's range made the distance.
+            # GATE_PASS demands a measured corridor on every driving tick, so
+            # its own corridor_unmeasured abort ends the pass; the crawl
+            # (above stall_speed_mps) must not keep it alive.
+            corridor = None
         with self._twitch_lock:
             twitch_on = bool(self._twitch_test_latched or self._twitch_active)
         other_mode = (
@@ -5684,15 +5706,18 @@ class Controller:
                 muted_distance_m=_muted_dist,
                 muted_scale_cap=_muted_cap,
             )
-            # Blind-depth floor: after every other law, as a cap (min), so
-            # nothing gets looser; MANUAL never reaches the min().
-            obstacle_scale = self._apply_blind_depth_floor(mono_now, obstacle_scale, telemetry)
+            # Blind-depth floor: the crawl is a cap on the forward bytes after
+            # every other law (min), so nothing gets looser; MANUAL never
+            # reaches it.
+            _blind_crawl = self._apply_blind_depth_floor(mono_now, telemetry)
             if is_forward_motion:
                 # Scale only the common-mode (forward) component; preserve the
                 # differential (yaw) so pivots-during-forward don't distort.
                 common = (left + right) / 2.0 - CENTER_OUTPUT_VALUE
                 diff = (left - right) / 2.0
                 common_scaled = common * obstacle_scale
+                if _blind_crawl:
+                    common_scaled = self._blind_depth_cap_common(common_scaled, telemetry)
                 left = max(MIN_OUTPUT, min(MAX_OUTPUT, int(round(CENTER_OUTPUT_VALUE + common_scaled + diff))))
                 right = max(MIN_OUTPUT, min(MAX_OUTPUT, int(round(CENTER_OUTPUT_VALUE + common_scaled - diff))))
             oa_status = self._obstacle_avoidance.get_status()

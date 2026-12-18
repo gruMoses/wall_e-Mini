@@ -743,6 +743,8 @@ def run() -> int:
                             _cq = CorridorQuality(
                                 rejected=bool(_q[0]), valid_pct=float(_q[1]),
                                 support_px=int(_q[2]), age_s=float(_q[3]),
+                                masked_px=int(_q[4]) if len(_q) > 4 else 0,
+                                corridor_px=int(_q[5]) if len(_q) > 5 else 0,
                             )
                         else:
                             _cq = FAIL_CLOSED_QUALITY

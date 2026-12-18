@@ -1,4 +1,5 @@
-"""Blind-depth floor: the autonomous modes stop when the depth corridor cannot see.
+"""Blind-depth floor: the autonomous modes slow to a crawl when the depth
+corridor cannot see.
 
 Pure logic, no hardware. Design and data: docs/blind_depth_floor.md.
 
@@ -10,28 +11,47 @@ at 15 fps. The corridor REJECTS a reading with too little valid depth
 than the support floor) and then publishes the distance as inf, "clear".
 So the obstacle layer drove on "no valid depth" as if nothing were there.
 
-The rule (Kevin, 2026-12-17: autonomous modes only; MANUAL unchanged):
+The rule (Kevin, 2026-12-17: autonomous modes only, MANUAL unchanged; the
+action is a crawl, not a stop: "Slow to a crawl"):
 
-* A depth poll is BLIND when the corridor rejected its reading (the
-  corridor's own floor, not a new number), or when the quality sample is
-  older than ``stale_s`` (unknown is never clear).
-* ENGAGE, on a blind sample, when the corridor has been blind for
-  ``engage_s``. A measured
-  stretch shorter than ``gap_s`` does not restart the count, so a reading
-  that flickers between blind and measured still engages; a measured
-  stretch of ``gap_s`` or more does restart it. A blink of one or two
-  frames (67-133 ms at 15 fps) never engages.
-* RELEASE when every sample for ``release_s`` is measured AND has at least
-  ``release_valid_pct`` valid corridor pixels (hysteresis in level and in
-  time). Any blind or thin sample restarts the release count.
+* Each depth poll is BLIND, MEASURED or THIN:
+  - BLIND: the corridor rejected its reading (its own floor, not a new
+    number) and the followed person does not explain it (below), or the
+    quality sample is older than ``stale_s``, or the read failed. Unknown
+    is never clear.
+  - Followed person: the reader masks person boxes out of the corridor and
+    the masked pixels count as invalid, so a close person alone can push a
+    good corridor under the floor. ``masked_px`` is the number of corridor
+    pixels that had VALID depth before the mask and were zeroed by it. The
+    rest of the corridor is ``corridor_px - masked_px``; its valid share
+    ``rest_pct = support_px / rest``. A rejected poll whose rest is at least
+    ``occupied_min_valid_pct`` (the corridor's own 8 %) is OCCUPIED, not
+    blind: the corridor apart from the person is as well measured as the
+    corridor's own floor demands. Only pixels that HAD valid depth are taken
+    out, so an area with no valid depth is never counted as seen. When the
+    rest is empty (the person's valid pixels are the whole corridor) there
+    is no unmeasured area: occupied; the person's own range (the stop tier
+    sets the distance) and the 0.8 m stop govern.
+  - MEASURED: accepted, or occupied, with an effective valid share (rest_pct
+    when a person is masked, else valid_pct) at or above
+    ``release_valid_pct`` (10 %). THIN: accepted or occupied below that.
+* Leaky bucket (seconds): blind time adds, measured time subtracts at
+  ``drain_rate``, thin time holds. The bucket is capped at ``engage_s``.
+  ENGAGE on a blind sample when the bucket reaches ``engage_s`` (0.5 s).
+  RELEASE when the bucket is back at 0 (0.5 s of measured depth from a
+  full bucket). So a corridor that flickers between blind and measured
+  engages when it is blind more of the time than measured (7 blind polls,
+  4 measured, repeated: engages in the second cycle), a blink of one or two
+  frames never engages, and the full bucket range is the hysteresis (no
+  chatter at the threshold).
 
-The caller caps the forward obstacle scale at ``autonomous_scale`` (0.0)
+The caller caps the forward (common-mode) part of the command at the crawl
 while engaged, in the autonomous modes only. The release then ramps
-through the slew limiter like every other stop release.
+through the slew limiter like every other release.
 
 ``update`` is fed every control tick, in every mode, so the state is
 already known when an autonomous mode starts: a robot that has been blind
-for ``engage_s`` in MANUAL is stopped on its first autonomous tick.
+for ``engage_s`` in MANUAL crawls from its first autonomous tick.
 """
 
 from __future__ import annotations
@@ -49,25 +69,35 @@ class CorridorQuality:
     depth (OakDepthReader publishes it as clear). ``valid_pct`` /
     ``support_px``: the corridor's valid share and valid pixel count of that
     poll (after the person mask, as the corridor uses them). ``age_s``: age
-    of the poll when read.
+    of the poll when read. ``masked_px``: corridor pixels with valid depth
+    that the person mask zeroed (0 = none masked or unknown).
+    ``corridor_px``: the corridor's pixel count (0 = unknown; the person
+    rule then cannot apply and a rejected poll is blind).
     """
 
     rejected: bool
     valid_pct: float
     support_px: int
     age_s: float
+    masked_px: int = 0
+    corridor_px: int = 0
 
 
 # A quality read that failed: counts as blind (fail closed).
 FAIL_CLOSED_QUALITY = CorridorQuality(rejected=True, valid_pct=0.0, support_px=0, age_s=float("inf"))
+
+BLIND = "blind"
+MEASURED = "measured"
+THIN = "thin"
 
 
 @dataclass(frozen=True)
 class BlindDepthState:
     engaged: bool
     blind: bool                 # this sample is blind
-    blind_s: float              # how long the current blind count has run (0.0 if none)
-    release_s: float            # how long the release condition has held (0.0 if none)
+    bucket_s: float             # blind-time bucket, 0 .. engage_s
+    occupied: bool              # rejected, but explained by the masked person
+    effective_pct: Optional[float]  # valid share the level tests used (None if blind by age/failure)
     event: Optional[str]        # "engaged" / "released" on the tick it happens, else None
     engaged_s: float            # time since engagement (0.0 if not engaged)
 
@@ -75,15 +105,16 @@ class BlindDepthState:
         return {
             "engaged": self.engaged,
             "blind": self.blind,
-            "blind_s": round(self.blind_s, 2),
-            "release_s": round(self.release_s, 2),
+            "bucket_s": round(self.bucket_s, 2),
+            "occupied": self.occupied,
+            "effective_pct": None if self.effective_pct is None else round(self.effective_pct, 1),
             "engaged_s": round(self.engaged_s, 2),
             "event": self.event,
         }
 
 
-_IDLE = BlindDepthState(False, False, 0.0, 0.0, None, 0.0)
-# Time comparisons tolerate float rounding (3 polls at 15 Hz = 0.19999... s).
+_IDLE = BlindDepthState(False, False, 0.0, False, None, None, 0.0)
+# Time comparisons tolerate float rounding (15 Hz steps).
 _EPS = 1e-6
 
 
@@ -95,24 +126,58 @@ def _num(x, default: float) -> float:
     return default if math.isnan(v) else v
 
 
+def classify(q: CorridorQuality, stale_s: float, occupied_min_valid_pct: float,
+             release_valid_pct: float) -> tuple:
+    """(kind, occupied, effective_pct) of one sample. Pure; raises on junk
+    (the caller treats that as blind)."""
+    if q.rejected is not True and q.rejected is not False:
+        return BLIND, False, None
+    age = _num(q.age_s, float("inf"))
+    if not (0.0 <= age <= stale_s):
+        return BLIND, False, None
+    valid_pct = _num(q.valid_pct, float("nan"))
+    if not math.isfinite(valid_pct):
+        return BLIND, False, None
+    masked = int(q.masked_px or 0)
+    corridor = int(q.corridor_px or 0)
+    support = int(q.support_px or 0)
+    effective = valid_pct
+    if masked > 0 and corridor > 0 and masked <= corridor and support >= 0:
+        rest = corridor - masked
+        # rest == 0: every corridor pixel had valid depth and was the person.
+        effective = 100.0 if rest <= 0 else 100.0 * min(support, rest) / rest
+    occupied = False
+    if q.rejected:
+        if masked > 0 and corridor > 0 and effective + _EPS >= occupied_min_valid_pct:
+            occupied = True
+        else:
+            return BLIND, False, (effective if masked > 0 and corridor > 0 else valid_pct)
+    kind = MEASURED if effective + _EPS >= release_valid_pct else THIN
+    return kind, occupied, effective
+
+
 class BlindDepthFloor:
     def __init__(
         self,
         enabled: bool = True,
         engage_s: float = 0.5,
-        gap_s: float = 0.2,
+        drain_rate: float = 1.0,
         release_valid_pct: float = 10.0,
-        release_s: float = 0.5,
+        occupied_min_valid_pct: float = 8.0,
         stale_s: float = 0.5,
+        max_dt_s: float = 0.5,
     ) -> None:
-        if engage_s <= 0.0 or gap_s < 0.0 or release_s <= 0.0 or stale_s <= 0.0:
-            raise ValueError("blind depth floor times must be positive")
+        if engage_s <= 0.0 or drain_rate <= 0.0 or stale_s <= 0.0 or max_dt_s <= 0.0:
+            raise ValueError("blind depth floor times and rates must be positive")
+        if release_valid_pct < occupied_min_valid_pct:
+            raise ValueError("release level must not be under the occupied level")
         self._enabled = bool(enabled)
         self._engage_s = float(engage_s)
-        self._gap_s = float(gap_s)
+        self._drain = float(drain_rate)
         self._release_pct = float(release_valid_pct)
-        self._release_s = float(release_s)
+        self._occupied_pct = float(occupied_min_valid_pct)
         self._stale_s = float(stale_s)
+        self._max_dt = float(max_dt_s)
         self.reset()
 
     @property
@@ -122,20 +187,14 @@ class BlindDepthFloor:
     def reset(self) -> None:
         self._engaged = False
         self._engaged_since: Optional[float] = None
-        self._blind_since: Optional[float] = None
-        self._measured_since: Optional[float] = None
-        self._release_since: Optional[float] = None
+        self._bucket = 0.0
+        self._last_t: Optional[float] = None
+        self._last_kind: Optional[str] = None
         self._last: BlindDepthState = _IDLE
 
     @property
     def state(self) -> BlindDepthState:
         return self._last
-
-    def _is_blind(self, q: CorridorQuality) -> bool:
-        if q.rejected is not False:          # anything but an explicit False is blind
-            return True
-        age = _num(q.age_s, float("inf"))
-        return not (0.0 <= age <= self._stale_s)
 
     def update(self, now: float, quality: Optional[CorridorQuality]) -> BlindDepthState:
         """Advance one tick. ``quality`` None = no quality source: inactive.
@@ -143,54 +202,48 @@ class BlindDepthFloor:
         None is what a caller without a depth reader passes (as for the
         detections floor with no freshness getter). A reader whose quality
         read FAILED must pass FAIL_CLOSED_QUALITY instead.
+
+        The time since the previous tick is booked to the PREVIOUS sample's
+        kind (that sample was what the robot had during that time), then this
+        sample decides engage / release.
         """
         if not self._enabled or quality is None:
             self.reset()
             return self._last
         try:
-            blind = self._is_blind(quality)
-            valid_pct = _num(quality.valid_pct, 0.0)
+            kind, occupied, eff = classify(quality, self._stale_s, self._occupied_pct,
+                                           self._release_pct)
         except Exception:  # noqa: BLE001 - a malformed sample is blind
-            blind, valid_pct = True, 0.0
+            kind, occupied, eff = BLIND, False, None
 
-        # Blind count with a gap tolerance: a measured stretch shorter than
-        # gap_s does not restart it.
-        if blind:
-            self._measured_since = None
-            if self._blind_since is None:
-                self._blind_since = now
-        else:
-            if self._measured_since is None:
-                self._measured_since = now
-            if self._blind_since is not None and (now - self._measured_since) + _EPS >= self._gap_s:
-                self._blind_since = None
+        if self._last_t is not None and self._last_kind is not None:
+            dt = min(max(0.0, now - self._last_t), self._max_dt)
+            if self._last_kind == BLIND:
+                self._bucket = min(self._engage_s, self._bucket + dt)
+            elif self._last_kind == MEASURED:
+                self._bucket = max(0.0, self._bucket - self._drain * dt)
+        self._last_t = now
+        self._last_kind = kind
 
         event = None
         if not self._engaged:
             # Engage on a blind sample only: never while the depth is measured.
-            if blind and self._blind_since is not None and (now - self._blind_since) + _EPS >= self._engage_s:
+            if kind == BLIND and self._bucket + _EPS >= self._engage_s:
                 self._engaged = True
                 self._engaged_since = now
-                self._release_since = None
                 event = "engaged"
-        else:
-            if (not blind) and valid_pct >= self._release_pct:
-                if self._release_since is None:
-                    self._release_since = now
-                if (now - self._release_since) + _EPS >= self._release_s:
-                    self._engaged = False
-                    self._engaged_since = None
-                    self._release_since = None
-                    self._blind_since = None
-                    event = "released"
-            else:
-                self._release_since = None
+        elif kind == MEASURED and self._bucket <= _EPS:
+            self._engaged = False
+            self._engaged_since = None
+            self._bucket = 0.0
+            event = "released"
 
         self._last = BlindDepthState(
             engaged=self._engaged,
-            blind=blind,
-            blind_s=(now - self._blind_since) if self._blind_since is not None else 0.0,
-            release_s=(now - self._release_since) if self._release_since is not None else 0.0,
+            blind=(kind == BLIND),
+            bucket_s=self._bucket,
+            occupied=occupied,
+            effective_pct=eff,
             event=event,
             engaged_s=(now - self._engaged_since) if self._engaged_since is not None else 0.0,
         )

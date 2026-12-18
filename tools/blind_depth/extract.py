@@ -1,10 +1,14 @@
 """Extract compact per-line rows from WALL-E arm logs (read-only).
 
 Usage: python3 extract.py OUT.csv LOG [LOG ...]
-One row per armed log line. Blind indicators:
-  rej_d / recv_d: depth polls since the previous line that were rejected
-  with no stop-tier detection (published as clear, stats NOT refreshed) /
-  all depth polls since the previous line.
+One row per log line (kind "tick" for the per-tick lines, "slow" for the
+1 Hz diagnostics lines). Blind indicators:
+  rej_d / recv_d (slow lines only): depth polls since the previous slow
+  line that were rejected with no stop-tier detection (published as clear,
+  stats NOT refreshed) / all depth polls since the previous slow line.
+  persons (tick lines): every detection with a range, as
+  "z,x1,y1,x2,y2,valid_px,roi_px" joined by "|": what the corridor's person
+  mask uses (replay.py estimates the masked valid pixels from it).
 """
 import csv
 import json
@@ -16,6 +20,7 @@ COLS = [
     "dvalid", "cvalid", "support", "near", "rej_d", "recv_d", "depth_age",
     "depth_fps", "vstale", "npers", "pers_z", "pers_w", "nanim", "fm_track",
     "fm_z", "wp_state", "gp_state", "lat", "lon", "netting", "events",
+    "kind", "persons",
 ]
 
 
@@ -66,6 +71,14 @@ def main():
                     dist = ob.get("distance_m")
                     if isinstance(dist, float) and math.isinf(dist):
                         dist = "inf"
+                    pers = []
+                    for x in dets:
+                        if not isinstance(x, dict) or not x.get("bbox") or not (x.get("z_m") or 0) > 0:
+                            continue
+                        b = x["bbox"]
+                        pers.append("%s,%s,%s,%s,%s,%s,%s" % (
+                            x.get("z_m"), b[0], b[1], b[2], b[3],
+                            x.get("depth_valid_px", ""), x.get("depth_roi_px", "")))
                     w.writerow([
                         path.split("/")[-1], d.get("ts"), d.get("ts_iso"), d.get("mode"),
                         int(bool(g(d, "safety", "armed"))), g(d, "vesc", "speed_mps"),
@@ -80,6 +93,7 @@ def main():
                         g(d, "waypoint_nav", "nav_state"), gp_state,
                         g(d, "gps", "lat"), g(d, "gps", "lon"),
                         int(bool(nm.get("active"))), "|".join(str(e) for e in ev)[:80],
+                        d.get("type") or "tick", "|".join(pers),
                     ])
 
 
