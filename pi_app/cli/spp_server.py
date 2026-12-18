@@ -5,6 +5,7 @@ import sys
 import json
 import time
 from pathlib import Path
+from typing import Optional
 
 # NOTE: ``import bluetooth`` (pybluez) is deliberately deferred into
 # ``run_server()`` so this module stays importable on dev/CI hosts without
@@ -115,7 +116,71 @@ def ints_to_bytes(left_i: int, right_i: int):
 # Set WALL_E_SPP_RELAY_ENABLED=0 to turn the relay off.
 SPP_RELAY_ENV_VAR = "WALL_E_SPP_RELAY_ENABLED"
 PHONE_LINK_ADDR = "\0wall_e_phone_link"   # phone_link.BT_LINK_ADDR
-MAX_CLIENTS = 2
+# Connection slots (2026-12-17 review). Anyone in radio range can pair and
+# connect, so an unauthenticated connection must never keep the phone out:
+#   * at most MAX_CLIENTS connections in all;
+#   * at most MAX_UNAUTH of them unauthenticated, so one slot can only ever
+#     be held by a connection that passed the token handshake;
+#   * a new connection evicts the OLDEST unauthenticated one when it would
+#     break either limit (never an authenticated one);
+#   * an unauthenticated connection lives at most UNAUTH_MAX_S (the wall-e
+#     side's 3 s handshake limit plus margin for the relay set-up). This
+#     covers the old line protocol too, unless WALL_E_SPP_CONTROL_ENABLED is
+#     set for a supervised bench test.
+# An outsider who reconnects faster than the phone can authenticate can
+# still disturb it, as radio jamming can; he cannot hold the phone out.
+MAX_CLIENTS = 3
+MAX_UNAUTH = 2
+UNAUTH_MAX_S = 5.0
+
+
+class ConnTable:
+    """Who holds a slot, and who must go. Pure bookkeeping, thread-safe."""
+
+    def __init__(self, *, max_total: int = MAX_CLIENTS, max_unauth: int = MAX_UNAUTH,
+                 unauth_max_s: Optional[float] = UNAUTH_MAX_S) -> None:
+        import threading
+        self._lock = threading.Lock()
+        self._max_total = max_total
+        self._max_unauth = max_unauth
+        self._unauth_max_s = unauth_max_s
+        self._conns = {}   # key -> [opened, authed]
+
+    def admit(self, key, now: float):
+        """Return ``(admitted, keys_to_evict)`` for a new connection."""
+        with self._lock:
+            evict = []
+            unauth = sorted((v[0], k) for k, v in self._conns.items() if not v[1])
+            total = len(self._conns)
+            while unauth and (len(unauth) + 1 > self._max_unauth
+                              or total + 1 > self._max_total):
+                _, k = unauth.pop(0)
+                evict.append(k)
+                del self._conns[k]
+                total -= 1
+            if total + 1 > self._max_total:
+                return False, evict   # every slot holds an authenticated phone
+            self._conns[key] = [now, False]
+            return True, evict
+
+    def mark_authed(self, key) -> None:
+        with self._lock:
+            if key in self._conns:
+                self._conns[key][1] = True
+
+    def remove(self, key) -> None:
+        with self._lock:
+            self._conns.pop(key, None)
+
+    def expired(self, now: float):
+        if self._unauth_max_s is None:
+            return []
+        with self._lock:
+            return [k for k, v in self._conns.items()
+                    if not v[1] and now - v[0] > self._unauth_max_s]
+
+
+AUTH_OK_MARK = b'"auth_ok"'   # the wall-e side's handshake answer to the phone
 
 
 def relay_enabled() -> bool:
@@ -132,7 +197,7 @@ def relay_open_line(client_info) -> bytes:
 
 
 def relay_client(client_sock, client_info, first_bytes: bytes,
-                 addr: str = PHONE_LINK_ADDR) -> None:
+                 addr: str = PHONE_LINK_ADDR, on_auth=None) -> None:
     """Pump bytes between the RFCOMM client and the wall-e process until either closes."""
     import socket
     import threading
@@ -152,7 +217,9 @@ def relay_client(client_sock, client_info, first_bytes: bytes,
                 data = up.recv(4096)
                 if not data:
                     break
-                client_sock.send(data)
+                if on_auth is not None and AUTH_OK_MARK in data:
+                    on_auth()
+                client_sock.sendall(data)
         except Exception:
             pass
         finally:
@@ -220,32 +287,56 @@ def run_server() -> int:
 
     signal.signal(signal.SIGINT, on_sigint)
 
+    import itertools
     import threading
-    active = threading.BoundedSemaphore(MAX_CLIENTS)
+    table = ConnTable(unauth_max_s=None if control_output_enabled() else UNAUTH_MAX_S)
+    socks = {}
+    socks_lock = threading.Lock()
+    ids = itertools.count(1)
     print(f"Phone link relay {'ENABLED' if relay_enabled() else 'DISABLED'} "
           f"({SPP_RELAY_ENV_VAR})", flush=True)
 
-    def serve(client_sock, client_info):
+    def kick(key, why):
+        with socks_lock:
+            sk = socks.pop(key, None)
+        table.remove(key)
+        if sk is not None:
+            print(f"Closing connection {key}: {why}", flush=True)
+            _hard_close(sk)
+
+    def reaper():
+        while should_run:
+            for key in table.expired(time.monotonic()):
+                kick(key, f"not authenticated within {UNAUTH_MAX_S:.0f} s")
+            time.sleep(0.5)
+
+    threading.Thread(target=reaper, name="SppReaper", daemon=True).start()
+
+    def serve(key, client_sock, client_info):
         try:
-            _serve_client(client_sock, client_info)
+            _serve_client(client_sock, client_info,
+                          on_auth=lambda: table.mark_authed(key))
         finally:
-            active.release()
+            with socks_lock:
+                socks.pop(key, None)
+            table.remove(key)
 
     while should_run:
         try:
             client_sock, client_info = server_sock.accept()
         except Exception:
             continue
-        # One phone, plus one spare so a stray connection cannot lock it out
-        # (the wall-e side closes an unauthenticated link after 3 s).
-        if not active.acquire(blocking=False):
-            print(f"Busy: refusing {client_info}", flush=True)
-            try:
-                client_sock.close()
-            except Exception:
-                pass
+        key = next(ids)
+        admitted, evict = table.admit(key, time.monotonic())
+        for old in evict:
+            kick(old, "evicted for a new connection (unauthenticated)")
+        if not admitted:
+            print(f"Busy (all slots authenticated): refusing {client_info}", flush=True)
+            _hard_close(client_sock)
             continue
-        threading.Thread(target=serve, args=(client_sock, client_info),
+        with socks_lock:
+            socks[key] = client_sock
+        threading.Thread(target=serve, args=(key, client_sock, client_info),
                          name="SppClient", daemon=True).start()
 
     try:
@@ -255,12 +346,23 @@ def run_server() -> int:
     return 0
 
 
-def _serve_client(client_sock, client_info) -> None:
+def _hard_close(sk) -> None:
+    try:
+        sk.shutdown(2)   # wakes a thread blocked in recv
+    except Exception:
+        pass
+    try:
+        sk.close()
+    except Exception:
+        pass
+
+
+def _serve_client(client_sock, client_info, on_auth=None) -> None:
     expected_nonce = "demo_nonce"
     log_path = "/home/pi/bt_traffic.log"
     should_run = True
-    # A silent client is dropped after 30 s, so a stray connection cannot
-    # hold a slot for ever. The Drive page sends at least 10 lines a second.
+    # A silent client is dropped after 30 s. The Drive page sends at least
+    # 10 lines a second. (Slots and the unauthenticated limit: ConnTable.)
     try:
         client_sock.settimeout(30.0)
     except Exception:
@@ -287,7 +389,8 @@ def _serve_client(client_sock, client_info) -> None:
                     line, buf = buf.split("\n", 1)
                     if is_relay_line(line) and relay_enabled():
                         relay_client(client_sock, client_info,
-                                     (line + "\n" + buf).encode("utf-8"))
+                                     (line + "\n" + buf).encode("utf-8"),
+                                     on_auth=on_auth)
                         return
                     line = line.strip()
                     if not line:

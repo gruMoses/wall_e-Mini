@@ -76,3 +76,98 @@ def test_relay_without_listener_just_returns():
     phone, robot_side = socket.socketpair()
     spp.relay_client(robot_side, ("AA", 1), b"{}\n", addr="/tmp/does-not-exist-sock")
     phone.close(); robot_side.close()
+
+
+# -- 2026-12-17 review: slots, eviction, auth mark, sendall ------------------
+
+def test_conn_table_outsider_cannot_hold_the_phone_out():
+    t = spp.ConnTable()
+    assert t.admit("x1", 0.0) == (True, [])
+    assert t.admit("x2", 0.1) == (True, [])
+    # The phone connects: the oldest unauthenticated connection goes.
+    ok, ev = t.admit("phone", 0.2)
+    assert ok and ev == ["x1"]
+    t.mark_authed("phone")
+    # The outsider reconnects again and again: only his own connections go.
+    for i in range(20):
+        ok, ev = t.admit("y%d" % i, 1.0 + i)
+        assert ok and "phone" not in ev
+    assert "phone" not in t.expired(100.0)
+
+
+def test_conn_table_unauthenticated_lifetime():
+    t = spp.ConnTable()
+    t.admit("a", 0.0)
+    t.admit("b", 0.0)
+    t.mark_authed("b")
+    assert t.expired(spp.UNAUTH_MAX_S - 0.1) == []
+    assert t.expired(spp.UNAUTH_MAX_S + 0.1) == ["a"]
+
+
+def test_conn_table_bench_mode_has_no_lifetime():
+    t = spp.ConnTable(unauth_max_s=None)
+    t.admit("a", 0.0)
+    assert t.expired(1e6) == []
+
+
+def test_conn_table_full_of_authenticated_phones_refuses():
+    t = spp.ConnTable()
+    for k in ("p1", "p2", "p3"):
+        assert t.admit(k, 0.0)[0]
+        t.mark_authed(k)
+    assert t.admit("x", 1.0) == (False, [])
+
+
+def test_conn_table_one_slot_only_authenticated_can_hold():
+    t = spp.ConnTable()
+    for i in range(10):
+        t.admit("u%d" % i, float(i))
+    unauth = [k for k, v in t._conns.items() if not v[1]]
+    assert len(unauth) == spp.MAX_UNAUTH < spp.MAX_CLIENTS
+
+
+class _ChoppySock:
+    """send() takes at most 3 bytes, like a congested RFCOMM socket."""
+
+    def __init__(self, peer):
+        self.peer = peer
+
+    def send(self, data):
+        return self.peer.send(data[:3])
+
+    def sendall(self, data):
+        self.peer.sendall(data)
+
+    def recv(self, n):
+        return self.peer.recv(n)
+
+    def shutdown(self, how):
+        self.peer.shutdown(how)
+
+
+def test_relay_down_pump_delivers_everything_and_marks_auth():
+    d = tempfile.mkdtemp(prefix="w", dir="/tmp")
+    addr = os.path.join(d, "s")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(addr)
+    srv.listen(1)
+    phone, robot_side = socket.socketpair()
+    authed = []
+    t = threading.Thread(target=spp.relay_client,
+                         args=(_ChoppySock(robot_side), ("AA", 1), b'{"type":"link"}\n'),
+                         kwargs={"addr": addr, "on_auth": lambda: authed.append(1)},
+                         daemon=True)
+    t.start()
+    up, _ = srv.accept()
+    big = (json.dumps({"type": "auth_ok", "pid": "x"}) + "\n" + "{" + "a" * 5000 + "}\n").encode()
+    up.sendall(big)
+    phone.settimeout(2.0)
+    got = b""
+    while len(got) < len(big):
+        got += phone.recv(65536)
+    assert got == big
+    assert authed
+    phone.close()
+    t.join(timeout=3.0)
+    up.close(); srv.close()
+    os.unlink(addr); os.rmdir(d)

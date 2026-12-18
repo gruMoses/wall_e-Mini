@@ -49,7 +49,9 @@ import secrets
 import socket
 import struct
 import threading
+import math
 import time
+from collections import deque
 from typing import Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -66,12 +68,49 @@ SUMMARY_INTERVAL_S = 10.0
 _MAX_PHONES = 8
 
 _PID_RE = re.compile(r"^[0-9a-f]{8,32}$")
+_MAC_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _MAX_SEQ = 2 ** 53  # JavaScript's exact integer range
+
+# Age filter (2026-12-17 review). A frame the phone sent longer ago than this
+# is old. An old heartbeat does not feed the deadman; an old drive frame,
+# arm, clear or speed is not executed; an old neutral stops but proves
+# nothing (TeleopSession.drive(stale=True)). E-STOP and disarm are never
+# dropped. Half the 500 ms deadman: a frame that would only act after the
+# deadman should have stopped the robot is never executed. Must stay
+# <= DEADMAN_TIMEOUT_S.
+STALE_FRAME_S = 0.25
+# Phone clock offset = the smallest (arrival - phone send time) seen over the
+# last CLOCK_WINDOW_BUCKETS one-second buckets THAT HAD TRAFFIC. Counting
+# only seconds with traffic means a stall of any length never ages out the
+# good samples taken before it, so a backlog arriving after a 20 s RFCOMM
+# stall still looks 20 s old. 60 buckets follow a phone clock that runs
+# fast at once (a new minimum) and one that runs slow within 60 s of
+# traffic; at a 100 ppm clock difference the error is 6 ms (frames look
+# older than they are: the safe side).
+CLOCK_BUCKET_S = 1.0
+CLOCK_WINDOW_BUCKETS = 60
+# Sequence number bound: the page sends at most about 50 messages a second.
+# A number further ahead than this is refused (an E-STOP carrying it still
+# stops, but does not move the counter), so one bad number cannot lock the
+# phone id out for ever.
+SEQ_SLACK = 1000
+SEQ_RATE_PER_S = 200.0
+_FIRST_SEQ_MAX = 2 ** 40
 
 # Bluetooth handshake.
 BT_AUTH_TIMEOUT_S = 3.0
 BT_STATUS_HZ = 5.0
 BT_MAX_LINE = 2048
+# Close a Bluetooth link that sent nothing for this long after the handshake.
+# The page sends at least 10 lines a second when visible; Chrome slows a
+# hidden page's timers to about 1 a second.
+BT_IDLE_CLOSE_S = 10.0
+# Close the link when status sends keep failing this long (the page then
+# reconnects) rather than run half a link: the E-STOP repeat needs a status
+# back to stop.
+BT_STATUS_FAIL_CLOSE_S = 2.0
+# Relay connections served at once (one phone, a page reload, one spare).
+BT_MAX_CONNS = 3
 BT_HMAC_LABEL = "walle-bt-v1"
 # Linux abstract Unix socket (no file, no permissions to manage). Only root
 # (the SPP relay) and this process's own user may connect (SO_PEERCRED).
@@ -93,6 +132,46 @@ def bt_auth_mac(token: str, nonce: str, pid: str) -> str:
                     hashlib.sha256).hexdigest()
 
 
+def _as_t(v) -> Optional[float]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if math.isfinite(v) else None
+
+
+class _ClockOffset:
+    """Smallest (arrival - phone send time) over the last seconds with traffic."""
+
+    def __init__(self) -> None:
+        self._buckets: deque = deque()   # [bucket key, min offset s]
+
+    def add(self, arrival_s: float, t_ms: float) -> None:
+        off = arrival_s - t_ms / 1000.0
+        key = int(arrival_s // CLOCK_BUCKET_S)
+        if self._buckets and self._buckets[-1][0] == key:
+            if off < self._buckets[-1][1]:
+                self._buckets[-1][1] = off
+        else:
+            self._buckets.append([key, off])
+            while len(self._buckets) > CLOCK_WINDOW_BUCKETS:
+                self._buckets.popleft()
+
+    def estimate(self) -> Optional[float]:
+        if not self._buckets:
+            return None
+        return min(b[1] for b in self._buckets)
+
+    def age(self, arrival_s: float, t_ms: Optional[float]) -> Optional[float]:
+        """Add this frame's sample, then return its age in seconds (>= 0).
+
+        None when the frame carries no usable phone time: treated as old.
+        """
+        if t_ms is None:
+            return None
+        self.add(arrival_s, t_ms)
+        return max(0.0, (arrival_s - t_ms / 1000.0) - self.estimate())
+
+
 def _as_seq(v) -> Optional[int]:
     if isinstance(v, bool):
         return None
@@ -111,12 +190,15 @@ class _LinkStats:
         self.frames = 0          # messages that arrived on this link
         self.won = 0             # accepted (this link delivered it first)
         self.late = 0            # dropped: a newer message had already won
+        self.too_old = 0         # dropped: sent more than STALE_FRAME_S ago
+        self.max_age_s = 0.0     # oldest frame executed
         self.last_arrival: Optional[float] = None
         self.max_gap_s = 0.0     # longest gap between two arrivals
         self.gaps_over_500 = 0
         # the same, since the last journal summary
         self.w_frames = self.w_won = self.w_late = self.w_gaps_over_500 = 0
-        self.w_max_gap_s = 0.0
+        self.w_too_old = 0
+        self.w_max_gap_s = self.w_max_age_s = 0.0
 
     def arrive(self, now: float) -> None:
         if self.last_arrival is not None:
@@ -134,7 +216,8 @@ class _LinkStats:
 
     def reset_window(self) -> None:
         self.w_frames = self.w_won = self.w_late = self.w_gaps_over_500 = 0
-        self.w_max_gap_s = 0.0
+        self.w_too_old = 0
+        self.w_max_gap_s = self.w_max_age_s = 0.0
 
 
 class _Phone:
@@ -142,6 +225,8 @@ class _Phone:
         self.pid = pid
         self.client_id = phone_client_id(pid)
         self.last_seq = -1
+        self.last_seq_t = now
+        self.clock = _ClockOffset()
         self.last_winner: Optional[str] = None
         self.links: Dict[str, _LinkStats] = {k: _LinkStats() for k in LINKS}
         self.conns: Dict[str, str] = {}   # conn id -> link
@@ -190,8 +275,8 @@ class PhoneLinkHub:
             remaining = ph.open_links()
             logger.warning(
                 "phone link down: %s (phone %s, conn %s); %d frames, %d won, "
-                "%d late, max gap %.0f ms; open links: %s",
-                link, pid, conn_id, st.frames, st.won, st.late,
+                "%d late, %d too old, max gap %.0f ms; open links: %s",
+                link, pid, conn_id, st.frames, st.won, st.late, st.too_old,
                 st.max_gap_s * 1000.0, ",".join(remaining) or "none")
             if not remaining:
                 # Same as a closed WebSocket always did: full disarm, driver
@@ -217,37 +302,80 @@ class PhoneLinkHub:
             st = ph.links[link]
             st.arrive(now)
             seq = _as_seq(msg.get("seq"))
+            age = ph.clock.age(now, _as_t(msg.get("t")))
             cid = ph.client_id
+            in_range = seq is not None and self._seq_in_range(ph, seq, now)
+            newer = in_range and seq > ph.last_seq
 
-            if mtype == "estop":
-                # Never dropped: a stop is never too old. It moves the
-                # sequence forward so an older clear can never undo it.
-                if seq is not None and seq > ph.last_seq:
-                    ph.last_seq = seq
-                    st.won += 1
-                    st.w_won += 1
-                    ph.last_winner = link
-                self._session.estop(client_id=cid, source=link)
+            if mtype in ("estop", "disarm"):
+                # Never dropped, for order or for age: both are the safe side.
+                # A newer one moves the sequence forward, so an older clear or
+                # arm can never follow it. One out of range still runs but
+                # does not move the counter.
+                if newer:
+                    self._win(ph, st, link, seq, now, age)
+                if mtype == "estop":
+                    self._session.estop(client_id=cid, source=link)
+                else:
+                    self._session.disarm(client_id=cid)
                 self._maybe_summary(ph, now)
-                return "estop"
+                return mtype
 
-            if seq is None:
+            if not in_range:
                 return "bad_seq"
-            if seq <= ph.last_seq:
+            if not newer:
                 st.late += 1
                 st.w_late += 1
                 self._maybe_summary(ph, now)
                 return "late"
-            ph.last_seq = seq
-            st.won += 1
-            st.w_won += 1
-            ph.last_winner = link
+            old = age is None or age > STALE_FRAME_S
+            if old:
+                # It wins the sequence (so nothing older can follow) but is
+                # not executed. An old neutral still stops the robot.
+                ph.last_seq = seq
+                ph.last_seq_t = now
+                st.too_old += 1
+                st.w_too_old += 1
+                result = "too_old"
+                if mtype == "drive" and self._is_neutral(msg):
+                    result = self._session.drive(
+                        left_f=0.0, right_f=0.0, seq=seq, client_ts=msg.get("t"),
+                        client_id=cid, stale=True)
+                self._maybe_summary(ph, now)
+                return result
+            self._win(ph, st, link, seq, now, age)
             try:
                 result = self._dispatch(cid, link, mtype, msg, seq)
             except (TypeError, ValueError):
                 result = "bad_payload"
             self._maybe_summary(ph, now)
             return result
+
+    @staticmethod
+    def _is_neutral(msg: dict) -> bool:
+        try:
+            return float(msg.get("left", 0.0)) == 0.0 and float(msg.get("right", 0.0)) == 0.0
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _seq_in_range(ph: "_Phone", seq: int, now: float) -> bool:
+        if ph.last_seq < 0:
+            return seq <= _FIRST_SEQ_MAX
+        ahead = seq - ph.last_seq
+        return ahead <= SEQ_SLACK + SEQ_RATE_PER_S * max(0.0, now - ph.last_seq_t)
+
+    @staticmethod
+    def _win(ph: "_Phone", st: "_LinkStats", link: str, seq: int, now: float,
+             age: Optional[float]) -> None:
+        ph.last_seq = seq
+        ph.last_seq_t = now
+        ph.last_winner = link
+        st.won += 1
+        st.w_won += 1
+        if age is not None:
+            st.max_age_s = max(st.max_age_s, age)
+            st.w_max_age_s = max(st.w_max_age_s, age)
 
     def _dispatch(self, cid: str, link: str, mtype, msg: dict, seq: int) -> str:
         s = self._session
@@ -292,6 +420,8 @@ class PhoneLinkHub:
                     "age_ms": None if age is None else int(round(age * 1000.0)),
                     "won": st.won if st else 0,
                     "late": st.late if st else 0,
+                    "too_old": st.too_old if st else 0,
+                    "max_age_ms": int(round(st.max_age_s * 1000.0)) if st else 0,
                     "max_gap_ms": int(round(st.max_gap_s * 1000.0)) if st else 0,
                     "gaps_over_500": st.gaps_over_500 if st else 0,
                 }
@@ -306,10 +436,12 @@ class PhoneLinkHub:
             st = ph.links[lk]
             if st.w_frames == 0 and st.open_conns == 0:
                 continue
-            parts.append("%s %s: %d frames, %d won, %d late, max gap %.0f ms, "
+            parts.append("%s %s: %d frames, %d won, %d late, %d too old, "
+                         "oldest run %.0f ms, max gap %.0f ms, "
                          "%d gaps over 500 ms" % (
                              lk, "open" if st.open_conns else "closed",
-                             st.w_frames, st.w_won, st.w_late,
+                             st.w_frames, st.w_won, st.w_late, st.w_too_old,
+                             st.w_max_age_s * 1000.0,
                              st.w_max_gap_s * 1000.0, st.w_gaps_over_500))
             st.reset_window()
         if parts:
@@ -403,7 +535,8 @@ class BtLinkConnection:
                 return []   # nothing counts before the handshake
             pid = msg.get("pid")
             mac = msg.get("mac")
-            if (valid_pid(pid) and isinstance(mac, str)
+            # Shape first: compare_digest raises on a non-ASCII str.
+            if (valid_pid(pid) and isinstance(mac, str) and _MAC_RE.match(mac)
                     and hmac.compare_digest(
                         mac.lower(), bt_auth_mac(self._token, self._nonce, pid))):
                 self.pid = pid
@@ -428,6 +561,46 @@ class BtLinkConnection:
 # Bluetooth relay listener (Linux; runs in the wall-e process)
 # ---------------------------------------------------------------------------
 
+class StatusPump:
+    """Sends the status to the phone 5 times a second (2026-12-17 review).
+
+    A failed send drops that one status and the pump goes on. When sends
+    keep failing for longer than ``BT_STATUS_FAIL_CLOSE_S`` the whole link
+    is closed, so the page reconnects instead of running a link that takes
+    commands but never answers (the E-STOP repeat stops only on a status).
+    """
+
+    def __init__(self, ready: Callable[[], bool], status: Callable[[], dict],
+                 send_lines: Callable[[List[str]], bool], close: Callable[[], None],
+                 *, peer: str = "?") -> None:
+        self._ready = ready
+        self._status = status
+        self._send = send_lines
+        self._close = close
+        self._peer = peer
+        self._fail_since: Optional[float] = None
+        self.closed = False
+
+    def step(self, now: float) -> None:
+        if self.closed or not self._ready():
+            return
+        try:
+            ok = self._send([json.dumps({"type": "status", **self._status()})])
+        except Exception:
+            logger.exception("phone bt status failed")
+            ok = False
+        if ok:
+            self._fail_since = None
+            return
+        if self._fail_since is None:
+            self._fail_since = now
+        elif now - self._fail_since > BT_STATUS_FAIL_CLOSE_S:
+            logger.warning("phone bt link from %s: status sends failing for "
+                           "%.1f s, closed", self._peer, now - self._fail_since)
+            self.closed = True
+            self._close()
+
+
 class BtLinkListener:
     """Accept relayed Bluetooth connections from ``spp_server.py``.
 
@@ -447,6 +620,8 @@ class BtLinkListener:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._n = 0
+        self._active = 0
+        self._active_lock = threading.Lock()
 
     def start(self) -> bool:
         if not hasattr(socket, "AF_UNIX") or not hasattr(socket, "SO_PEERCRED"):
@@ -493,9 +668,23 @@ class BtLinkListener:
                 logger.warning("phone bt link: relay connection from uid %d refused", uid)
                 conn.close()
                 continue
+            with self._active_lock:
+                if self._active >= BT_MAX_CONNS:
+                    logger.warning("phone bt link: %d relay connections open, "
+                                   "refusing another", self._active)
+                    conn.close()
+                    continue
+                self._active += 1
             self._n += 1
-            threading.Thread(target=self._serve, args=(conn, "bt%d" % self._n),
+            threading.Thread(target=self._serve_counted, args=(conn, "bt%d" % self._n),
                              name="PhoneBtConn", daemon=True).start()
+
+    def _serve_counted(self, conn: socket.socket, conn_id: str) -> None:
+        try:
+            self._serve(conn, conn_id)
+        finally:
+            with self._active_lock:
+                self._active -= 1
 
     def _serve(self, conn: socket.socket, conn_id: str) -> None:
         send_lock = threading.Lock()
@@ -538,22 +727,32 @@ class BtLinkListener:
             if not send_lines(link.start()) or link.closed:
                 return
 
+            def close_link_now():
+                link.closed = True
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)   # wakes the reader below
+                except OSError:
+                    pass
+
+            pump = StatusPump(lambda: link.authed,
+                              lambda: self._status_fn(link.pid),
+                              send_lines, close_link_now, peer=peer)
+
             def pump_status():
                 period = 1.0 / BT_STATUS_HZ
-                while not done.is_set():
-                    if link.authed:
-                        try:
-                            st = self._status_fn(link.pid)
-                            if not send_lines([json.dumps({"type": "status", **st})]):
-                                break
-                        except Exception:
-                            logger.exception("phone bt status failed")
+                while not done.is_set() and not link.closed:
+                    pump.step(time.monotonic())
                     done.wait(period)
 
             threading.Thread(target=pump_status, name="PhoneBtStatus",
                              daemon=True).start()
+            last_rx = time.monotonic()
             while not link.closed:
                 if link.expired():
+                    break
+                if link.authed and time.monotonic() - last_rx > BT_IDLE_CLOSE_S:
+                    logger.warning("phone bt link from %s: nothing for %.0f s, closed",
+                                   peer, BT_IDLE_CLOSE_S)
                     break
                 while b"\n" in buf:
                     line, _, buf = buf.partition(b"\n")
@@ -573,6 +772,7 @@ class BtLinkListener:
                     break
                 if not chunk:
                     break
+                last_rx = time.monotonic()
                 buf += chunk
         except Exception:
             logger.exception("phone bt link connection failed")

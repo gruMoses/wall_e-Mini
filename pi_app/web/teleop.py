@@ -337,7 +337,7 @@ class TeleopSession:
 
     def drive(self, *, left_f: float, right_f: float, seq: Optional[int] = None,
               client_ts: Optional[float] = None, client_id: Optional[str] = None,
-              now: Optional[float] = None) -> str:
+              now: Optional[float] = None, stale: bool = False) -> str:
         """Apply a drive intent (also serves as a heartbeat when accepted).
 
         Stale-command guard: a command whose ``seq`` is not strictly greater than
@@ -352,6 +352,12 @@ class TeleopSession:
 
         Driver lock (DEFECT-1): a ``drive`` from a client that is not the current
         driver is refused with ``"not_driver"``.
+
+        ``stale=True`` (2026-12-17, two-link phone stream): the phone sent this
+        frame longer ago than ``phone_link.STALE_FRAME_S``. Only a neutral stick
+        is accepted that way. It sets the intent to neutral, but it does NOT
+        refresh the deadman and does NOT end a link hold: an old frame is no
+        proof that the link is alive now. Anything else stale is refused.
 
         Returns a short status string describing what happened.
         """
@@ -386,10 +392,18 @@ class TeleopSession:
             # forward command cannot replay after resume and lurch.
             lf = max(-1.0, min(1.0, float(left_f)))
             rf = max(-1.0, min(1.0, float(right_f)))
+            if stale and not self._stick_is_neutral(lf, rf):
+                return "dropped_too_old"
             if seq is not None:
                 self._last_seq = seq
             if client_ts is not None:
                 self._max_client_ts = max(self._max_client_ts, client_ts)
+            if stale:
+                # An old neutral: stop, never prove the link alive.
+                if self.link_hold:
+                    return "ignored_link_hold"
+                self._intent = (0.0, 0.0)
+                return "accepted_stale_neutral"
             self._last_hb = now
 
             if self.link_hold:
@@ -2078,6 +2092,47 @@ const PID = (function() {
   return Array.prototype.map.call(a, function(b) { return ('0' + b.toString(16)).slice(-2); }).join('');
 })();
 var statusAt = {wifi: 0, bt: 0};   /* performance.now() of the last status per link */
+const PAGE_T0 = performance.now();
+
+/* PURE:begin — small pure functions; pi_app/tests/test_phone_link_js.py runs
+   them under node. No DOM, no globals. */
+
+/* The kind of a message for the Bluetooth send queue. */
+function btKind(o) {
+  if (o.type === 'drive') return (o.left === 0 && o.right === 0) ? 'neutral' : 'drive';
+  return String(o.type);
+}
+/* Queue a frame for the Bluetooth link (2026-12-17 review). A newer frame
+   replaces a queued older frame of the same kind, so a stalled link never
+   piles up old frames and the newest one is always next. A neutral also
+   replaces queued forward frames (the release must win). E-STOP, disarm
+   and neutral are never dropped: at most a newer copy replaces them.
+   The queue holds at most one frame of each kind. */
+function btQueuePush(q, it) {
+  var out = [];
+  for (var i = 0; i < q.length; i++) {
+    var k = q[i].kind;
+    if (k === it.kind) continue;
+    if (it.kind === 'neutral' && k === 'drive') continue;
+    out.push(q[i]);
+  }
+  out.push(it);
+  return out;
+}
+/* Header state. A link counts as up only while statuses arrive on it (the
+   last one under 1 s ago); "LINK DOWN" and the overlay otherwise, after a
+   2 s grace at page start. */
+function linkView(now, atWifi, atBt, t0) {
+  var w = atWifi > 0 && now - atWifi < 1000;
+  var b = atBt > 0 && now - atBt < 1000;
+  var up = w || b;
+  return {
+    name: w && b ? 'WIFI+BT' : w ? 'WIFI' : b ? 'BT' : 'LINK DOWN',
+    connected: up,
+    overlay: !up && now - t0 > 2000
+  };
+}
+/* PURE:end */
 let leftV = 0, rightV = 0;   // mixed arcade values, sent as tank protocol
 let stickX = 0, stickY = 0;  // raw joystick axes [-1,1]
 let clientId = null;          // server-issued single-driver id (DEFECT-1)
@@ -2118,19 +2173,24 @@ function wsUrl() {
   return TOKEN ? u + '?token=' + encodeURIComponent(TOKEN) : u;
 }
 function linkUp(name) { return statusAt[name] > 0 && performance.now() - statusAt[name] < 1000; }
+var downShown = false;
 function updateConnected() {
-  var was = connected;
-  connected = wsOpen || (window.__btAuthed ? window.__btAuthed() : false);
-  if (connected && !was) hideOverlay();
-  if (!connected && was) showOverlay('disconnected');
+  var v = linkView(performance.now(), statusAt.wifi, statusAt.bt, PAGE_T0);
+  connected = v.connected;
+  if (connected && downShown) { downShown = false; hideOverlay(); }
+  if (v.overlay && !downShown) { downShown = true; showOverlay('disconnected'); }
   renderConn();
 }
+setInterval(updateConnected, 250);
 function onStatus(m, link) {
   statusAt[link] = performance.now();
+  if (!connected) updateConnected();
   var wasArmed = lastSt.armed;
   lastSt = m;
   if (!m.armed) armPending = false;
   if (m.estop_latched) estopAcked();
+  if (!m.armed && !m.link_hold) disarmAcked();
+  if (speedWant != null && m.speed_level === speedWant) speedAcked();
   if (m.echo_ts != null) rtt = Math.max(0, Math.round(performance.now() - m.echo_ts));
   if (!wasArmed && m.armed) startDriveLoop();
   renderAll();
@@ -2140,7 +2200,7 @@ window.__onStatus = onStatus;
 window.__updateConnected = updateConnected;
 function connect() {
   ws = new WebSocket(wsUrl());
-  ws.onopen  = function() { wsOpen = true; updateConnected(); };
+  ws.onopen  = function() { wsOpen = true; };
   ws.onclose = function() {
     wsOpen = false; clientId = null; statusAt.wifi = 0;
     updateConnected();
@@ -2162,7 +2222,7 @@ function send(o) {
   if (o.t == null) o.t = performance.now();
   var line = JSON.stringify(o);
   if (ws && ws.readyState === 1) { try { ws.send(line); } catch(_) {} }
-  if (window.__btSend) window.__btSend(line, o.type === 'estop');
+  if (window.__btSend) window.__btSend(line, btKind(o));
 }
 
 /* Neutral / no-input drive intent (same payload as a released stick). */
@@ -2247,7 +2307,14 @@ document.getElementById('ov-btn').addEventListener('click', hideOverlay);
 document.getElementById('spd-seg').addEventListener('click', function(e) {
   var b = e.target.closest('.seg');
   if (!b) return;
-  send({type:'speed', level: b.dataset.l});
+  /* Repeated until a status shows it: a copy can be lost on one link. */
+  speedWant = b.dataset.l;
+  send({type:'speed', level: speedWant});
+  if (speedRepeat == null) {
+    speedRepeat = setInterval(function() {
+      if (speedWant != null) send({type:'speed', level: speedWant});
+    }, 300);
+  }
   document.querySelectorAll('.seg').forEach(function(x) { x.classList.toggle('on', x === b); });
 });
 
@@ -2256,6 +2323,23 @@ var estopEl    = document.getElementById('estop');
 var dimStep    = 0;
 var dimTmr     = null;
 
+/* Disarm and speed are repeated until a status shows them (2026-12-17
+   review): a copy sent only on Bluetooth while the WebSocket reconnects
+   must not be the only one. */
+var disarmRepeat = null, speedRepeat = null, speedWant = null;
+function startDisarm() {
+  send({type:'disarm'});
+  if (disarmRepeat == null) {
+    disarmRepeat = setInterval(function() { send({type:'disarm'}); }, 100);
+  }
+}
+function disarmAcked() {
+  if (disarmRepeat != null) { clearInterval(disarmRepeat); disarmRepeat = null; }
+}
+function speedAcked() {
+  speedWant = null;
+  if (speedRepeat != null) { clearInterval(speedRepeat); speedRepeat = null; }
+}
 /* A press is repeated every 100 ms on every link until a status from either
    link shows the latch (2026-12-17). A late repeat can only re-latch. */
 var estopRepeat = null;
@@ -2368,7 +2452,7 @@ armEl.addEventListener('pointercancel', cancelHold);
 
 armEl.addEventListener('click', function() {
   if (justArmed) { justArmed = false; return; }  /* swallow click after successful hold */
-  if (lastSt.armed) send({type:'disarm'});
+  if (lastSt.armed) startDisarm();
 });
 
 function renderArm() {
@@ -2483,8 +2567,7 @@ paintGauges();
 /* Which links carry the drive: WIFI, BT, WIFI+BT, or LINK DOWN. A link
    counts while a status arrived on it within the last second. */
 function linkName() {
-  var w = linkUp('wifi'), b = linkUp('bt');
-  return w && b ? 'WIFI+BT' : w ? 'WIFI' : b ? 'BT' : (connected ? 'LINK UP' : 'LINK DOWN');
+  return linkView(performance.now(), statusAt.wifi, statusAt.bt, PAGE_T0).name;
 }
 function renderConn() {
   var d = document.getElementById('dot');
@@ -2494,7 +2577,6 @@ function renderConn() {
   l.textContent = linkName();
   if (gfillL) paintGauges();
 }
-setInterval(function() { if (!lastSt.link_hold) renderConn(); }, 500);
 
 function renderAll() {
   var s = lastSt;
@@ -2722,21 +2804,28 @@ connect();
   var has = ('serial' in navigator) && !!window.crypto && !!window.crypto.subtle;
   var enc = new TextEncoder(), dec = new TextDecoder();
   var port = null, writer = null, reader = null;
-  var authed = false, wanted = false, retryTmr = null, pending = 0;
+  var authed = false, wanted = false, retryTmr = null;
   var phase = 'off', note = '';
   try { wanted = localStorage.getItem('walle-bt-wanted') === '1'; } catch (_) {}
   function save() { try { localStorage.setItem('walle-bt-wanted', wanted ? '1' : '0'); } catch (_) {} }
 
   window.__btAuthed = function () { return authed; };
-  window.__btSend = function (line, urgent) {
+  /* One write in flight; the rest wait in a coalescing queue (btQueuePush):
+     a stalled link holds at most one frame of each kind, always the newest,
+     and never loses an E-STOP, a disarm or a neutral. */
+  var queue = [], inflight = false;
+  function pump() {
+    if (inflight || !writer || !queue.length) return;
+    var it = queue.shift();
+    inflight = true;
+    writer.write(enc.encode(it.line + '\n')).then(
+      function () { inflight = false; pump(); },
+      function () { inflight = false; queue = []; });
+  }
+  window.__btSend = function (line, kind) {
     if (!authed || !writer) return;
-    /* A stalled link must not pile up old frames (the robot would drop
-       them anyway). An E-STOP is always queued. */
-    if (pending > 8 && !urgent) return;
-    pending++;
-    writer.write(enc.encode(line + '\n')).then(
-      function () { pending = Math.max(0, pending - 1); },
-      function () { pending = Math.max(0, pending - 1); });
+    queue = btQueuePush(queue, {kind: kind, line: line});
+    pump();
   };
 
   function badge(text, cls) { var b = $('m-bt-badge'); b.textContent = text; b.className = 'mb' + (cls ? ' ' + cls : ''); }
@@ -2835,7 +2924,7 @@ connect();
   function drop(p) {
     if (!port || (p && p !== port)) return;
     var w = writer, rd = reader, old = port;
-    port = writer = reader = null; authed = false; pending = 0; statusAt.bt = 0;
+    port = writer = reader = null; authed = false; queue = []; inflight = false; statusAt.bt = 0;
     Promise.resolve()
       .then(function () { if (rd) return rd.cancel().catch(function () {}).then(function () { try { rd.releaseLock(); } catch (_) {} }); })
       .then(function () { if (w) { try { w.releaseLock(); } catch (_) {} } })
