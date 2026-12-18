@@ -194,3 +194,100 @@ These cover other cameras, hosts and versions, and none gives a cause:
 - The 11-14 drops: the kernel log of that boot is lost.
 - Run logs before 12-10 were rotated away, so there is no chip temperature for faults 1 to 16.
 - The `F:` line's missing cause in the three silent faults.
+
+## 13. The USB capture (built 2026-12-17, Kevin's go)
+
+Files in `tools/oak_usb_capture/`:
+- `capture.sh`: runs the capture and the watcher.
+- `watcher.py`: saves a fault.
+- `decode.py`: reads a saved fault.
+- `oak-usb-capture.service`: the systemd unit.
+- `install.sh` and `uninstall.sh`.
+
+Tests: `pi_app/tests/test_oak_usb_capture.py` (decoder on synthetic usbmon captures, and the watcher's helpers).
+
+### What it does
+
+- **What it captures.** `tcpdump` on `usbmon0` (all USB buses). The filter keeps bulk transfers on endpoint 1 only (`link[9] == 3 and (link[10] & 0x7f) == 1`).
+  - XLink uses endpoints 0x81 and 0x01 (`usb_host.cpp`, `USB_VSC_ENDPOINT_IN/OUT`).
+  - The Arduino's CH340 uses bulk endpoint 2 and interrupt 0x81, so it is dropped.
+  - `usbmon0` follows the camera wherever it shows up: the unbooted 2485 on the USB 2 bus, the booted f63b on the USB 3 bus, or another port.
+  - The cost of `usbmon0` over two per-bus captures: the kernel sees every URB of every bus. The only other device is the Arduino, at a few hundred URBs a second, which the filter drops.
+  - `capture.sh` logs the camera's bus, ID and speed at start and on every change.
+- **Snap length 160 bytes.** That is the 64-byte usbmon header, plus the 84-byte XLink event header (`xLinkEventHeader_t`: id, type, streamName[52], tnsec, tsecLsb, tsecMsb, streamId, size, flags), plus margin. 128 would cut the header (64 + 84 = 148).
+  - A header goes as one bulk transfer of exactly 84 bytes (`dispatcherEventSend`). Data follows in separate transfers of up to 1 MiB (`usb_read`, `DEFAULT_CHUNKSZ`).
+- **Ring.** 8 files of 10 MB in `/dev/shm/oak_usb_capture/`: 80 MB of RAM, fixed. The kernel buffer is 8 MB.
+  - Estimate, not measured: about 110 messages a second at about 10 URB records each, so 1,100-1,500 records/s at about 125 bytes each, 150-190 KB/s.
+  - That gives about 7-9 minutes of history.
+- **Watcher.** It follows `journalctl -u wall-e`. It triggers on `no request for this response` or on `restarting the OAK session`. Triggers within 90 s of the last one count as the same fault.
+  - At 8 s after the trigger it gzips the ring files written in the last 180 s to `/home/pi/oak_usb_captures/<YYYYMMDD_HHMMSS>/`.
+  - At 62 s it adds `walle_journal.txt` and `kernel.txt` (±60 s), the run-log lines from 120 s before to 60 s after (`runlog_*.gz`), and `event.json`.
+  - It writes one journal line: `fault at ... saved to ...`.
+  - Caps: 20 events and 2 GB; past that it logs `NOT saved`.
+  - Expect about 10-20 MB per event.
+- **Unit limits.** It runs as root with `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=25%` and `MemoryMax=512M`. It has no link to `wall-e`, never signals it and never opens the camera. It keeps running through a camera restart (the capture is at bus level) and through a `wall-e` restart (`journalctl -f` keeps following).
+- **Estimated cost (not measured).** CPU is 1-3 % of one core. The kernel copies the full payloads (about 8 MB/s, mostly depth) into its buffer, and `tcpdump` writes about 1,500 records a second. RAM is about 110 MB of 16 GB (80 MB ring, 8 MB kernel buffer, about 20 MB of processes).
+
+### Install
+
+Before you start:
+1. `tcpdump` is not on the robot (checked 2026-12-17). Install it first: `sudo apt-get install -y tcpdump`.
+2. The files must not go into the `wall-e` repo checkout on the robot unless they arrive through `main`. Untracked files there can block the auto-deploy pull.
+
+Steps:
+```bash
+# from the Mac: copy the folder anywhere outside the repo
+scp -r tools/oak_usb_capture pi@walle:/tmp/
+ssh pi@walle
+sudo apt-get install -y tcpdump
+cd /tmp/oak_usb_capture && sudo ./install.sh
+```
+`install.sh` does this:
+- Checks that it runs as root and that `tcpdump` is there.
+- Loads `usbmon` and compiles the filter on `usbmon0`. It stops if the filter fails.
+- Copies the scripts to `/opt/oak-usb-capture/`.
+- Installs and starts `oak-usb-capture.service`.
+
+### Check that it runs
+
+- `systemctl status oak-usb-capture`: there should be two children, `tcpdump` and `python3 ... watcher.py`.
+- `journalctl -u oak-usb-capture -n 20`: look for `camera: 4-1 03e7:f63b 5000M` and `following the wall-e journal`.
+- `ls -la /dev/shm/oak_usb_capture/`: `ring.pcap0` grows, and `ring.pcap1` appears after about 1 minute. The fill rate gives the real history length: 80 MB divided by the rate.
+- `top -p $(pgrep -d, -f 'tcpdump -i usbmon0')`: measure the real CPU and write it here.
+
+### After a fault
+
+```bash
+ls /home/pi/oak_usb_captures/
+python3 /opt/oak-usb-capture/decode.py /home/pi/oak_usb_captures/<folder>/ --span 3
+# or centred on the F: line's time:
+python3 /opt/oak-usb-capture/decode.py /home/pi/oak_usb_captures/<folder>/ --at "2026-12-18 03:12:00"
+```
+Read three things:
+- The USB errors. Any status -71, -32, -75 or -110 near the fault points at the physical layer.
+- The anomalies.
+- The headers around the fault for the dead stream. Its stream ID is in `walle_journal.txt`, from the stall line and the stream name.
+
+How to read the anomalies:
+
+| Decoder shows at the fault | Meaning |
+|---|---|
+| `DUPLICATE response` | The camera answered one request twice |
+| `NO REQUEST ...; pending READ_REL_REQ on stream S: <id>` plus a request `with NO response` | The camera answered with the wrong ID |
+| `request id REUSED` | The host sent the same ID twice |
+| Nothing: one request and one matching reply on the wire, yet the host logged `F:` | The host lost its own queue entry (host-side XLink bug) |
+
+### Remove
+
+`sudo /tmp/oak_usb_capture/uninstall.sh` (or from any copy of the folder). It does this:
+- Stops and disables the unit and removes it.
+- Removes `/opt/oak-usb-capture` and the ring.
+- Unloads `usbmon` if nothing else holds it.
+- Keeps `/home/pi/oak_usb_captures/`.
+
+### Not verified until a real capture exists
+
+- That libpcap on the Pi gives link type 220 and that the `link[]` filter matches. `install.sh` compiles the filter but cannot prove it matches.
+- That every header goes in its own 84-byte transfer on this firmware (true in the XLink host source; the device side is not visible).
+- The real record rate, history length and CPU cost.
+- The decoder was tested only on synthetic captures built in the test.

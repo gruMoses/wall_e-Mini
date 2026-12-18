@@ -1,0 +1,19 @@
+[Unit]
+Description=OAK USB header capture ring + fault saver (docs/oak_disconnect_root_cause.md section 13)
+After=local-fs.target systemd-journald.service
+# No dependency on wall-e: this unit never starts, stops or signals it.
+
+[Service]
+Type=simple
+ExecStart=/opt/oak-usb-capture/capture.sh
+Restart=on-failure
+RestartSec=30
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=25%
+MemoryMax=512M
+KillMode=control-group
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
