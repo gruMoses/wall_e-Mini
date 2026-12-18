@@ -102,6 +102,8 @@ python3 -m pytest pi_app/tests -q
 ```
 Use pytest, not `unittest discover` (it collects zero cases from the pytest-style files).
 
+`pi_app/app/main.py` imports everything twice: in a `try`, and in the `except ModuleNotFoundError` branch that the robot runs. Add every new import to both. An import in the first branch only passes all tests on a development machine and crashes `wall-e` on the robot at first use (2026-12-17 21:55, five minutes of restart loop; `test_main_import_branches.py` now checks it). After an install, look at the journal for `Traceback` before you call it done.
+
 ## Deploy model
 - `main` auto-deploys to the robot every 5 minutes (cron, `bin/auto_deploy.sh`, `docs/auto_deploy.md`).
 - Arm guard: no pull while the robot reports armed; a held deploy lands within 5 minutes of disarm.
