@@ -410,6 +410,7 @@ def build_log_obj(
     vesc_bus_peaks=None,
     bms_link=None,
     gps_gsv=None,
+    recording_video=None,
 ) -> dict:
     """Build the per-tick structured JSON log object.
 
@@ -614,6 +615,9 @@ def build_log_obj(
         "corrected_heading_deg": round1(telem.get("corrected_heading_deg")),
         "heading_align": round1(telem.get("heading_align") or {}),
         "recording_state": recording_state,
+        # OakRecorder.video_stats(): H.265 packets/bytes since the camera
+        # session opened, recording or not (2026-12-17). None without a recorder.
+        "recording_video": recording_video,
         "bms": {
             "voltage_v": bms_state.pack_voltage_v,
             "current_a": bms_state.pack_current_a,

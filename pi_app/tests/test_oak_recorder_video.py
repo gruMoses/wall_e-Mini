@@ -61,14 +61,12 @@ class TestRecorderVideo(unittest.TestCase):
             default_config.oak_recording, recording_dir=self.tmp, mcap_enabled=False,
         )
         self.rec = OakRecorder(cfg)
-        # Keep the raw .h265 (no ffmpeg run in tests).
-        self.rec._convert_h265_to_mp4 = lambda: None
+        # Keep the raw .h265 (no ffmpeg run in tests). Since 2026-12-17 the
+        # conversion runs on the maintenance thread, per session folder.
+        self.rec._convert_session_video = lambda session_dir: None
 
     def _drain(self):
-        deadline = time.monotonic() + 2.0
-        while self.rec._h265_queue and time.monotonic() < deadline:
-            time.sleep(0.01)
-        time.sleep(0.05)
+        self.assertTrue(self.rec.wait_writer_idle(2.0))
 
     def tearDown(self):
         self.rec.stop()

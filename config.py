@@ -1380,10 +1380,25 @@ class OakRecordingConfig:
     enabled: bool = True
     recording_dir: str = "logs/oak"
 
-    # Trigger: record whenever obstacle avoidance is active or Follow Me is on
+    # Triggers: obstacle avoidance slowing (throttle scale below
+    # obstacle_trigger_scale), Follow Me on, or armed and moving (below).
     pre_buffer_s: float = 2.0         # ring-buffer seconds kept before trigger fires
-    post_event_linger_s: float = 3.0  # keep recording N seconds after last trigger
+    post_event_linger_s: float = 3.0  # keep recording N seconds after last obstacle/follow trigger
     obstacle_trigger_scale: float = 0.95
+
+    # "Armed and moving" (Kevin, 2026-12-17: film every drive). Armed, and
+    # either a motor byte more than moving_cmd_deadband off neutral (126) or
+    # |vesc_actual_speed_mps| above moving_speed_threshold_mps. At rest the
+    # armed bytes are exactly 126 (the 10-min auto-disarm counts on it), so
+    # 2 bytes only ignores noise. 0.10 m/s is far below a walking pace and
+    # above the zero-speed noise of the VESC eRPM.
+    moving_trigger_enabled: bool = True
+    moving_cmd_deadband: int = 2
+    moving_speed_threshold_mps: float = 0.10
+    # Seconds the session goes on after the last moving tick. 60 s keeps a
+    # stop to open a gate (or a disarm, walk, re-arm) inside one session; a
+    # parked robot costs at most 60 s of video (about 23 MB at 3000 kbit/s).
+    moving_linger_s: float = 60.0
 
     # H.265 video (on-device encoding, near-zero CPU cost)
     video_enabled: bool = True
@@ -1410,9 +1425,19 @@ class OakRecordingConfig:
     preview_rgb_fps: float = 10.0
     preview_depth_fps: float = 8.0
 
-    # Storage management
-    max_total_mb: int = 4000
-    max_age_days: int = 3
+    # Storage management (recorder's maintenance thread: at start, after each
+    # session and every prune_interval_s; never the control loop). Oldest
+    # sessions go first; the open session and the newest are never deleted.
+    # Until 2026-12-17: 4000 MB and 3 days, which deleted any drive older
+    # than 3 days. Continuous video is about 1.4 GB per driving hour, so the
+    # cap is by size: 60 GB is about 40 hours of driving.
+    max_total_mb: int = 60000
+    # 0 = no age limit. 30 days only keeps the folder from holding very old
+    # sessions; the size cap and the free-space floor protect the disk.
+    max_age_days: int = 30
+    # Delete oldest sessions while the disk has less free space than this.
+    min_free_mb: int = 20000
+    prune_interval_s: float = 300.0
 
 
 @dataclass(frozen=True)

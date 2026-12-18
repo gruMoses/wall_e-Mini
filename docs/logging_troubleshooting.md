@@ -309,3 +309,50 @@ WARNING with UTC/sats/HDOP/diff-age/station-id context, independent of the
 JSON log -- `journalctl -u wall-e.service | grep 'fix_quality'` finds it
 even without a copy of the run log. See `docs/rtk_gps_module.md` for the
 register map and the read protocol this is built on.
+
+## Camera recordings (`logs/oak/`, 2026-12-17)
+
+**When the robot records.** A recording session starts when any of these is true:
+
+- The robot is armed and moving: a motor command more than 2 bytes off neutral (126), or a measured speed above 0.10 m/s.
+- FOLLOW_ME is on.
+- The robot is armed and obstacle avoidance slows it (throttle scale below 0.95).
+
+The session goes on for 60 s after the last moving tick (`moving_linger_s`), and 3 s after the last obstacle or FOLLOW_ME tick. A stop to open a gate, or a disarm and re-arm within 60 s, stays one session. A parked robot is recorded for at most 60 s. Each session also keeps about 2 s of video from before it started.
+
+**Where the files are.** One folder per session: `logs/oak/YYYYMMDD_HHMMSS/` (a `_2` suffix if two start in the same second).
+
+- `video.h265`: raw video while the session is open.
+- `video.mp4`: the same video once the session has closed. The conversion is a copy, not a re-encode: about 0.3 s of CPU per 50 MB. The `.h265` is deleted after a good MP4 exists. If ffmpeg fails, the `.h265` stays.
+- `session.mcap`: telemetry, and image snapshots in FOLLOW_ME or with a person in view.
+
+**How big they get.** The video is about 1.4 GB per hour of driving (3000 kbit/s). Old sessions are deleted, oldest first, when any of these is true:
+
+- The folder holds more than 60 GB (`max_total_mb`).
+- The disk has less than 20 GB free (`min_free_mb`).
+- The session is older than 30 days (`max_age_days`).
+
+The open session and the newest session are never deleted. Pruning runs at start, after each session and every 5 minutes, on the recorder's own thread.
+
+**How to watch one.** On the phone, open the Drive app, tap DASHBOARD, scroll to Recordings and tap `video.mp4`. The list shows each file's size. A raw `video.h265` does not play on an iPhone; copy it off and open it in VLC.
+
+**Journal line.** Once per camera session, when the first video packet arrives:
+
+```
+OAK recorder: first H.265 packet of this camera session (... bytes, ... s after the queues appeared); the encoder stream is alive
+```
+
+If a camera session starts and this line never follows, the encoder sends nothing. Find it with `journalctl -u wall-e.service | grep 'first H.265'`.
+
+Other lines: `Recording session started: <name>`, `Recording session ended: <name> (<n> video packets)`, `Recording <name>: video.mp4 ready`, `Recording <name>: MP4 conversion failed`, and `Recording pruned <name> (<MB>; age|size cap|low disk)`.
+
+**Run log fields.** Each JSON line has `recording_state` (`IDLE`, `RECORDING` or `LINGERING`) and `recording_video`:
+
+| Field | Meaning |
+|------|--------|
+| `state` | Same as `recording_state`. |
+| `pkts`, `bytes` | Video packets and bytes received since this camera session opened, whether recording or not. They grow at about 15 packets a second while the encoder works. |
+| `pkt_age_s` | Seconds since the last packet. More than about 1 s with the camera up means the stream has stopped. |
+| `session` | The open recording session folder, or null. |
+| `session_pkts` | Packets sent to that session's file. |
+| `dropped` | Packets dropped because the disk writer fell 60 s behind (since wall-e started). It should stay 0. |

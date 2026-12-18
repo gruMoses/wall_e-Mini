@@ -2,8 +2,13 @@
 Activity-triggered OAK-D Lite recorder.
 
 Records H.265 video and MCAP data (annotated RGB snapshots, colorized depth,
-telemetry) whenever the robot is actively engaged — obstacle avoidance is
-slowing/stopping, or Follow Me mode is active.
+telemetry) whenever the robot is actively engaged: armed and moving (since
+2026-12-17), obstacle avoidance slowing/stopping, or Follow Me mode active.
+
+Threads: the main loop only moves packets into queues (update()). The
+OakH265Writer thread owns the video file (open, write, close in queue
+order). The OakRecMaint thread converts a closed session to MP4 and prunes
+old sessions. Neither file I/O nor ffmpeg runs in the control loop.
 
 A pre-buffer ring keeps the last N seconds of frames in memory so the recording
 captures the moment *before* the trigger, not just after.
@@ -13,7 +18,11 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import queue
+import re
 import shutil
+import subprocess
 import threading
 import time
 from collections import deque
@@ -596,6 +605,7 @@ class OakRecorder:
         config: OakRecordingConfig,
         roi_vertical_offset_pct: float = 0.0,
         obstacle_config: ObstacleAvoidanceConfig | None = None,
+        video_fps: float | None = None,
     ) -> None:
         self._cfg = config
         self._roi_v_offset = float(roi_vertical_offset_pct)
@@ -606,20 +616,60 @@ class OakRecorder:
         self._base_dir = rec_dir
         self._state = _RecState.IDLE
         self._last_trigger_time = 0.0
+        # Per-trigger last-fire times (monotonic): each kind has its own linger.
+        self._last_event_trigger = -math.inf
+        self._last_moving_trigger = -math.inf
         self._session_start: str | None = None
+        # Clock for the state machine (tests replace it).
+        self._clock = time.monotonic
 
-        # Pre-buffer: ring of (timestamp, rgb_bytes, depth_frame_bytes)
-        buf_size = int(config.pre_buffer_s * 30)  # ~30fps max
+        # The encoder runs at camera_fps (OakDepthReader._camera_fps_kw), or
+        # at 30 when camera_fps is 0. The MP4 needs the same rate, or it
+        # plays at the wrong speed (it was a fixed 30 until 2026-12-17).
+        if video_fps is None:
+            try:
+                from config import config as _app_config
+                video_fps = float(_app_config.oak_detection.camera_fps)
+            except Exception:
+                video_fps = 0.0
+        self._video_fps = float(video_fps) if video_fps and video_fps > 0 else 30.0
+
+        # Pre-buffer: ring of (monotonic ts, H.265 packet). Twice
+        # pre_buffer_s: the flush starts at the first keyframe in the ring
+        # (one every 30 frames = 2 s at 15 fps), so about pre_buffer_s is left.
+        buf_size = int(math.ceil(2.0 * config.pre_buffer_s * self._video_fps))
         self._pre_buffer: deque[tuple[float, bytes | None]] = deque(maxlen=max(buf_size, 1))
 
-        # File handles for current session
-        self._h265_fh = None
+        # MCAP file of the current session (main thread only).
         self._mcap_ctx = None  # (writer, fh, channel_ids)
 
-        # Background threads
+        # H.265: the writer thread owns the file. The main loop sends
+        # ("open", path) / ("data", bytes) / ("close", None) / ("stop", None)
+        # in order, so every packet queued before a close lands in its file.
+        self._h265_fh = None  # writer thread only
         self._h265_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
-        self._h265_queue: deque | None = None
+        self._h265_queue: queue.Queue | None = None
+        self._h265_pending = 0  # data items queued, not yet written
+        self._h265_pending_lock = threading.Lock()
+        self._video_open = False  # main thread: an "open" was sent this session
+        self._writer_idle = threading.Event()
+        self._writer_idle.set()
+
+        # Maintenance thread: MP4 conversion and pruning.
+        self._maint_thread: threading.Thread | None = None
+        self._maint_queue: queue.Queue = queue.Queue()
+        self._open_session_lock = threading.Lock()
+        self._open_session_name: str | None = None
+
+        # Video telemetry (main thread writes, readers take a snapshot).
+        self._cam_session_t0: float | None = None
+        self._cam_pkts = 0
+        self._cam_bytes = 0
+        self._cam_first_pkt_logged = False
+        self._last_pkt_mono: float | None = None
+        self._session_pkts = 0
+        self._dropped_pkts = 0
 
         # Rate limiters for MCAP snapshots
         self._last_mcap_rgb_ts = 0.0
@@ -712,10 +762,18 @@ class OakRecorder:
             self._base_dir.mkdir(parents=True, exist_ok=True)
         except Exception:
             logger.warning("Cannot create recording dir %s", self._base_dir)
-        self._cleanup_storage()
+
+        # Pruning and MP4 conversion of sessions an earlier run left as
+        # raw .h265 (crash, power loss, stop mid-conversion) run on the
+        # maintenance thread, never here or in the control loop.
+        self._maint_queue.put(("recover", None))
+        self._maint_thread = threading.Thread(
+            target=self._maint_loop, name="OakRecMaint", daemon=True
+        )
+        self._maint_thread.start()
 
         if self._cfg.video_enabled:
-            self._h265_queue = deque(maxlen=300)
+            self._h265_queue = queue.Queue()
             self._h265_thread = threading.Thread(
                 target=self._h265_writer_loop, name="OakH265Writer", daemon=True
             )
@@ -728,17 +786,26 @@ class OakRecorder:
         # Get recording queues from the reader (blocks until device ready)
         self._recording_queues = oak_reader.get_recording_queues(timeout_s=15.0)
         if self._recording_queues:
+            self._on_new_camera_session()
             logger.info("OAK recorder connected to device queues")
         else:
             logger.warning("OAK recorder: no recording queues available")
 
     def stop(self) -> None:
-        """Flush and close all open files."""
-        self._stop_event.set()
+        """Close the session (every queued packet is written first), then stop."""
         self._end_session()
+        if self._h265_queue is not None:
+            self._h265_queue.put(("stop", None))
         if self._h265_thread is not None:
             self._h265_thread.join(timeout=5.0)
             self._h265_thread = None
+        self._stop_event.set()
+        self._maint_queue.put(("stop", None))
+        if self._maint_thread is not None:
+            # A conversion still running is not waited for: the next start
+            # converts what is left ("recover").
+            self._maint_thread.join(timeout=1.0)
+            self._maint_thread = None
 
     def update(self, telemetry: RecordingTelemetry, depth_frame=None, rgb_frame=None) -> None:
         """Called each main-loop tick. Drives the state machine and writes data."""
@@ -746,8 +813,14 @@ class OakRecorder:
         if depth_frame is not None:
             self._latest_depth_frame = depth_frame
 
-        triggered = self._should_record(telemetry)
-        now = time.monotonic()
+        now = self._clock()
+        event = self._should_record(telemetry)
+        moving = self._is_moving_trigger(telemetry)
+        if event:
+            self._last_event_trigger = now
+        if moving:
+            self._last_moving_trigger = now
+        triggered = event or moving
 
         if self._state == _RecState.IDLE:
             if triggered:
@@ -766,7 +839,7 @@ class OakRecorder:
             if triggered:
                 self._state = _RecState.RECORDING
                 self._last_trigger_time = now
-            elif now - self._last_trigger_time > self._cfg.post_event_linger_s:
+            elif self._linger_over(now):
                 self._end_session()
                 self._state = _RecState.IDLE
 
@@ -818,23 +891,63 @@ class OakRecorder:
     # -- Trigger logic -------------------------------------------------------
 
     def _should_record(self, t: RecordingTelemetry) -> bool:
+        """Obstacle / Follow Me triggers (linger post_event_linger_s)."""
         if t.mode == "FOLLOW_ME":
             return True
         if not t.is_armed:
             return False
         return t.throttle_scale < float(getattr(self._cfg, "obstacle_trigger_scale", 1.0))
 
+    def _is_moving_trigger(self, t: RecordingTelemetry) -> bool:
+        """Armed and moving: a motor byte off neutral or measured speed."""
+        if not bool(getattr(self._cfg, "moving_trigger_enabled", False)):
+            return False
+        if not t.is_armed:
+            return False
+        band = int(getattr(self._cfg, "moving_cmd_deadband", 2))
+        try:
+            if abs(int(t.motor_left) - _NEUTRAL_BYTE) > band or abs(int(t.motor_right) - _NEUTRAL_BYTE) > band:
+                return True
+        except (TypeError, ValueError):
+            pass
+        v = t.vesc_actual_speed_mps
+        if v is not None:
+            try:
+                return abs(float(v)) > float(getattr(self._cfg, "moving_speed_threshold_mps", 0.10))
+            except (TypeError, ValueError):
+                return False
+        return False
+
+    def _linger_over(self, now: float) -> bool:
+        """Both trigger kinds have run out their own linger."""
+        event_done = now - self._last_event_trigger > float(self._cfg.post_event_linger_s)
+        moving_done = now - self._last_moving_trigger > float(
+            getattr(self._cfg, "moving_linger_s", 0.0)
+        )
+        return event_done and moving_done
+
     # -- Session management --------------------------------------------------
 
     def _begin_session(self) -> None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # A new session in the same second as the last one would reuse its
+        # folder and truncate its video: give it a suffix.
+        name = ts
+        n = 2
+        while (self._base_dir / name).exists():
+            name = f"{ts}_{n}"
+            n += 1
+        ts = name
         self._session_start = ts
+        self._session_pkts = 0
         session_dir = self._base_dir / ts
         try:
-            session_dir.mkdir(parents=True, exist_ok=True)
+            session_dir.mkdir(parents=True, exist_ok=False)
         except Exception:
             logger.warning("Cannot create session dir %s", session_dir)
             return
+        with self._open_session_lock:
+            self._open_session_name = ts
 
         # No file without an encoder queue: a 0-byte video.h265 next to every
         # session.mcap hid for months that the encoder was never built.
@@ -849,22 +962,37 @@ class OakRecorder:
         logger.info("Recording session started: %s", ts)
 
     def _open_h265_file(self) -> None:
-        if self._h265_fh is not None or self._session_start is None:
+        """Ask the writer thread to open this session's video file."""
+        if self._video_open or self._session_start is None or self._h265_queue is None:
             return
-        try:
-            self._h265_fh = open(self._base_dir / self._session_start / "video.h265", "wb")
-        except Exception:
-            logger.warning("Cannot open H.265 file", exc_info=True)
+        self._h265_queue.put(("open", self._base_dir / self._session_start / "video.h265"))
+        self._video_open = True
+
+    def _enqueue_h265(self, data: bytes) -> None:
+        """Hand one packet to the writer thread (never blocks).
+
+        A writer that falls more than _H265_MAX_PENDING packets behind (disk
+        stall) drops new packets instead of growing memory without bound.
+        """
+        if self._h265_queue is None:
+            return
+        with self._h265_pending_lock:
+            if self._h265_pending >= self._H265_MAX_PENDING:
+                self._dropped_pkts += 1
+                return
+            self._h265_pending += 1
+        self._writer_idle.clear()
+        self._h265_queue.put(("data", data))
+        self._session_pkts += 1
 
     def _end_session(self) -> None:
-        if self._h265_fh is not None:
-            try:
-                self._h265_fh.flush()
-                self._h265_fh.close()
-            except Exception:
-                pass
-            self._h265_fh = None
-            self._convert_h265_to_mp4()
+        if self._video_open:
+            if self._h265_queue is not None:
+                # Queued behind every packet of this session: nothing is lost.
+                self._h265_queue.put(("close", None))
+            self._video_open = False
+        with self._open_session_lock:
+            self._open_session_name = None
 
         if self._mcap_ctx is not None:
             writer, fh, _ = self._mcap_ctx
@@ -876,51 +1004,84 @@ class OakRecorder:
             self._mcap_ctx = None
 
         if self._session_start:
-            logger.info("Recording session ended: %s", self._session_start)
+            logger.info(
+                "Recording session ended: %s (%d video packets)",
+                self._session_start, self._session_pkts,
+            )
         self._session_start = None
 
-    def _convert_h265_to_mp4(self) -> None:
-        """Best-effort post-session conversion via ffmpeg."""
-        if self._session_start is None:
-            return
-        h265_path = self._base_dir / self._session_start / "video.h265"
-        mp4_path = h265_path.with_suffix(".mp4")
-        if not h265_path.exists() or h265_path.stat().st_size == 0:
-            return
+    def _convert_session_video(self, session_dir: Path) -> None:
+        """Remux session_dir/video.h265 to video.mp4 (maintenance thread only).
+
+        Stream copy, no re-encode: ffmpeg only rewraps the bitstream, so the
+        CPU cost is small and mostly disk I/O; it runs at nice 19 and idle
+        I/O class. Written to a .part file and renamed, so a stop or a power
+        cut never leaves a truncated video.mp4; the .h265 is deleted only
+        after a good MP4 exists.
+        """
+        h265_path = session_dir / "video.h265"
+        mp4_path = session_dir / "video.mp4"
+        part_path = session_dir / "video.mp4.part"
         try:
-            import subprocess
-            subprocess.run(
-                ["ffmpeg", "-y", "-framerate", "30", "-i", str(h265_path),
-                 "-c", "copy", str(mp4_path)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=60, check=False,
+            if not h265_path.exists() or h265_path.stat().st_size == 0:
+                return
+            size_mb = h265_path.stat().st_size / (1024 * 1024)
+        except OSError:
+            return
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            return  # keep the raw .h265 (VLC plays it)
+        cmd = build_mp4_remux_cmd(ffmpeg, h265_path, part_path, self._video_fps)
+        try:
+            proc = subprocess.run(
+                _low_priority_prefix() + cmd,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=60.0 + size_mb / 10.0, check=False,
             )
-            if mp4_path.exists() and mp4_path.stat().st_size > 0:
+            if proc.returncode == 0 and part_path.exists() and part_path.stat().st_size > 0:
+                os.replace(part_path, mp4_path)
                 h265_path.unlink(missing_ok=True)
-        except FileNotFoundError:
-            pass  # ffmpeg not installed
+                logger.info("Recording %s: video.mp4 ready (%.0f MB)", session_dir.name, size_mb)
+            else:
+                part_path.unlink(missing_ok=True)
+                logger.warning(
+                    "Recording %s: MP4 conversion failed (rc %s): %s; video.h265 kept",
+                    session_dir.name, proc.returncode,
+                    (proc.stderr or b"").decode("utf-8", "replace").strip()[-200:],
+                )
         except Exception:
-            logger.debug("H.265→MP4 conversion failed", exc_info=True)
+            part_path.unlink(missing_ok=True)
+            logger.warning("Recording %s: MP4 conversion error; video.h265 kept",
+                           session_dir.name, exc_info=True)
 
     # -- Pre-buffer ----------------------------------------------------------
 
     def _flush_pre_buffer(self) -> None:
-        """Write buffered H.265 packets to the newly opened file."""
-        if self._h265_fh is None:
+        """Queue the buffered H.265 packets ahead of the live ones.
+
+        Starts at the first keyframe in the buffer when there is one: a
+        file that opens mid-GOP has undecodable frames up to the next one.
+        """
+        if not self._video_open:
+            self._pre_buffer.clear()
             return
-        for _ts, data in self._pre_buffer:
-            if data is not None:
-                try:
-                    self._h265_fh.write(data)
-                except Exception:
-                    break
+        items = [data for _ts, data in self._pre_buffer if data is not None]
         self._pre_buffer.clear()
+        start = 0
+        for i, data in enumerate(items):
+            if _h265_is_keyframe(data):
+                start = i
+                break
+        for data in items[start:]:
+            self._enqueue_h265(data)
 
     # -- Device queue polling ------------------------------------------------
 
     # Packets taken per tick: the encoder runs at camera_fps (15) and the
     # loop at ~30 Hz, so this only bounds a backlog after a stall.
     _H265_MAX_PACKETS_PER_TICK = 64
+    # Writer backlog limit: 900 packets = 60 s at 15 fps, about 23 MB.
+    _H265_MAX_PENDING = 900
 
     def _h265_queue_present(self) -> bool:
         return bool(self._recording_queues) and self._recording_queues.get("h265") is not None
@@ -946,12 +1107,14 @@ class OakRecorder:
                     if pkt is None:
                         break
                     data = bytes(pkt.getData())
+                    self._count_packet(data)
                     if self._state in (_RecState.RECORDING, _RecState.LINGERING):
-                        if self._h265_fh is None and self._cfg.video_enabled:
+                        if not self._video_open and self._cfg.video_enabled:
                             self._open_h265_file()
-                        if self._h265_queue is not None:
-                            self._h265_queue.append(data)
+                        self._enqueue_h265(data)
                     else:
+                        # Idle (disarmed or parked): the packet only goes to
+                        # the pre-buffer ring, which drops the oldest.
                         self._pre_buffer.append((time.monotonic(), data))
             except Exception:
                 pass
@@ -976,6 +1139,7 @@ class OakRecorder:
             return
         if old is None or any(old.get(k) is not queues.get(k) for k in set(old) | set(queues)):
             self._recording_queues = queues
+            self._on_new_camera_session()
             logger.warning("OAK recorder connected to device queues (%s)", ", ".join(sorted(queues)))
 
     def _fetch_queues_now(self) -> None:
@@ -995,6 +1159,7 @@ class OakRecorder:
             return
         self._recording_queues = queues
         self._lazy_queue_fetch = False
+        self._on_new_camera_session()
         logger.warning("OAK recorder connected to device queues (camera found after start)")
 
     def _live_intrinsics(self, frame) -> tuple | None:
@@ -1059,25 +1224,152 @@ class OakRecorder:
     # -- H.265 writer thread -------------------------------------------------
 
     def _h265_writer_loop(self) -> None:
-        """Drain the H.265 queue and write to disk on a background thread."""
-        while not self._stop_event.is_set():
-            if self._h265_queue and self._h265_fh is not None:
-                while self._h265_queue:
+        """Own the video file: open, write and close in queue order.
+
+        Before 2026-12-17 the main loop closed the file while this thread
+        was still draining, so the last queued packets of a session were
+        lost (or written into the next session's file).
+        """
+        q = self._h265_queue
+        if q is None:
+            return
+        while True:
+            try:
+                kind, arg = q.get(timeout=0.5)
+            except queue.Empty:
+                self._writer_idle.set()
+                continue
+            if kind == "data":
+                with self._h265_pending_lock:
+                    self._h265_pending -= 1
+                if self._h265_fh is not None:
                     try:
-                        data = self._h265_queue.popleft()
-                        self._h265_fh.write(data)
-                    except IndexError:
-                        break
+                        self._h265_fh.write(arg)
                     except Exception:
-                        break
-            time.sleep(0.01)
-        # Drain remaining
-        if self._h265_queue and self._h265_fh is not None:
-            while self._h265_queue:
+                        logger.warning("H.265 write failed; closing the file", exc_info=True)
+                        self._writer_close()
+            elif kind == "open":
+                self._writer_close()
                 try:
-                    self._h265_fh.write(self._h265_queue.popleft())
+                    self._h265_fh = open(arg, "wb")
                 except Exception:
-                    break
+                    logger.warning("Cannot open H.265 file %s", arg, exc_info=True)
+                    self._h265_fh = None
+            elif kind == "close":
+                self._writer_close()
+            elif kind == "stop":
+                self._writer_close()
+                self._writer_idle.set()
+                return
+            if q.empty():
+                self._writer_idle.set()
+
+    def _writer_close(self) -> None:
+        """Close the open video file and hand its session to maintenance."""
+        fh = self._h265_fh
+        if fh is None:
+            return
+        self._h265_fh = None
+        try:
+            fh.flush()
+            fh.close()
+        except Exception:
+            pass
+        try:
+            self._maint_queue.put(("convert", Path(fh.name).parent))
+        except Exception:
+            pass
+
+    def wait_writer_idle(self, timeout_s: float = 2.0) -> bool:
+        """Wait until the writer has written everything queued (tests, tools)."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            q = self._h265_queue
+            if q is None or (q.empty() and self._writer_idle.is_set()):
+                return True
+            time.sleep(0.005)
+        return False
+
+    # -- Video telemetry -----------------------------------------------------
+
+    def _on_new_camera_session(self) -> None:
+        """New device queues: restart the per-camera-session packet counters."""
+        self._cam_session_t0 = time.monotonic()
+        self._cam_pkts = 0
+        self._cam_bytes = 0
+        self._cam_first_pkt_logged = False
+
+    def _count_packet(self, data: bytes) -> None:
+        now = time.monotonic()
+        self._cam_pkts += 1
+        self._cam_bytes += len(data)
+        self._last_pkt_mono = now
+        if not self._cam_first_pkt_logged:
+            self._cam_first_pkt_logged = True
+            t0 = self._cam_session_t0
+            logger.warning(
+                "OAK recorder: first H.265 packet of this camera session "
+                "(%d bytes, %.1f s after the queues appeared); the encoder stream is alive",
+                len(data), (now - t0) if t0 is not None else -1.0,
+            )
+
+    def video_stats(self) -> dict:
+        """Cheap counters for the JSON run log (no I/O, no locks held long).
+
+        pkts / bytes: H.265 packets and bytes read since this camera session
+        opened (recording or not). pkt_age_s: seconds since the last packet
+        (None before the first). session: open recording session or None.
+        session_pkts: packets queued for that session. dropped: packets
+        dropped because the writer fell behind (since start).
+        """
+        last = self._last_pkt_mono
+        return {
+            "state": self._state,
+            "pkts": self._cam_pkts,
+            "bytes": self._cam_bytes,
+            "pkt_age_s": (round(time.monotonic() - last, 2) if last is not None else None),
+            "session": self._session_start,
+            "session_pkts": self._session_pkts,
+            "dropped": self._dropped_pkts,
+        }
+
+    # -- Maintenance thread (MP4 conversion, pruning) ------------------------
+
+    def _maint_loop(self) -> None:
+        _lower_thread_priority()
+        interval = max(10.0, float(getattr(self._cfg, "prune_interval_s", 300.0)))
+        while True:
+            try:
+                kind, arg = self._maint_queue.get(timeout=interval)
+            except queue.Empty:
+                kind, arg = "prune", None
+            try:
+                if kind == "stop":
+                    return
+                if kind == "convert":
+                    self._convert_session_video(arg)
+                    self._cleanup_storage()
+                elif kind == "recover":
+                    self._recover_unconverted()
+                    self._cleanup_storage()
+                elif kind == "prune":
+                    self._cleanup_storage()
+            except Exception:
+                logger.warning("Recording maintenance error (%s)", kind, exc_info=True)
+
+    def _recover_unconverted(self) -> None:
+        """Convert sessions an earlier run left with only a raw video.h265."""
+        if not self._base_dir.exists():
+            return
+        for d in sorted(p for p in self._base_dir.iterdir() if p.is_dir()):
+            if self._stop_event.is_set():
+                return
+            with self._open_session_lock:
+                if d.name == self._open_session_name:
+                    continue
+            (d / "video.mp4.part").unlink(missing_ok=True)
+            if (d / "video.h265").exists() and not (d / "video.mp4").exists():
+                self._convert_session_video(d)
 
     # -- MCAP writing --------------------------------------------------------
 
@@ -1239,47 +1531,131 @@ class OakRecorder:
     # -- Storage cleanup -----------------------------------------------------
 
     def _cleanup_storage(self) -> None:
-        """Delete old sessions exceeding age or total size limits."""
+        """Delete the oldest sessions until all limits hold (maintenance thread).
+
+        Limits: total size above max_total_mb, free disk below min_free_mb,
+        and (if max_age_days > 0) sessions older than that. Never deletes
+        the open session or the newest session folder.
+        """
         if not self._base_dir.exists():
             return
         try:
             sessions = sorted(
-                [d for d in self._base_dir.iterdir() if d.is_dir()],
+                (d for d in self._base_dir.iterdir() if d.is_dir()),
                 key=lambda d: d.name,
             )
         except Exception:
             return
+        if not sessions:
+            return
+        newest = sessions[-1].name
+        sizes = {d.name: _dir_size_bytes(d) for d in sessions}
+        total = sum(sizes.values())
+        cap = float(self._cfg.max_total_mb) * 1024 * 1024
+        floor = float(getattr(self._cfg, "min_free_mb", 0)) * 1024 * 1024
+        age_days = float(getattr(self._cfg, "max_age_days", 0) or 0)
+        cutoff = time.time() - age_days * 86400 if age_days > 0 else None
+        free = _free_bytes(self._base_dir)
 
-        cutoff_s = time.time() - self._cfg.max_age_days * 86400
-        for d in sessions:
-            try:
-                if d.stat().st_mtime < cutoff_s:
-                    shutil.rmtree(d, ignore_errors=True)
-            except Exception:
-                pass
-
-        # Enforce total size cap
-        try:
-            sessions = sorted(
-                [d for d in self._base_dir.iterdir() if d.is_dir()],
-                key=lambda d: d.name,
-            )
-            total_mb = 0.0
-            for d in reversed(sessions):
+        for d in sessions:  # oldest first
+            if d.name == newest:
+                break
+            with self._open_session_lock:
+                if d.name == self._open_session_name:
+                    continue
+            too_old = False
+            if cutoff is not None:
                 try:
-                    size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
-                    total_mb += size / (1024 * 1024)
-                except Exception:
+                    too_old = d.stat().st_mtime < cutoff
+                except OSError:
                     pass
-            if total_mb > self._cfg.max_total_mb:
-                for d in sessions:  # oldest first
-                    if total_mb <= self._cfg.max_total_mb:
-                        break
-                    try:
-                        size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
-                        shutil.rmtree(d, ignore_errors=True)
-                        total_mb -= size / (1024 * 1024)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+            over_cap = total > cap
+            low_disk = free is not None and free < floor
+            if not (too_old or over_cap or low_disk):
+                if cutoff is None:
+                    break
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            freed = sizes.get(d.name, 0)
+            total -= freed
+            if free is not None:
+                free += freed
+            logger.warning(
+                "Recording pruned %s (%.0f MB; %s)", d.name, freed / (1024 * 1024),
+                "age" if too_old else ("size cap" if over_cap else "low disk"),
+            )
+
+
+_NEUTRAL_BYTE = 126  # pi_app.control.mapping.CENTER_OUTPUT_VALUE
+
+
+def _h265_is_keyframe(data: bytes) -> bool:
+    """True when the packet holds a VPS/SPS/PPS or an IRAP (IDR/CRA) NAL unit."""
+    head = data[:512]
+    i = head.find(b"\x00\x00\x01")
+    while 0 <= i < len(head) - 3:
+        nal_type = (head[i + 3] >> 1) & 0x3F
+        if nal_type in (16, 17, 18, 19, 20, 21, 32, 33, 34):
+            return True
+        i = head.find(b"\x00\x00\x01", i + 3)
+    return False
+
+
+def build_mp4_remux_cmd(ffmpeg: str, h265_path: Path, out_path: Path, fps: float) -> list[str]:
+    """ffmpeg arguments: raw H.265 at the encoder's frame rate into MP4.
+
+    -framerate must equal the encoder rate (camera_fps): a raw bitstream has
+    no timestamps, so a wrong value plays the video too fast or too slow.
+    -tag:v hvc1 makes Safari / iPhone play HEVC in MP4; +faststart lets the
+    phone start playing before the whole file has downloaded.
+    """
+    fps_s = f"{float(fps):g}"
+    return [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "hevc", "-framerate", fps_s, "-i", str(h265_path),
+        "-c", "copy", "-tag:v", "hvc1", "-movflags", "+faststart",
+        "-f", "mp4", str(out_path),
+    ]
+
+
+def _low_priority_prefix() -> list[str]:
+    prefix = []
+    if shutil.which("nice"):
+        prefix += ["nice", "-n", "19"]
+    if shutil.which("ionice"):
+        prefix += ["ionice", "-c", "3"]
+    return prefix
+
+
+def _lower_thread_priority() -> None:
+    """Nice 19 for the calling thread only (Linux: per-thread nice)."""
+    try:
+        tid = threading.get_native_id()
+        if sys.platform.startswith("linux"):
+            os.setpriority(os.PRIO_PROCESS, tid, 19)
+    except Exception:
+        pass
+
+
+def _dir_size_bytes(d: Path) -> int:
+    total = 0
+    try:
+        for f in d.rglob("*"):
+            try:
+                if f.is_file():
+                    total += f.stat().st_size
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return total
+
+
+def _free_bytes(path: Path) -> int | None:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+SESSION_NAME_RE = re.compile(r"^\d{8}_\d{6}(_\d+)?$")

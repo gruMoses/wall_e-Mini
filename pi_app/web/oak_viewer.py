@@ -16,6 +16,7 @@ import inspect
 import json
 import logging
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -55,6 +56,8 @@ from pi_app.web.peer_guard import local_peer_required
 _ROUTE_DIR = Path(__file__).resolve().parents[2] / "data" / "routes"
 _CHARGER_LEAD_CONFIRM = "charger_lead_unplugged_confirmed"
 _EARTH_RADIUS_M = 6_371_000.0
+# OakRecorder session folder names (oak_recorder.SESSION_NAME_RE).
+_REC_SESSION_RE = re.compile(r"^\d{8}_\d{6}(_\d+)?$")
 
 
 # ---------------------------------------------------------------------------
@@ -1090,9 +1093,11 @@ function loadRecordings() {
     const ul = document.getElementById('rec-list');
     if (!sessions.length) { ul.innerHTML = '<li class="empty">No recordings yet</li>'; return; }
     ul.innerHTML = sessions.map(s => {
-      const links = s.files.map(f =>
-        '<a href="/recordings/' + s.name + '/' + f + '" target="_blank">' + f + '</a>'
-      ).join('');
+      const links = s.files.map(f => {
+        const b = (s.sizes || {})[f];
+        const mb = (b == null) ? '' : ' (' + (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB)';
+        return '<a href="/recordings/' + s.name + '/' + f + '" target="_blank">' + f + mb + '</a>';
+      }).join('');
       return '<li><span class="session-name">' + s.name + '</span><span class="links">' + links + '</span></li>';
     }).join('');
   }).catch(() => {});
@@ -3675,9 +3680,18 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                     for d in sorted(rec_dir.iterdir(), reverse=True):
                         if not d.is_dir():
                             continue
-                        files = sorted(f.name for f in d.iterdir() if f.is_file())
+                        files = sorted(
+                            f.name for f in d.iterdir()
+                            if f.is_file() and not f.name.endswith(".part")
+                        )
                         if files:
-                            sessions.append({"name": d.name, "files": files})
+                            sizes = {}
+                            for fn in files:
+                                try:
+                                    sizes[fn] = (d / fn).stat().st_size
+                                except OSError:
+                                    sizes[fn] = None
+                            sessions.append({"name": d.name, "files": files, "sizes": sizes})
                 rec_cache = sessions
                 rec_cache_ts = now
             payload = deepcopy(rec_cache)
@@ -3685,6 +3699,9 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
 
     @app.route("/recordings/<session>/<filename>")
     def serve_recording(session: str, filename: str):
+        # Session folders only: "<session>" = ".." served any file in logs/.
+        if not _REC_SESSION_RE.match(session):
+            abort(404)
         rec_dir = (recorder.recordings_dir if recorder is not None else Path("/nonexistent")) / session
         if not rec_dir.exists():
             abort(404)

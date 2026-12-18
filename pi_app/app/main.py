@@ -247,6 +247,7 @@ def run() -> int:
                         config.oak_recording,
                         roi_vertical_offset_pct=getattr(config.obstacle_avoidance, "roi_vertical_offset_pct", 0.0),
                         obstacle_config=config.obstacle_avoidance,
+                        video_fps=config.oak_detection.camera_fps,
                     )
                     # Absent at boot: no 15 s wait for the device; the recorder
                     # takes its queues once the session opens.
@@ -1557,6 +1558,7 @@ def run() -> int:
                         bms_state=_bms_state_for_log,
                         bms_charging=_bms_charging_for_log,
                         recording_state=(oak_recorder.recording_state if oak_recorder is not None else None),
+                        recording_video=(oak_recorder.video_stats() if oak_recorder is not None else None),
                         cmd=cmd,
                         loop_dt_ms=loop_dt_ms,
                         imu_dt_ms=imu_dt_ms,
