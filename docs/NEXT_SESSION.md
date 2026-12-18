@@ -233,3 +233,7 @@ All of them end in a stop, or they last 1 s or less.
 - The 2026-09-20 session model was Fable 5.1. The 2026-09-22 session model was Opus 5.5.
 - Grok on 2026-09-22: review 1 0.60 USD; second opinion 0.03 USD; implementation round 1 2.94 USD (42 turns); review 2 0.90 USD; implementation round 2 1.69 USD (39 turns); review 3 0.89 USD (ran out of turns, no verdict) and 0.22 USD (scoped retry). Total approximately 7.30 USD.
 - A push to `main` needs Kevin's approval in the chat. The auto-mode classifier blocks an unapproved push as a production deploy. That is the correct behaviour.
+
+## Camera stream fault: libusb swap under watch (2026-12-18)
+
+- The robot runs depthai 3.6.1 with libusb 1.0.30 since 2026-12-18 14:45 (`docs/oak_disconnect_root_cause.md` 14 and 15). At each session: count `no request for this response` lines since then and look in `/home/pi/oak_usb_captures/`. No fault by 2026-12-28 = fixed; then remove the capture service (Kevin's go) and offer Kevin the report to Luxonis.

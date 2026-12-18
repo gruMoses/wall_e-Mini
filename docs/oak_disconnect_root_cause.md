@@ -347,7 +347,7 @@ Full text with file and line references: `docs/oak_double_send_source_analysis.m
 
 ### What would fix it
 
-1. Replace the bundled libusb file by a build of upstream 1.0.27 or later (old file kept). Not done; it changes a library on the robot and needs a restart, so it needs Kevin's go. Not verified: that depthai 3.6.1 runs with it. After the swap, about 10 days without a fault would be good evidence (at one fault per 35 h, 10 fault-free days happen by chance in about 1 case in 1000).
+1. Replace the bundled libusb file by a build of upstream 1.0.27 or later (old file kept). **Done on 2026-12-18 14:45 with 1.0.30, Kevin's go (section 15).** About 10 days without a fault would be good evidence (at one fault per 35 h, 10 fault-free days happen by chance in about 1 case in 1000).
 2. Fewer USB transfers lower the rate but do not fix it: batch the IMU reports, drop the RGB preview when nobody watches.
 3. Faster recovery: restart the session on the `F:` line and keep the stall watchdog for the silent kind.
 4. Report it to Luxonis (draft in the analysis file, not posted).
@@ -357,3 +357,41 @@ Full text with file and line references: `docs/oak_double_send_source_analysis.m
 
 - One capture. Nineteen earlier faults have the same log line and the same picture on the host; whether each was a doubled request is not known. The three "silent" faults are open.
 - The capture service stays on the robot to catch a second fault. Removing it stops a service and needs Kevin's go.
+
+## 15. The libusb swap on the robot (2026-12-18 14:45, Kevin's go)
+
+This is a change on the robot outside the repo. A reinstall or an upgrade of depthai (`pip install depthai`) puts libusb 1.0.26 back.
+
+### What was done
+
+- Source: `libusb-1.0.30.tar.bz2` from `github.com/libusb/libusb` releases (656,112 bytes, sha256 `fea36f34f915...c6dbaf`), in `/home/pi/libusb_fix/dl/`.
+- Built on the robot: `./configure --disable-udev --disable-static`, as the bundled file was built (it needs only libc). Result: `/home/pi/libusb_fix/out/lib/libusb-1.0.so.0.6.0`, version 1.0.30.12037.
+- Load test before the swap: a copy of the depthai module with the new file, imported in a separate process with `LD_BIND_NOW=1`. depthai 3.6.1 loaded, and none of the 22 libusb functions it uses was missing.
+- Swap: the new file replaced `~/.local/lib/python3.11/site-packages/depthai.libs/libusb1-82384abc.0.so` by a rename (never write into a mapped library). The old file is kept as `/home/pi/libusb_fix/libusb1-82384abc.0.so.orig-1.0.26` (sha256 starts `56bb36040959cdbd`; the new one starts `861ce4c1ef668072`).
+- `wall-e` restarted at 14:45:41 with the robot disarmed. The scripts are in `/home/pi/libusb_fix/scripts/` and in `docs/data/libusb_fix_20261218/`.
+
+### Result at the restart
+
+- The camera was up 10 s after the restart. No traceback.
+- First 80 s, robot parked: detection latency 0.190 s median (0.183 to 0.196 before), depth and detections 15 fps, IMU sample age 0.054 s, control loop 22 ms median, chip 74 °C.
+- Not checked yet: a drive, a recorded video, a camera restart under the new file.
+
+### How to judge it
+
+- Count the fault lines since the swap: `journalctl -u wall-e --since "2026-12-18 14:45" -a | grep -c "no request for this response"`, and look for new folders in `/home/pi/oak_usb_captures/`. Also count the stall restarts without that line (`stream stalled`), for the silent kind.
+- Before the swap: one fault per 35 h. No fault by 2026-12-28 is good evidence. A fault with the same doubled request means the race is not closed (the wait loop of libusb still reads its flag without a lock) or the cause is another one.
+- The capture service stays on the robot until then.
+
+### Undo
+
+```bash
+# robot disarmed; this restarts wall-e
+install -m 644 /home/pi/libusb_fix/libusb1-82384abc.0.so.orig-1.0.26 /home/pi/.local/lib/python3.11/site-packages/depthai.libs/libusb1-82384abc.0.so.new
+mv -f /home/pi/.local/lib/python3.11/site-packages/depthai.libs/libusb1-82384abc.0.so.new /home/pi/.local/lib/python3.11/site-packages/depthai.libs/libusb1-82384abc.0.so
+sudo systemctl restart wall-e
+```
+
+### Open
+
+- If the fix holds: report it to Luxonis (draft in `docs/oak_double_send_source_analysis.md`, section 6; posting needs Kevin's word).
+- A line in the journal at start with the libusb version that depthai loaded, so a silent return to 1.0.26 after a depthai reinstall is seen.
