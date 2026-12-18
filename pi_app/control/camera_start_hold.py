@@ -21,7 +21,8 @@ neutral on a tick that started after ``end()`` (``note_sent``). That tick
 pins the slew at its own time, so the next tick ramps from neutral with a
 normal time step. The pending release ends by itself ``release_max_s``
 after ``end()`` too, so a control loop that never reports a neutral send
-cannot keep the robot stopped. The controller's slew limiter also bounds
+cannot keep the robot stopped. An ``end()`` after ``max_hold_s`` starts no
+release (the robot may be driving again); it only clears the hold. The controller's slew limiter also bounds
 the time step of any acceleration (``SLEW_ACCEL_MAX_DT_S``).
 
 The hold only ever commands neutral, in every mode. Without ``end()`` it ends
@@ -70,13 +71,26 @@ class CameraStartHold:
 
     def end(self) -> None:
         """Camera thread: the start has returned (or failed). The control
-        loop gives control back on its next neutral tick (``note_sent``).
-        Also after a ``begin()`` that timed out, or after ``max_hold_s``:
-        the loop may have been frozen either way. No-op without a hold."""
+        loop gives control back on its next neutral tick (``note_sent``),
+        also after a ``begin()`` that timed out: the loop may have been
+        frozen. No-op without a hold, or when a release is already pending.
+        A hold that already ran out (``max_hold_s``) is only cleared: the
+        robot may be driving again, and a stop now is not needed (the slew
+        limiter bounds the first tick after a freeze)."""
         with self._lock:
-            if self._since is None:
+            if self._since is None or self._ended_at is not None:
                 return
-            self._ended_at = self._now()
+            now = self._now()
+            if (now - self._since) >= self._max_hold_s:
+                self._clear()
+                return
+            self._ended_at = now
+
+    def _clear(self) -> None:
+        """Lock held: no hold, no pending release."""
+        self._since = None
+        self._ended_at = None
+        self._neutral_since = None
 
     def active(self, now_s: float) -> bool:
         """Control loop: command neutral on this tick. Read-only: any number
@@ -98,16 +112,18 @@ class CameraStartHold:
 
         After ``end()``: release once neutral was sent on a tick that
         started after ``end()``. A tick that started before it (the one the
-        freeze interrupted) does not count.
+        freeze interrupted) does not count. A release past
+        ``release_max_s`` (``active()`` is False already) is cleared on any
+        call, so nothing is left behind.
         """
         with self._lock:
             if self._since is None:
                 return
             if self._ended_at is not None:
-                if neutral and now_s > self._ended_at:
-                    self._since = None
-                    self._ended_at = None
-                    self._neutral_since = None
+                if (now_s - self._ended_at) >= self._release_max_s:
+                    self._clear()
+                elif neutral and now_s > self._ended_at:
+                    self._clear()
                 return
             if not neutral:
                 self._neutral_since = None

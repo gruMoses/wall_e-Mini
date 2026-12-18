@@ -251,6 +251,75 @@ def test_end_without_begin_does_nothing():
     assert not h.active(50.0)
 
 
+def test_end_after_max_hold_does_not_hold_again():
+    h, clock = _hold(max_hold_s=4.0)
+    assert h.begin(0.0) is False              # begin at 50.0
+    assert not h.active(54.0)                 # ran out; the robot drives again
+    h.note_sent(55.0, False, 0.5)
+    clock["t"] = 56.0
+    h.end()                                   # late end(): no pending release
+    assert not h.active(56.0) and not h.active(56.03) and not h.active(56.3)
+    assert h._since is None and h._ended_at is None
+
+
+def test_a_second_end_after_a_missed_release_does_not_rearm():
+    h, clock = _ended_hold(release_max_s=0.5) # end() at 51.0, no neutral tick
+    assert not h.active(51.6)
+    clock["t"] = 51.7
+    h.end()                                   # before note_sent cleared it
+    assert not h.active(51.7) and not h.active(51.75)
+    h.note_sent(51.8, False, 0.5)             # any call clears a timed-out release
+    assert h._since is None and h._ended_at is None
+    clock["t"] = 52.0
+    h.end()
+    assert not h.active(52.0) and not h.active(52.03)
+
+
+def test_a_timed_out_release_leaves_no_state():
+    h, clock = _ended_hold(release_max_s=0.5)
+    h.note_sent(51.6, False, 0.5)             # past the window, not neutral
+    assert h._since is None and h._ended_at is None and h._neutral_since is None
+    clock["t"] = 52.0
+    h.end()                                   # no-op
+    assert not h.active(52.0)
+    clock["t"] = 53.0
+    assert h.begin(0.0) is False              # a later start works normally
+    assert h.active(53.0) and h.active(56.9) and not h.active(57.0)
+    h.note_sent(53.03, True, None)
+    h.note_sent(53.5, True, None)
+    assert h._still.is_set()
+    clock["t"] = 53.6
+    h.end()
+    assert h.active(53.6)
+    h.note_sent(53.63, True, None)
+    assert not h.active(53.63)
+
+
+def test_controller_is_not_stopped_by_an_end_after_max_hold():
+    clock = {"t": 100.0}
+    with patch("pi_app.control.controller.time.monotonic", side_effect=lambda: clock["t"]):
+        c = _armed_controller(clock)
+
+        def tick(sticks):
+            clock["t"] += TICK_S
+            c.set_obstacle_data(5.0, 0.05)
+            cmd, _, tel = c.process(_rc_tracks(clock["t"], *sticks), now_epoch_s=clock["t"])
+            return (cmd.left_byte, cmd.right_byte), tel
+
+        tick((1500, 1500))
+        assert c.camera_start_hold.begin(0.0) is False
+        t_begin = clock["t"]
+        while clock["t"] - t_begin < 4.5:         # past max_hold_s, the stick held
+            out, tel = tick((1900, 1900))
+        assert tel["camera_start_hold"] is False and min(out) > 150
+        c.camera_start_hold.end()                 # the start returns late
+        for _ in range(10):
+            nxt, tel = tick((1900, 1900))
+            assert tel["camera_start_hold"] is False
+            assert min(nxt) >= min(out), (out, nxt)   # never cut to neutral
+            out = nxt
+
+
 def _armed_controller(clock):
     from pi_app.tests.test_pack_guard_controller import PARAMS, GuardMotor, _Relay, _Shutdown
     from pi_app.control.controller import Controller
