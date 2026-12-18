@@ -658,8 +658,9 @@ def test_slot_age_counts_from_the_ble_connection():
     br.on_connected("/dev_A")
     br.on_connected("/dev_B")
     clock[0] = 3.0
-    _link(br, "/dev_A", clock)        # connected at 0: 3 s old, not young
-    _link(br, "/dev_B", clock)
+    # LINK only (no new Connected signal): the connections are from t=0.
+    br.on_write("/dev_A", P.encode_link(secrets.token_bytes(16)))   # 3 s old, not young
+    br.on_write("/dev_B", P.encode_link(secrets.token_bytes(16)))
     clock[0] = 3.1
     _link(br, "/dev_P", clock)
     assert "/dev_P" in br.sessions    # evicted A although its LINK was 0.1 s ago
@@ -1009,3 +1010,50 @@ def test_address_spoof_loop_cannot_keep_the_phone_out():
             phone_in = clock[0]
             br.on_disconnect(path)
     assert phone_in is not None
+
+
+# -- 6. final review: a missed BlueZ disconnect ---------------------------------
+
+@pytest.mark.parametrize("reconnect_signal", [True, False])
+def test_missed_disconnect_does_not_lock_the_phone_out(reconnect_signal):
+    """The phone's connection fails its handshake (or is reaped), BlueZ's
+    disconnect signal is lost, the phone reconnects on the same device path.
+    Its new LINK must start a fresh slot age: before, the old first_seen
+    made it look over 5 s old and the reaper killed it within 0.5 s."""
+    clock = [0.0]
+    br, ups = _fake_bridge(clock)
+    path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    br.on_connected(path)
+    _link(br, path, clock)
+    clock[0] = spp.UNAUTH_MAX_S + 0.1
+    br.reap()                                    # no answer in time: closed
+    assert path not in br.sessions
+    # (the disconnect signal never arrives)
+    clock[0] = 20.0
+    if reconnect_signal:
+        br.on_connected(path)                    # Connected=True: a new connection
+    br.on_write(path, P.encode_link(secrets.token_bytes(16)))
+    assert path in br.sessions
+    sess = br.sessions[path]
+    for _ in range(4):                           # 2 s of reaper ticks
+        clock[0] += 0.5
+        br.reap()
+    assert path in br.sessions and not sess.closed
+    # It authenticates and stays.
+    sess.on_line(json.dumps({"type": "auth_ok", "pid": None, "key": "00" * 32}))
+    clock[0] += 10.0
+    br.reap()
+    assert path in br.sessions
+
+
+def test_connected_signal_on_a_live_session_starts_over():
+    clock = [0.0]
+    br, ups = _fake_bridge(clock)
+    path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    _link(br, path, clock)
+    clock[0] = 1.0
+    br.on_connected(path)                        # a disconnect was missed
+    assert path not in br.sessions and ups[0].closed
+    assert br.first_seen[path] == 1.0 and path not in br.linked
+    _link(br, path, clock)
+    assert path in br.sessions

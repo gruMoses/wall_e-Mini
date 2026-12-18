@@ -2322,8 +2322,12 @@ function blePick(kinds) {
   return kinds.length ? 0 : -1;
 }
 function bleSchedule(s) {
-  /* s: {busy, now, lastRead, period, canRead, canWrite, kinds, deferred, lastOp} */
+  /* s: {busy, now, lastRead, period, canRead, canWrite, kinds, deferred, lastOp,
+     hsPending} */
   if (s.busy) return {op: 'none', idx: -1, deferred: !!s.deferred};
+  /* A handshake write (LINK, AUTH) is the only thing before authentication
+     besides reads, and it takes the next free slot. */
+  if (s.hsPending) return {op: 'hs', idx: -1, deferred: !!s.deferred};
   var due = !!s.canRead && s.now - s.lastRead >= s.period;
   var idx = s.canWrite ? blePick(s.kinds) : -1;
   if (due && idx >= 0 && s.lastOp === 'read') return {op: 'write', idx: idx, deferred: true};
@@ -2335,6 +2339,23 @@ function bleSchedule(s) {
   if (idx >= 0) return {op: 'write', idx: idx, deferred: false};
   return {op: 'none', idx: -1, deferred: false};
 }
+/* The one GATT slot (final review): every GATT operation, the LINK and
+   AUTH writes included, holds it. It belongs to a generation (one BLE
+   connection) and an operation id; a completion frees it only when both
+   match, so an operation of an older connection that resolves late never
+   frees the current one. A timeout or a drop frees it and moves on: the
+   ids keep growing, so the old operation matches nothing afterwards. */
+var BLE_OP_TIMEOUT_MS = 1500;   /* under the 3 s no-status watchdog */
+function bleSlotTake(slot, gen, now) {
+  if (slot.busy) return null;
+  return {busy: true, gen: gen, id: slot.id + 1, since: now};
+}
+function bleSlotDone(slot, gen, id) {
+  if (!slot.busy || slot.gen !== gen || slot.id !== id) return slot;
+  return {busy: false, gen: slot.gen, id: slot.id, since: 0};
+}
+function bleSlotExpired(slot, now) { return slot.busy && now - slot.since > BLE_OP_TIMEOUT_MS; }
+function bleSlotFree(slot) { return {busy: false, gen: slot.gen, id: slot.id, since: 0}; }
 /* PURE:end */
 let leftV = 0, rightV = 0;   // mixed arcade values, sent as tank protocol
 let stickX = 0, stickY = 0;  // raw joystick axes [-1,1]
@@ -3208,7 +3229,7 @@ connect();
   var authed = false, wanted = false, connecting = false;
   var note = '', fails = 0, retryTmr = null, hsTmr = null, authedAt = 0;
   var lastSc = null, lastSent = 0, lastRead = 0;
-  var nWrites = 0, nWriteErr = 0, nBadMac = 0;
+  var nWrites = 0, nWriteErr = 0, nBadMac = 0, nOpTimeout = 0;
   /* Only the CONNECT / DISCONNECT button changes this saved choice. */
   try { wanted = localStorage.getItem('walle-ble-wanted') === '1'; } catch (_) {}
   function save() { try { localStorage.setItem('walle-ble-wanted', wanted ? '1' : '0'); } catch (_) {} }
@@ -3217,38 +3238,66 @@ connect();
      frame of each kind (btQueuePush), or a mailbox read when one is due.
      bleSchedule decides; a read runs at least every READ_UP_MS whatever the
      queue holds (fourth review). */
-  var queue = [], busy = false, deferred = false, lastOp = '';
+  var queue = [], deferred = false, lastOp = '';
+  var slot = {busy: false, gen: 0, id: 0, since: 0};
+  var hsJob = null;   /* {g, fn}: a LINK or AUTH write waiting for the slot */
+  /* Run one GATT operation in the slot. fn returns a promise that handles
+     its own result; only the completion of THIS operation (same generation,
+     same id) frees the slot. Only pump() calls this. */
+  function runOp(fn) {
+    var g = gen, t = bleSlotTake(slot, g, performance.now());
+    if (!t) return;
+    slot = t;
+    var id = t.id, p;
+    try { p = Promise.resolve(fn()); } catch (e) { p = Promise.reject(e); }
+    function done() {
+      var was = slot;
+      slot = bleSlotDone(slot, g, id);
+      if (slot !== was && g === gen) setTimeout(pump, 0);
+    }
+    p.then(done, done);
+  }
   function pump() {
-    if (busy || !rx || !tx) return;
     var g = gen, now = performance.now();
-    var d = bleSchedule({busy: busy, now: now, lastRead: lastRead,
+    if (bleSlotExpired(slot, now)) { slot = bleSlotFree(slot); nOpTimeout++; }
+    if (slot.busy || !rx || !tx) return;
+    if (hsJob && hsJob.g !== g) hsJob = null;
+    var d = bleSchedule({busy: slot.busy, now: now, lastRead: lastRead,
                          period: authed ? READ_UP_MS : READ_HS_MS,
                          canRead: hs.phase !== 'off', canWrite: authed,
                          kinds: queue.map(function (q) { return q.kind; }),
-                         deferred: deferred, lastOp: lastOp});
+                         deferred: deferred, lastOp: lastOp, hsPending: !!hsJob});
     deferred = d.deferred;
+    if (d.op === 'hs') {
+      var job = hsJob;
+      hsJob = null;
+      runOp(job.fn);
+      return;
+    }
     if (d.op !== 'none') lastOp = d.op;
     if (d.op === 'write') {
       var it = queue.splice(d.idx, 1)[0];
-      busy = true;
-      bleMac6(key, 'F', it.body).then(function (mac) {
-        if (g !== gen || !rx) throw new Error('gone');
-        var data = new Uint8Array(it.body.concat(mac));
-        return rx.writeValueWithoutResponse ? rx.writeValueWithoutResponse(data) : rx.writeValue(data);
-      }).then(function () { nWrites++; if (((it.seq - lastSent) & 0xffff) < 0x8000) lastSent = it.seq; },
-              function () { nWriteErr++; })
-        .then(function () { busy = false; if (g === gen) setTimeout(pump, 0); });
+      runOp(function () {
+        return bleMac6(key, 'F', it.body).then(function (mac) {
+          if (g !== gen || !rx) throw new Error('gone');
+          var data = new Uint8Array(it.body.concat(mac));
+          return rx.writeValueWithoutResponse ? rx.writeValueWithoutResponse(data) : rx.writeValue(data);
+        }).then(function () { nWrites++; if (((it.seq - lastSent) & 0xffff) < 0x8000) lastSent = it.seq; },
+                function () { if (g === gen) nWriteErr++; });
+      });
       return;
     }
     if (d.op === 'read') {
-      busy = true; lastRead = now;
-      tx.readValue().then(function (v) {
-        if (g !== gen) return;
-        /* The hold of a BLE counter counts from here: the relay stamped it
-           when it served this read, so read-to-here is the downlink. */
-        var at = performance.now();
-        onRead(Array.prototype.slice.call(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)), g, at);
-      }, function () {}).then(function () { busy = false; if (g === gen) setTimeout(pump, 0); });
+      lastRead = now;
+      runOp(function () {   /* runs at once: tx is this connection's */
+        return tx.readValue().then(function (v) {
+          if (g !== gen) return;
+          /* The hold of a BLE counter counts from here: the relay stamped it
+             when it served this read, so read-to-here is the downlink. */
+          var at = performance.now();
+          onRead(Array.prototype.slice.call(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)), g, at);
+        }, function () {});
+      });
     }
   }
   setInterval(pump, 50);
@@ -3277,7 +3326,8 @@ connect();
     btn.disabled = false;
     btn.textContent = wanted ? 'DISCONNECT BLE' : 'CONNECT BLE';
     btn.className = 'mbtn wide ' + (wanted ? 'stop' : 'go');
-    var counts = ' ' + nWrites + ' frames sent, ' + nWriteErr + ' write errors, ' + nBadMac + ' bad status MACs.';
+    var counts = ' ' + nWrites + ' frames sent, ' + nWriteErr + ' write errors, ' + nOpTimeout +
+      ' timed-out operations, ' + nBadMac + ' bad status MACs.';
     if (authed && linkUp('ble')) { badge('UP', 'ok'); $('m-ble-line').textContent = 'BLE carries the drive.' + counts; return; }
     if (authed) { badge('STALLED', 'warn'); $('m-ble-line').textContent = 'Connected, no fresh status for over 1 s.' + counts; return; }
     var t = {off: 'OFF', link: 'HANDSHAKE', auth: 'HANDSHAKE'}[hs.phase] || 'NOT CONNECTED';
@@ -3317,8 +3367,14 @@ connect();
       bleKeys(TOKEN, m.nonce, bleHex(np), PID).then(function (k) {
         if (g !== gen) return;
         pending = k.key;
-        return writeSeq(bleAuthParts(PID, k.authHex), g);
-      }).catch(function (e) { if (g === gen) drop('Handshake write failed: ' + ((e && e.message) || e)); });
+        /* The AUTH parts hold the GATT slot (never beside a read). */
+        hsJob = {g: g, fn: function () {
+          return writeSeq(bleAuthParts(PID, k.authHex), g).catch(function (e) {
+            if (g === gen) drop('Handshake write failed: ' + ((e && e.message) || e));
+          });
+        }};
+        pump();
+      }).catch(function (e) { if (g === gen) drop('Handshake failed: ' + ((e && e.message) || e)); });
     } else if (r.act === 'check_auth_ok') {
       if (!pending) return;
       var k = pending;
@@ -3356,11 +3412,19 @@ connect();
         np = Array.prototype.slice.call(crypto.getRandomValues(new Uint8Array(16)));
         pending = null; key = null;
         hs = {phase: 'link', answered: false};
-        return rx.writeValueWithResponse(new Uint8Array(bleLinkFrame(np)));
-      })
-      .then(function () {
-        connecting = false; lastRead = 0; render(); pump();
+        /* The LINK write holds the GATT slot: no read can overlap it. */
+        var link = new Uint8Array(bleLinkFrame(np));
+        hsJob = {g: g, fn: function () {
+          return rx.writeValueWithResponse(link).then(function () {
+            if (g !== gen) return;
+            connecting = false; lastRead = 0; render();
+          }, function (e) {
+            if (g === gen) { connecting = false; drop('Connect failed: ' + ((e && e.message) || e)); }
+          });
+        }};
+        /* From the queued LINK on: a LINK that never completes drops too. */
         hsTmr = setTimeout(function () { hsTmr = null; if (g === gen && !authed) drop('No handshake answer.'); }, 4000);
+        pump();
       })
       .catch(function (e) { if (g === gen) { connecting = false; drop('Connect failed: ' + ((e && e.message) || e)); } });
   }
@@ -3369,7 +3433,10 @@ connect();
   function drop(why, already) {
     var was = authed;
     gen++;
-    authed = false; connecting = false; rx = null; tx = null; queue = []; busy = false;
+    authed = false; connecting = false; rx = null; tx = null; queue = [];
+    /* A new connection starts with a free slot and its own read timer; an
+       operation of this one that resolves later frees nothing (bleSlotDone). */
+    slot = bleSlotFree(slot); hsJob = null; lastRead = 0;
     deferred = false; lastOp = ''; bleSc = null; bleScAt = 0;
     key = null; pending = null; hs = {phase: 'off', answered: false}; statusAt.ble = 0;
     if (hsTmr) { clearTimeout(hsTmr); hsTmr = null; }

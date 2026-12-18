@@ -236,6 +236,88 @@ def test_ble_schedule_estop_is_acknowledged_under_a_full_queue(w_ms, r_ms):
 def test_ble_scheduler_is_wired_into_the_page():
     from pi_app.web.teleop import _DRIVE_HTML as H
     blk = H.split("/* BLE link (2026-12-17")[1].split("</script>")[0]
-    assert "var d = bleSchedule({busy: busy, now: now, lastRead: lastRead," in blk
+    assert "var d = bleSchedule({busy: slot.busy, now: now, lastRead: lastRead," in blk
     assert "queue.length < 2" not in blk          # the old starvation rule is gone
     assert "var READ_UP_MS = 200, READ_HS_MS = 100;" in blk
+
+
+# -- final review: the one GATT slot across connections --------------------------
+
+def test_ble_slot_late_completion_of_an_old_connection_frees_nothing():
+    r = run_js("""
+      var s = {busy: false, gen: 0, id: 0, since: 0};
+      s = bleSlotTake(s, 1, 0);  var old = s.id;      /* gen 1: an op hangs */
+      s = bleSlotFree(s);                              /* drop(): new connection */
+      s = bleSlotTake(s, 2, 10); var cur = s.id;      /* gen 2: the LINK write */
+      var a = bleSlotDone(s, 1, old).busy;             /* gen 1's op resolves now */
+      var twice = bleSlotTake(s, 2, 11);               /* no second op meanwhile */
+      var b = bleSlotDone(s, 2, cur).busy;             /* its own completion frees */
+      return [a, twice, b];""")
+    assert r == [True, None, False]
+
+
+def test_ble_slot_timeout_frees_and_the_late_completion_is_ignored():
+    r = run_js("""
+      var s = bleSlotTake({busy: false, gen: 0, id: 0, since: 0}, 3, 1000);
+      var hung = s.id;
+      var e1 = bleSlotExpired(s, 1000 + BLE_OP_TIMEOUT_MS - 1);
+      var e2 = bleSlotExpired(s, 1000 + BLE_OP_TIMEOUT_MS + 1);
+      s = bleSlotFree(s);
+      s = bleSlotTake(s, 3, 3000);
+      var still = bleSlotDone(s, 3, hung).busy;        /* the hung op resolves late */
+      return [e1, e2, still, BLE_OP_TIMEOUT_MS < 3000];""")
+    assert r == [False, True, True, True]
+
+
+def test_ble_first_read_after_reconnect_never_overlaps_the_link_write():
+    """Page loop over the slot: connection 1 has a read in flight that hangs
+    for 1 s; the page drops and reconnects (gen 2, read timer reset, LINK
+    queued). The hung read resolves during gen 2. No read of gen 2 may start
+    before the LINK write ended, and two operations never overlap."""
+    r = run_js("""
+      var slot = {busy: false, gen: 0, id: 0, since: 0}, gen = 1, lastRead = 0;
+      var hsJob = null, inflight = [], log = [], hsPhase = 'auth';
+      function start(kind, dur, t) {
+        var g = gen, tk = bleSlotTake(slot, g, t);
+        if (!tk) return;
+        slot = tk; inflight.push({g: g, id: tk.id, end: t + dur, kind: kind, start: t});
+      }
+      for (var t = 0; t < 3000; t++) {
+        inflight = inflight.filter(function (op) {
+          if (t < op.end) return true;
+          slot = bleSlotDone(slot, op.g, op.id);
+          log.push({g: op.g, kind: op.kind, start: op.start, end: op.end});
+          return false;
+        });
+        if (t === 100) start('read', 1000, t);          /* gen 1's read hangs */
+        if (t === 300) {                                 /* drop() and reconnect */
+          gen = 2; slot = bleSlotFree(slot); lastRead = 0; hsPhase = 'link';
+          hsJob = {g: 2, dur: 80};
+        }
+        if (bleSlotExpired(slot, t)) slot = bleSlotFree(slot);
+        if (gen === 1 && t < 300) continue;              /* gen 1: idle around the hung read */
+        var d = bleSchedule({busy: slot.busy, now: t, lastRead: lastRead,
+                             period: 100, canRead: hsPhase !== 'off', canWrite: false,
+                             kinds: [], deferred: false, lastOp: '', hsPending: !!hsJob});
+        if (d.op === 'hs') { start('link', hsJob.dur, t); hsJob = null; }
+        else if (d.op === 'read') { lastRead = t; start('read', 60, t); }
+      }
+      var g2 = log.filter(function (o) { return o.g === 2; });
+      var overlap = false;
+      for (var i = 1; i < g2.length; i++) if (g2[i].start < g2[i - 1].end) overlap = true;
+      return {first: g2[0], firstRead: g2.filter(function (o) { return o.kind === 'read'; })[0],
+              overlap: overlap, n: g2.length};""")
+    assert r["first"]["kind"] == "link" and r["first"]["start"] == 300
+    assert r["firstRead"]["start"] >= r["first"]["end"]
+    assert not r["overlap"] and r["n"] > 10
+
+
+def test_ble_every_gatt_operation_goes_through_the_slot():
+    from pi_app.web.teleop import _DRIVE_HTML as H
+    blk = H.split("/* BLE link (2026-12-17")[1].split("</script>")[0]
+    assert "busy = " not in blk
+    assert "slot = bleSlotFree(slot); hsJob = null; lastRead = 0;" in blk   # drop()
+    # The LINK write and the AUTH writes are slot jobs, started only by pump.
+    assert "hsJob = {g: g, fn: function () {\n          return rx.writeValueWithResponse(link)" in blk
+    assert "return writeSeq(bleAuthParts(PID, k.authHex), g)" in blk
+    assert blk.count("runOp(") == 4   # definition + hs job + write + read

@@ -431,6 +431,20 @@ class BleBridge:
     # -- BlueZ events -------------------------------------------------------
 
     def on_connected(self, key: str) -> None:
+        """BlueZ: Connected went True, so this is a NEW connection on this
+        device path. Its age and per-connection state start now, even if the
+        disconnect of the previous one was never seen (final review: a stale
+        ``first_seen`` let the reaper kill the phone's new LINK at once)."""
+        self.close(key, "a new connection on this device")
+        with self._lock:
+            self._new_connection(key, self._now())
+
+    def _new_connection(self, key: str, now: float) -> None:
+        self.first_seen[key] = now
+        self.linked.pop(key, None)
+        self.last_words.pop(key, None)
+
+    def _seen(self, key: str) -> None:
         with self._lock:
             self.first_seen.setdefault(key, self._now())
 
@@ -452,7 +466,7 @@ class BleBridge:
         data = bytes(data)
         if not data:
             return
-        self.on_connected(key)
+        self._seen(key)
         if data[0] == P.K_LINK:
             self._link(key, data)
             return
@@ -485,6 +499,10 @@ class BleBridge:
                     if sess is not None:
                         sess.close("second LINK")
                     return
+                # The mute ran out with no session: BlueZ's disconnect was
+                # probably missed and this is a new connection. Its age
+                # starts now, not at the old connection's start.
+                self._new_connection(key, now)
             ok, evict = self.table.admit(key, now, opened=self.first_seen.get(key, now))
             self.linked[key] = now
         for k in evict:
