@@ -67,8 +67,9 @@ def write_control_override(left_byte: int, right_byte: int, *,
     if not control_output_enabled():
         return False
     try:
-        with open(path, "w") as sf:
-            json.dump({
+        # Atomic replace (phone_override.atomic_write_json): the main loop
+        # must never read a half-written file.
+        _phone_override.atomic_write_json(path, {
                 "left_byte": int(left_byte),
                 "right_byte": int(right_byte),
                 # main.py judges freshness on the monotonic stamp and the
@@ -77,7 +78,7 @@ def write_control_override(left_byte: int, right_byte: int, *,
                 "last_update_mono_s": now_mono(),
                 "boot_id": _phone_override.BOOT_ID,
                 "last_update_epoch_s": now(),
-            }, sf)
+            })
         return True
     except Exception as e:
         print(f"Error writing shared file: {e}", flush=True)
@@ -105,6 +106,85 @@ def ints_to_bytes(left_i: int, right_i: int):
     return map_one(left_i), map_one(right_i)
 
 
+# Relay of the Drive page's Bluetooth link (2026-12-17,
+# docs/phone_bluetooth_link_design.md). A connection whose first line is
+# JSON (``{...}``) is the Drive page over Web Serial. This server does not
+# parse or judge it: it forwards the bytes both ways to the wall-e process
+# (``pi_app/web/phone_link.py``), which runs the token handshake and feeds
+# the one drive session. Nothing from this path touches the command file.
+# Set WALL_E_SPP_RELAY_ENABLED=0 to turn the relay off.
+SPP_RELAY_ENV_VAR = "WALL_E_SPP_RELAY_ENABLED"
+PHONE_LINK_ADDR = "\0wall_e_phone_link"   # phone_link.BT_LINK_ADDR
+MAX_CLIENTS = 2
+
+
+def relay_enabled() -> bool:
+    return os.environ.get(SPP_RELAY_ENV_VAR, "1").strip().lower() in _TRUTHY
+
+
+def is_relay_line(line: str) -> bool:
+    return line.lstrip().startswith("{")
+
+
+def relay_open_line(client_info) -> bytes:
+    addr = client_info[0] if isinstance(client_info, (tuple, list)) and client_info else client_info
+    return (json.dumps({"ev": "open", "addr": str(addr)}) + "\n").encode("utf-8")
+
+
+def relay_client(client_sock, client_info, first_bytes: bytes,
+                 addr: str = PHONE_LINK_ADDR) -> None:
+    """Pump bytes between the RFCOMM client and the wall-e process until either closes."""
+    import socket
+    import threading
+    up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        up.connect(addr)
+    except OSError as e:
+        print(f"Relay: wall-e not listening ({e}); closing {client_info}", flush=True)
+        up.close()
+        return
+    print(f"Relay: {client_info} -> wall-e phone link", flush=True)
+    done = threading.Event()
+
+    def down_pump():
+        try:
+            while not done.is_set():
+                data = up.recv(4096)
+                if not data:
+                    break
+                client_sock.send(data)
+        except Exception:
+            pass
+        finally:
+            done.set()
+            for sk in (client_sock, up):
+                try:
+                    sk.shutdown(2)
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=down_pump, name="SppRelayDown", daemon=True)
+    t.start()
+    try:
+        up.sendall(relay_open_line(client_info) + first_bytes)
+        while not done.is_set():
+            data = client_sock.recv(1024)
+            if not data:
+                break
+            up.sendall(data)
+    except Exception:
+        pass
+    finally:
+        done.set()
+        try:
+            up.shutdown(2)
+        except Exception:
+            pass
+        t.join(timeout=2.0)
+        up.close()
+        print(f"Relay: {client_info} closed", flush=True)
+
+
 def run_server() -> int:
     try:
         import bluetooth  # pybluez
@@ -121,7 +201,7 @@ def run_server() -> int:
 
     server_sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM)
     server_sock.bind(("", bluetooth.PORT_ANY))
-    server_sock.listen(1)
+    server_sock.listen(MAX_CLIENTS)
     port = server_sock.getsockname()[1]
     bluetooth.advertise_service(
         server_sock,
@@ -132,10 +212,6 @@ def run_server() -> int:
     )
     print(f"SPP server listening on RFCOMM channel {port} (UUID {SPP_UUID})")
 
-    # No secret/nonce needed in unauthenticated mode
-    expected_nonce = "demo_nonce"
-    log_path = "/home/pi/bt_traffic.log"
-
     should_run = True
 
     def on_sigint(_s, _f):
@@ -144,11 +220,52 @@ def run_server() -> int:
 
     signal.signal(signal.SIGINT, on_sigint)
 
+    import threading
+    active = threading.BoundedSemaphore(MAX_CLIENTS)
+    print(f"Phone link relay {'ENABLED' if relay_enabled() else 'DISABLED'} "
+          f"({SPP_RELAY_ENV_VAR})", flush=True)
+
+    def serve(client_sock, client_info):
+        try:
+            _serve_client(client_sock, client_info)
+        finally:
+            active.release()
+
     while should_run:
         try:
             client_sock, client_info = server_sock.accept()
         except Exception:
             continue
+        # One phone, plus one spare so a stray connection cannot lock it out
+        # (the wall-e side closes an unauthenticated link after 3 s).
+        if not active.acquire(blocking=False):
+            print(f"Busy: refusing {client_info}", flush=True)
+            try:
+                client_sock.close()
+            except Exception:
+                pass
+            continue
+        threading.Thread(target=serve, args=(client_sock, client_info),
+                         name="SppClient", daemon=True).start()
+
+    try:
+        server_sock.close()
+    except Exception:
+        pass
+    return 0
+
+
+def _serve_client(client_sock, client_info) -> None:
+    expected_nonce = "demo_nonce"
+    log_path = "/home/pi/bt_traffic.log"
+    should_run = True
+    # A silent client is dropped after 30 s, so a stray connection cannot
+    # hold a slot for ever. The Drive page sends at least 10 lines a second.
+    try:
+        client_sock.settimeout(30.0)
+    except Exception:
+        pass
+    if True:
         print(f"Client connected: {client_info}")
         try:
             with open(log_path, "a", buffering=1) as lf:
@@ -168,6 +285,10 @@ def run_server() -> int:
                 buf += data.decode("utf-8", errors="ignore")
                 while "\n" in buf:
                     line, buf = buf.split("\n", 1)
+                    if is_relay_line(line) and relay_enabled():
+                        relay_client(client_sock, client_info,
+                                     (line + "\n" + buf).encode("utf-8"))
+                        return
                     line = line.strip()
                     if not line:
                         continue
@@ -266,12 +387,6 @@ def run_server() -> int:
             except Exception:
                 pass
             print("Client disconnected")
-
-    try:
-        server_sock.close()
-    except Exception:
-        pass
-    return 0
 
 
 if __name__ == "__main__":

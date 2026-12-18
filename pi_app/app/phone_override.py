@@ -23,7 +23,10 @@ stale.
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import threading
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
@@ -46,6 +49,32 @@ def read_boot_id(path: str = _BOOT_ID_PATH) -> Optional[str]:
 BOOT_ID: Optional[str] = read_boot_id()
 
 _USE_MODULE_BOOT_ID = object()
+
+
+def atomic_write_json(path: str, obj: Any) -> None:
+    """Replace ``path`` with ``obj`` as JSON in one step.
+
+    The writers used to rewrite the command file in place (open with
+    truncate, then write). The main loop could read it between the two and
+    see an empty file: the JSON failed to parse, the phone command dropped
+    out for one tick and the source flipped from BT to RC (seen on the
+    motors 2026-12-17 16:43:21, a dip of 7-8 bytes). Writing a temporary
+    file in the same folder and renaming it over the old one is atomic on
+    Linux: a reader opens either the old file or the new one, never a part.
+    """
+    target = Path(path)
+    tmp = target.with_name("%s.%d.%d.tmp" % (target.name, os.getpid(),
+                                             threading.get_ident()))
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def override_age_s(data: Any, now_mono_s: float) -> Optional[float]:
