@@ -57,8 +57,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 LINK_WIFI = "wifi"
-LINK_BT = "bt"
-LINKS = (LINK_WIFI, LINK_BT)
+LINK_BT = "bt"     # classic Bluetooth serial (SPP / RFCOMM), via wall-e-spp
+LINK_BLE = "ble"   # Bluetooth Low Energy GATT, via wall-e-ble (2026-12-17)
+LINKS = (LINK_WIFI, LINK_BT, LINK_BLE)
+RELAY_LINKS = (LINK_BT, LINK_BLE)
 
 # A link counts as up in the status while it delivered something this recently.
 LINK_UP_S = 1.0
@@ -121,8 +123,10 @@ BT_IDLE_CLOSE_S = 10.0
 # reconnects) rather than run half a link: the E-STOP repeat needs a status
 # back to stop.
 BT_STATUS_FAIL_CLOSE_S = 2.0
-# Relay connections served at once (one phone, a page reload, one spare).
+# Relay connections served at once per relay (one phone, a page reload, one
+# spare); the listener serves two relays (SPP and BLE), so twice that.
 BT_MAX_CONNS = 3
+BT_LISTENER_MAX_CONNS = BT_MAX_CONNS * len(RELAY_LINKS)
 BT_HMAC_LABEL = "walle-bt-v1"
 # Linux abstract Unix socket (no file, no permissions to manage). Only root
 # (the SPP relay) and this process's own user may connect (SO_PEERCRED).
@@ -579,7 +583,11 @@ class BtLinkConnection:
 
     def __init__(self, hub: PhoneLinkHub, token: str, conn_id: str, *,
                  peer_addr: str = "?", now_fn: Callable[[], float] = time.monotonic,
-                 nonce_fn: Callable[[], str] = lambda: secrets.token_hex(16)) -> None:
+                 nonce_fn: Callable[[], str] = lambda: secrets.token_hex(16),
+                 link: str = LINK_BT) -> None:
+        if link not in RELAY_LINKS:
+            raise ValueError("bad relay link")
+        self.link = link
         self._hub = hub
         self._token = token or ""
         self.conn_id = conn_id
@@ -596,8 +604,8 @@ class BtLinkConnection:
 
     def start(self) -> List[str]:
         if not self._token:
-            logger.warning("phone bt link refused from %s: the drive token is off",
-                           self.peer_addr)
+            logger.warning("phone %s link refused from %s: the drive token is off",
+                           self.link, self.peer_addr)
             self.closed = True
             return [json.dumps({"type": "error", "error": "bt_needs_token"})]
         return [json.dumps({"type": "hello", "nonce": self._nonce, "v": 1})]
@@ -606,8 +614,8 @@ class BtLinkConnection:
         if self.authed or self.closed:
             return False
         if self._now() - self._started > BT_AUTH_TIMEOUT_S:
-            logger.warning("phone bt link from %s: no valid auth in %.0f s, closed",
-                           self.peer_addr, BT_AUTH_TIMEOUT_S)
+            logger.warning("phone %s link from %s: no valid auth in %.0f s, closed",
+                           self.link, self.peer_addr, BT_AUTH_TIMEOUT_S)
             self.closed = True
             return True
         return False
@@ -639,15 +647,16 @@ class BtLinkConnection:
                     and hmac.compare_digest(
                         mac.lower(), bt_auth_mac(self._token, self._nonce, pid))):
                 self.pid = pid
-                self._hub.open_link(pid, LINK_BT, self.conn_id,
+                self._hub.open_link(pid, self.link, self.conn_id,
                                     detail="from " + self.peer_addr)
                 return [json.dumps({"type": "auth_ok", "pid": pid})]
-            logger.warning("phone bt link from %s: bad auth, closed", self.peer_addr)
+            logger.warning("phone %s link from %s: bad auth, closed",
+                           self.link, self.peer_addr)
             self.closed = True
             return [json.dumps({"type": "error", "error": "unauthorized"})]
         if msg.get("pid") != self.pid and mtype != "estop":
             return []   # one connection carries one phone; a stop is never refused
-        self._hub.handle(self.pid, LINK_BT, msg)
+        self._hub.handle(self.pid, self.link, msg)
         return []
 
     def close(self) -> None:
@@ -737,7 +746,8 @@ class BtLinkListener:
         self._thread = threading.Thread(target=self._accept_loop,
                                         name="PhoneBtLink", daemon=True)
         self._thread.start()
-        logger.info("phone bt link listener started (relay from wall-e-spp)")
+        logger.info("phone bt link listener started (relays from wall-e-spp "
+                    "and wall-e-ble)")
         return True
 
     def stop(self) -> None:
@@ -768,14 +778,14 @@ class BtLinkListener:
                 conn.close()
                 continue
             with self._active_lock:
-                if self._active >= BT_MAX_CONNS:
+                if self._active >= BT_LISTENER_MAX_CONNS:
                     logger.warning("phone bt link: %d relay connections open, "
                                    "refusing another", self._active)
                     conn.close()
                     continue
                 self._active += 1
             self._n += 1
-            threading.Thread(target=self._serve_counted, args=(conn, "bt%d" % self._n),
+            threading.Thread(target=self._serve_counted, args=(conn, "relay%d" % self._n),
                              name="PhoneBtConn", daemon=True).start()
 
     def _serve_counted(self, conn: socket.socket, conn_id: str) -> None:
@@ -804,8 +814,10 @@ class BtLinkListener:
         try:
             conn.settimeout(0.25)
             buf = b""
-            # First line from the relay names the peer.
+            # First line from the relay names the peer and, since the BLE
+            # relay (2026-12-17), the link: "bt" (SPP, the default) or "ble".
             peer = "?"
+            link_name = LINK_BT
             t0 = time.monotonic()
             while b"\n" not in buf and time.monotonic() - t0 < 2.0:
                 try:
@@ -820,9 +832,12 @@ class BtLinkListener:
                 ev = json.loads(first.decode("utf-8", "replace"))
                 if isinstance(ev, dict) and ev.get("ev") == "open":
                     peer = str(ev.get("addr", "?"))[:32]
+                    if ev.get("link") in RELAY_LINKS:
+                        link_name = ev["link"]
             except ValueError:
                 pass
-            link = BtLinkConnection(self._hub, self._token, conn_id, peer_addr=peer)
+            link = BtLinkConnection(self._hub, self._token, conn_id, peer_addr=peer,
+                                    link=link_name)
             if not send_lines(link.start()) or link.closed:
                 return
 
@@ -850,8 +865,8 @@ class BtLinkListener:
                 if link.expired():
                     break
                 if link.authed and time.monotonic() - last_rx > BT_IDLE_CLOSE_S:
-                    logger.warning("phone bt link from %s: nothing for %.0f s, closed",
-                                   peer, BT_IDLE_CLOSE_S)
+                    logger.warning("phone %s link from %s: nothing for %.0f s, closed",
+                                   link.link, peer, BT_IDLE_CLOSE_S)
                     break
                 while b"\n" in buf:
                     line, _, buf = buf.partition(b"\n")

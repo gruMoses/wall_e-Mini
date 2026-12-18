@@ -844,7 +844,7 @@ def test_review_listener_caps_connections_and_closes_an_idle_link(monkeypatch):
     assert lst.start()
     socks = []
     try:
-        for _ in range(pl.BT_MAX_CONNS):
+        for _ in range(pl.BT_LISTENER_MAX_CONNS):
             c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             c.connect(addr)
             c.settimeout(2.0)
