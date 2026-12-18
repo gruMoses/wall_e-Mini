@@ -246,6 +246,26 @@ class TestFollowedPerson(unittest.TestCase):
         kind, _, _ = self._c(CorridorQuality(True, 2.0, 1000, 0.0, masked_px=30000, corridor_px=0))
         self.assertEqual(kind, BLIND)
 
+    def test_inconsistent_counts_fail_closed(self):
+        # Review (Grok, f4827c5): corridor 10,000, support 400 (4 %, rejected),
+        # masked 9,700: rest 300 < support. A clamp would read 100 %; it is
+        # broken data and must be blind.
+        q = CorridorQuality(rejected=True, valid_pct=4.0, support_px=400, age_s=0.0,
+                            masked_px=9700, corridor_px=10000)
+        self.assertEqual(self._c(q), (BLIND, False, None))
+        _, st = _feed(_floor(), 0.0, [q] * 10)
+        self.assertTrue(st[-1].engaged)
+        # Also for an accepted poll, and for masked > corridor or a negative count.
+        for bad in (CorridorQuality(False, 40.0, 4000, 0.0, masked_px=9700, corridor_px=10000),
+                    CorridorQuality(False, 40.0, 4000, 0.0, masked_px=12000, corridor_px=10000),
+                    CorridorQuality(True, 4.0, 400, 0.0, masked_px=12000, corridor_px=10000),
+                    CorridorQuality(False, 40.0, 4000, 0.0, masked_px=-1, corridor_px=10000),
+                    CorridorQuality(False, 40.0, -5, 0.0, masked_px=100, corridor_px=10000)):
+            self.assertEqual(self._c(bad)[0], BLIND, bad)
+        # Boundary: support == rest is consistent (100 % of the rest valid).
+        self.assertEqual(self._c(CorridorQuality(True, 3.0, 300, 0.0, masked_px=9700,
+                                                 corridor_px=10000))[:2], (MEASURED, True))
+
     def test_thin_rest_is_occupied_but_does_not_release(self):
         kind, occ, eff = self._c(person_q(2000, 43000, 20000))   # 8.7 % of the rest
         self.assertEqual(kind, THIN)
@@ -872,10 +892,32 @@ class TestReaderPublishesQuality(unittest.TestCase):
             CorridorQuality(rej, pct, sup, age, masked, cpx), 0.5, 8.0, 10.0)
         self.assertAlmostEqual(eff, 100.0 * sup / (cpx - masked), places=6)
         self.assertGreater(eff, pct)
+        self.assertLessEqual(masked, cpx)
+        self.assertLessEqual(sup, cpx - masked)
         # Same frame, nobody in view: nothing masked, the person's pixels count.
         r2 = self._reader()
         self._poll(r2, arr)
         self.assertEqual(r2.get_corridor_quality()[4], 0)
+
+    def test_invariant_with_a_box_over_ground_beside_the_corridor(self):
+        # The real _poll_depth: valid ground at 1.0 m everywhere (the
+        # corridor at 1 m is the middle ~1/3 of the columns), boxes that
+        # cover ground BESIDE the corridor, partly inside it, and all of it.
+        for bbox in ((0.0, 0.0, 0.25, 1.0), (0.75, 0.0, 1.0, 1.0),
+                     (0.2, 0.3, 0.45, 0.9), (0.0, 0.0, 1.0, 1.0)):
+            with self.subTest(bbox=bbox):
+                r = self._reader()
+                arr = np.full((400, 640), 1000, dtype=np.uint16)
+                arr[150:160, :] = 0     # some invalid rows too
+                r._det_state.persons = [PersonDetection(x_m=0.0, z_m=1.2, confidence=0.9,
+                                                        bbox=bbox)]
+                self._poll(r, arr)
+                rej, pct, sup, age, masked, cpx = r.get_corridor_quality()
+                self.assertGreater(masked, 0)
+                self.assertLessEqual(masked, cpx)
+                self.assertLessEqual(sup, cpx - masked)
+                self.assertNotEqual(classify(CorridorQuality(rej, pct, sup, age, masked, cpx),
+                                             0.5, 8.0, 10.0)[2], None)
 
 
 if __name__ == "__main__":

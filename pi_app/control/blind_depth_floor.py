@@ -141,17 +141,26 @@ def classify(q: CorridorQuality, stale_s: float, occupied_min_valid_pct: float,
     masked = int(q.masked_px or 0)
     corridor = int(q.corridor_px or 0)
     support = int(q.support_px or 0)
+    if masked < 0 or corridor < 0 or support < 0:
+        return BLIND, False, None          # inconsistent counts: fail closed
     effective = valid_pct
-    if masked > 0 and corridor > 0 and masked <= corridor and support >= 0:
+    if masked > 0:
+        # Invariant (the reader counts both on the same masked band, and a
+        # zeroed pixel is inside the corridor): masked <= corridor and
+        # support <= corridor - masked. Anything else is broken data: BLIND,
+        # also for an accepted poll (no clamp that could make it "measured").
+        if corridor <= 0 or masked > corridor or support > corridor - masked:
+            return BLIND, False, None
         rest = corridor - masked
-        # rest == 0: every corridor pixel had valid depth and was the person.
-        effective = 100.0 if rest <= 0 else 100.0 * min(support, rest) / rest
+        # rest == 0 (then support == 0): every corridor pixel had valid
+        # depth and was the person.
+        effective = 100.0 if rest == 0 else 100.0 * support / rest
     occupied = False
     if q.rejected:
-        if masked > 0 and corridor > 0 and effective + _EPS >= occupied_min_valid_pct:
+        if masked > 0 and effective + _EPS >= occupied_min_valid_pct:
             occupied = True
         else:
-            return BLIND, False, (effective if masked > 0 and corridor > 0 else valid_pct)
+            return BLIND, False, effective
     kind = MEASURED if effective + _EPS >= release_valid_pct else THIN
     return kind, occupied, effective
 
