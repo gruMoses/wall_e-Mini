@@ -104,8 +104,27 @@ STALE_FRAME_S = 0.25
 # WebSocket pump) gives a hold of 200 ms plus jitter. Kept at 5 Hz.
 STATUS_COUNTER_MOD = 1 << 16
 STATUS_RING = 64            # 3 links x 5 Hz = 15 a second: about 4 s
-STATUS_HOLD_MAX_MS = 1000   # BLE carries 8 bits in 4 ms steps (255 = saturated)
-_BOUND_NEG_TOL_S = 0.01     # a bound below -10 ms is implausible: OLD
+STATUS_HOLD_MAX_MS = _ble.STATUS_HOLD_MAX_MS   # 1000; BLE: 255 x 4 ms saturates
+_BOUND_NEG_TOL_S = _ble.BOUND_NEG_TOL_S        # a bound below -10 ms: OLD
+# BLE (fourth review, 2026-12-17): the phone READS its statuses from a
+# mailbox, so a status waits there 0-200 ms between the hub's stamp and the
+# read, and that wait counted in the bound above. For BLE the relay
+# (wall-e-ble, ble_server.py) stamps the counter itself when a read is
+# served, keeps the read times, and computes the bound of every frame with
+# round_trip_bound (same rules). It passes upstream ``ab`` (the bound in s
+# when the frame reached the relay, absent = OLD) and ``at`` (the relay's
+# time.monotonic() at that moment); the hub adds the relay-to-hub transit:
+#     age <= ab + (now - at)
+# The relay and wall-e run on the same host; both read CLOCK_MONOTONIC
+# (time.monotonic), which is one system-wide clock on Linux. A relay clock
+# BEHIND the hub's only lengthens the bound (safe). One AHEAD is caught when
+# the gap exceeds the transit by 10 ms: at the relay's open line (its
+# ``mono`` must be within [-10 ms, +2 s] of the hub's clock, else the link
+# is refused) and on every frame (a transit below -10 ms is OLD).
+# Only a link that came over the authenticated local listener as "ble" is
+# judged this way; Wi-Fi and serial keep the hub's own ring.
+RELAY_CLOCK_AHEAD_TOL_S = _BOUND_NEG_TOL_S
+RELAY_CLOCK_BEHIND_MAX_S = 2.0
 # Sequence number bound: the page sends at most about 50 messages a second.
 # A number further ahead than this is refused (an E-STOP carrying it still
 # stops, but does not move the counter), so one bad number cannot lock the
@@ -384,7 +403,10 @@ class PhoneLinkHub:
                 return "malformed"
             mtype = f["type"]
             seq = f["seq"]
-            age = self._age_bound(ph, f["sc"], f["sh"], now)
+            if link == LINK_BLE:
+                age = self._relay_bound(msg, now)
+            else:
+                age = self._age_bound(ph, f["sc"], f["sh"], now)
             cid = ph.client_id
             in_range = seq is not None and self._seq_in_range(ph, seq, now)
             newer = in_range and seq > ph.last_seq
@@ -473,17 +495,21 @@ class PhoneLinkHub:
     def _age_bound(ph: "_Phone", sc: Optional[int], sh: Optional[float],
                    now: float) -> Optional[float]:
         """Upper bound of a frame's age in s, or None when it cannot be bounded."""
-        if sc is None or sh is None:
+        if sc is None:
             return None
-        if sh < 0 or sh > STATUS_HOLD_MAX_MS:
+        return _ble.round_trip_bound(ph.status_sent.get(sc), sh, now)
+
+    @staticmethod
+    def _relay_bound(msg: dict, now: float) -> Optional[float]:
+        """BLE: the relay's bound ``ab`` at its time ``at``, plus the transit
+        from the relay to here. Missing or implausible: None (OLD)."""
+        ab, at = _as_t(msg.get("ab")), _as_t(msg.get("at"))
+        if ab is None or at is None or ab < 0:
             return None
-        sent = ph.status_sent.get(sc)
-        if sent is None:
+        transit = now - at
+        if transit < -RELAY_CLOCK_AHEAD_TOL_S:
             return None
-        bound = now - sent - sh / 1000.0
-        if bound < -_BOUND_NEG_TOL_S:
-            return None
-        return max(0.0, bound)
+        return ab + max(0.0, transit)
 
     def _dispatch(self, cid: str, link: str, mtype, f: dict, seq: int) -> str:
         s = self._session
@@ -587,7 +613,7 @@ class BtLinkConnection:
     def __init__(self, hub: PhoneLinkHub, token: str, conn_id: str, *,
                  peer_addr: str = "?", now_fn: Callable[[], float] = time.monotonic,
                  nonce_fn: Callable[[], str] = lambda: secrets.token_hex(16),
-                 link: str = LINK_BT) -> None:
+                 link: str = LINK_BT, relay_mono=None) -> None:
         if link not in RELAY_LINKS:
             raise ValueError("bad relay link")
         self.link = link
@@ -600,6 +626,7 @@ class BtLinkConnection:
         self._started = now_fn()
         self.pid: Optional[str] = None
         self._pn: Optional[str] = None   # BLE phone nonce (hex)
+        self._relay_mono = relay_mono    # BLE relay's time.monotonic() at its open line
         self.closed = False
 
     @property
@@ -612,6 +639,18 @@ class BtLinkConnection:
                            self.link, self.peer_addr)
             self.closed = True
             return [json.dumps({"type": "error", "error": "bt_needs_token"})]
+        if self.link == LINK_BLE:
+            # The BLE relay's age bounds use its monotonic clock: it must be
+            # this host's clock (see RELAY_CLOCK_AHEAD_TOL_S).
+            rm = _as_t(self._relay_mono)
+            d = None if rm is None else self._now() - rm
+            if d is None or d < -RELAY_CLOCK_AHEAD_TOL_S or d > RELAY_CLOCK_BEHIND_MAX_S:
+                logger.error("phone ble link from %s refused: relay clock %s does not "
+                             "match this host's monotonic clock (difference %s s)",
+                             self.peer_addr, self._relay_mono,
+                             "?" if d is None else "%.3f" % d)
+                self.closed = True
+                return [json.dumps({"type": "error", "error": "busy"})]
         return [json.dumps({"type": "hello", "nonce": self._nonce, "v": 1})]
 
     def expired(self) -> bool:
@@ -735,10 +774,12 @@ class BtLinkListener:
     The relay opens one Unix stream connection per RFCOMM connection, sends
     one line ``{"ev": "open", "addr": "<bt address>"}`` and then the phone's
     bytes as they come. Lines written back go to the phone unchanged.
+    ``status_fn(pid, link)`` builds the status; for ``"ble"`` it needs no
+    status counter (the BLE relay stamps its own when the phone reads).
     """
 
     def __init__(self, hub: PhoneLinkHub, token: str,
-                 status_fn: Callable[[str], dict], *,
+                 status_fn: Callable[[str, str], dict], *,
                  addr: str = BT_LINK_ADDR) -> None:
         self._hub = hub
         self._token = token or ""
@@ -838,6 +879,7 @@ class BtLinkListener:
             # relay (2026-12-17), the link: "bt" (SPP, the default) or "ble".
             peer = "?"
             link_name = LINK_BT
+            relay_mono = None
             t0 = time.monotonic()
             while b"\n" not in buf and time.monotonic() - t0 < 2.0:
                 try:
@@ -854,10 +896,11 @@ class BtLinkListener:
                     peer = str(ev.get("addr", "?"))[:32]
                     if ev.get("link") in RELAY_LINKS:
                         link_name = ev["link"]
+                    relay_mono = ev.get("mono")
             except ValueError:
                 pass
             link = BtLinkConnection(self._hub, self._token, conn_id, peer_addr=peer,
-                                    link=link_name)
+                                    link=link_name, relay_mono=relay_mono)
             if not send_lines(link.start()) or link.closed:
                 return
 
@@ -869,7 +912,7 @@ class BtLinkListener:
                     pass
 
             pump = StatusPump(lambda: link.authed,
-                              lambda: self._status_fn(link.pid),
+                              lambda: self._status_fn(link.pid, link.link),
                               send_lines, close_link_now, peer=peer)
 
             def pump_status():

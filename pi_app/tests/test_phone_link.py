@@ -1039,10 +1039,14 @@ def test_rt_status_rate_keeps_the_hold_well_under_its_limit():
 
 
 def test_rt_page_waits_for_a_status_before_arm_and_tags_frames():
-    assert "if (!armReady(performance.now(), scAt)) { renderArm(); return; }" in _DRIVE_HTML
+    # Fourth review: arm also counts the BLE relay's counter; BLE statuses
+    # no longer feed the hub's counter (their own space).
+    assert ("if (!armReady(performance.now(), Math.max(scAt, bleScAt))) "
+            "{ renderArm(); return; }") in _DRIVE_HTML
     assert "armEl.textContent = 'WAITING FOR ROBOT STATUS';" in _DRIVE_HTML
     assert "o.sh = Math.max(0, Math.floor(performance.now() - scAt));" in _DRIVE_HTML
-    assert "if (scTake(m.sc, scCur, scAt, statusAt[link]))" in _DRIVE_HTML
+    assert ("if (link !== 'ble' && scTake(m.sc, scCur, scAt, statusAt[link]))"
+            in _DRIVE_HTML)
 
 
 # -- 3. every field checked once at the edge --------------------------------

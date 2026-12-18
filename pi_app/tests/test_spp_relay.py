@@ -167,16 +167,27 @@ def test_conn_table_refusal_evicts_nothing():
     assert t.admit("c", 1.1) == (True, ["a"])
 
 
-def test_conn_table_failed_address_cools_down():
-    """Round-3 review: an address whose handshake failed gets no
-    unauthenticated slot for COOLDOWN_S."""
+def test_conn_table_has_no_address_cool_down():
+    """Fourth review: the round-3 address cool-down is gone (it replaced
+    test_conn_table_failed_address_cools_down). An attacker who uses the
+    phone's address and fails handshakes in a loop must not keep the phone
+    out: admission never looks at an address."""
     t = spp.ConnTable()
-    assert t.admit("a1", 0.0, addr="AA")[0]
-    t.remove("a1")
-    t.penalize("AA", 0.0)
-    assert t.admit("a2", 1.0, addr="AA") == (False, [])
-    assert t.admit("b1", 1.0, addr="BB")[0]
-    assert t.admit("a3", spp.COOLDOWN_S + 0.1, addr="AA")[0]
+    assert not hasattr(t, "penalize") and not hasattr(t, "cooling")
+    now = 0.0
+    phone_in = None
+    for i in range(200):
+        # Attacker: a connection "from the phone's address", a failed
+        # handshake (the wall-e side closes it), again.
+        ok, ev = t.admit("atk%d" % i, now)
+        t.remove("atk%d" % i)
+        now += 0.05
+        if i == 20:
+            ok, ev = t.admit("phone", now)
+            assert ok
+            phone_in = now
+            t.mark_authed("phone")
+    assert phone_in is not None and "phone" in t._conns
 
 
 def test_conn_table_age_counts_from_the_transport_connection():

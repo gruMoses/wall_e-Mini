@@ -284,8 +284,8 @@ class Rig:
         self.hub = pl.PhoneLinkHub(self.s)
         self.listener = pl.BtLinkListener(
             self.hub, token,
-            lambda pid: {"armed": self.s.armed, "estop_latched": self.s.estop_latched,
-                         "link_hold": self.s.link_hold, "sc": self.hub.stamp_status(pid)})
+            lambda pid, link: {"armed": self.s.armed, "estop_latched": self.s.estop_latched,
+                               "link_hold": self.s.link_hold})
         self.n = 0
         self.bridge = B.BleBridge(self._connect)
         self.sniffed = []          # (central, bytes) of every write: encryption off
@@ -433,10 +433,11 @@ def test_relay_attack_end_to_end_fails_at_authentication():
     # The attacker's mailbox never holds a status.
     time.sleep(0.5)
     assert P.decode_read(rig.read(atk))["type"] != "status"
-    # His address is cooling down: a new connection from it gets no slot.
-    rig.bridge.on_disconnect(atk)
+    # His connection is muted: another LINK on it is refused. (Fourth
+    # review: no address cool-down any more; a new connection gets a slot.)
     rig.write(atk, P.encode_link(secrets.token_bytes(16)))
     assert P.decode_read(rig.read(atk)) == {"type": "error", "error": "busy"}
+    assert atk not in rig.bridge.sessions
 
 
 def test_forged_frame_with_right_seq_and_counter_but_no_key_is_dropped():
@@ -513,12 +514,15 @@ def test_nothing_counts_before_authentication():
     assert not rig.s.armed and not rig.s.estop_latched
 
 
-def test_bad_token_is_refused_and_cooled_down():
+def test_bad_token_is_refused_and_the_connection_muted():
+    # Fourth review: was "..._and_cooled_down" (address cool-down, removed).
     rig = Rig()
     ph = BlePhone(rig, token="wrong")
     assert ph.auth()["error"] == "unauthorized"
     assert _until(lambda: ph.central not in rig.bridge.sessions)
-    assert rig.bridge.table.cooling(B.device_addr(ph.central), time.monotonic())
+    # Another LINK on the same connection: refused.
+    assert ph.link() == {"type": "error", "error": "busy"}
+    assert ph.central not in rig.bridge.sessions
 
 
 def test_refused_when_the_token_is_off():
@@ -625,7 +629,9 @@ def test_staggered_relink_loop_cannot_keep_the_phone_out():
     assert phone_in is not None and phone_in < 10.0, (phone_in, attempt)
 
 
-def test_second_link_on_one_connection_is_refused_and_cooled_down():
+def test_second_link_on_one_connection_is_refused_and_muted():
+    # Fourth review: was "..._and_cooled_down". The mute belongs to the
+    # connection; a new connection (same address) is admitted at once.
     clock = [0.0]
     br, ups = _fake_bridge(clock)
     assert _link(br, "/dev_X", clock)["type"] != "error" and "/dev_X" in br.sessions
@@ -633,13 +639,15 @@ def test_second_link_on_one_connection_is_refused_and_cooled_down():
     br.on_write("/dev_X", P.encode_link(secrets.token_bytes(16)))
     assert "/dev_X" not in br.sessions and ups[0].closed
     assert P.decode_read(br.on_read("/dev_X")) == {"type": "error", "error": "busy"}
-    # A new connection from the same address waits out the cool-down.
-    br.on_disconnect("/dev_X")
     clock[0] = 2.0
-    _link(br, "/dev_X", clock)
+    br.on_write("/dev_X", P.encode_link(secrets.token_bytes(16)))   # same connection
     assert "/dev_X" not in br.sessions
+    # A missed disconnect does not lock the device path for ever.
+    clock[0] = 2.0 + B.RELINK_MUTE_S + 0.1
+    br.on_write("/dev_X", P.encode_link(secrets.token_bytes(16)))
+    assert "/dev_X" in br.sessions
     br.on_disconnect("/dev_X")
-    clock[0] = 0.5 + spp.COOLDOWN_S + 0.1
+    clock[0] += 0.1
     _link(br, "/dev_X", clock)
     assert "/dev_X" in br.sessions
 
@@ -741,14 +749,16 @@ def test_device_addr_from_the_bluez_path():
 def test_wall_e_side_needs_the_phone_nonce_and_names_the_link():
     s = TeleopSession(command_sink=lambda l, r: None, require_rc_arm=False)
     hub = pl.PhoneLinkHub(s)
-    c = pl.BtLinkConnection(hub, TOKEN, "relay9", link=pl.LINK_BLE, nonce_fn=lambda: "ab" * 16)
+    c = pl.BtLinkConnection(hub, TOKEN, "relay9", link=pl.LINK_BLE, nonce_fn=lambda: "ab" * 16,
+                            relay_mono=time.monotonic())
     c.start()
     # Without the phone nonce even a v1-correct answer is refused.
     c.feed_line(json.dumps({"type": "link", "v": 1}))
     out = c.feed_line(json.dumps({"type": "auth", "pid": PID,
                                   "mac": pl.bt_auth_mac(TOKEN, "ab" * 16, PID)}))
     assert json.loads(out[0])["error"] == "unauthorized"
-    c = pl.BtLinkConnection(hub, TOKEN, "relay10", link=pl.LINK_BLE, nonce_fn=lambda: "ab" * 16)
+    c = pl.BtLinkConnection(hub, TOKEN, "relay10", link=pl.LINK_BLE, nonce_fn=lambda: "ab" * 16,
+                            relay_mono=time.monotonic())
     c.start()
     c.feed_line(json.dumps({"type": "link", "v": 2, "pn": "cd" * 16}))
     out = c.feed_line(json.dumps({"type": "auth", "pid": PID,
@@ -759,3 +769,243 @@ def test_wall_e_side_needs_the_phone_nonce_and_names_the_link():
     st = hub.link_status(PID)
     assert st["ble"]["open"] and not st["bt"]["open"]
     assert pl.LINKS == ("wifi", "bt", "ble")
+
+
+# -- 4. fourth review: read-stamped age bound (design 6.5b) -----------------------
+
+def _authed_session(clock, key=KEY):
+    up = FakeUp()
+    sess = B.BleSession("/org/bluez/hci0/dev_11_22_33_44_55_66", "P", "ab" * 16, up,
+                        lambda: None, lambda s: None, start_threads=False,
+                        now_fn=lambda: clock[0])
+    sess.start()
+    sess.authed, sess.key_bytes, sess.pid = True, key, PID
+    return sess, up
+
+
+def _hub_status(sess, **kw):
+    st = {"type": "status", "armed": True, "estop_latched": False}
+    st.update(kw)
+    sess.on_line(json.dumps(st))
+
+
+def _last_up(up):
+    return json.loads(up.sent[-1].decode().strip())
+
+
+def _ble_hub():
+    clock = [100.0]
+    s = TeleopSession(command_sink=lambda l, r: None, require_rc_arm=False)
+    hub = pl.PhoneLinkHub(s, now_fn=lambda: clock[0])
+    hub.open_link(PID, pl.LINK_BLE, "relay1")
+    return s, hub
+
+
+@pytest.mark.parametrize("ci_ms", [30, 50])
+def test_polled_mailbox_at_the_worst_phase_is_not_old(ci_ms):
+    """Statuses from the hub at 5 Hz, reads at 5 Hz, phase such that the
+    status is 199 ms old when read. Stamped at production (the old bound)
+    every frame would be over 250 ms; stamped at the read it is only the
+    downlink of that read plus the uplink."""
+    ci = ci_ms / 1000.0
+    clock = [0.0]
+    sess, up = _authed_session(clock)
+    s, hub = _ble_hub()
+    seq = 1
+    worst = 0.0
+    for k in range(25):
+        t0 = k * 0.2
+        clock[0] = t0
+        _hub_status(sess)                       # the hub's status, stamped t0
+        clock[0] = t0 + 0.199                   # read: the status is 199 ms old
+        d = P.decode_read(sess.read(), KEY)
+        assert d["type"] == "status" and d["mac_ok"]
+        got_at = clock[0] + ci + 0.010          # downlink: one interval + stack
+        for hold in (0.0, 0.05, 0.1, 0.15):     # frames built later on the same counter
+            built = got_at + hold
+            clock[0] = built + ci + 0.010       # uplink
+            sess.write(P.encode_frame({"type": "hb", "seq": seq, "sc": d["sc"],
+                                       "sh": int(hold * 1000)}, KEY))
+            seq += 1
+            m = _last_up(up)
+            assert "ab" in m and m["ab"] <= 2 * ci + 0.02 + 0.004 + 1e-9, m
+            worst = max(worst, m["ab"])
+            # The old way (time since the hub built the status) would be old:
+            assert clock[0] - t0 - hold > pl.STALE_FRAME_S
+            # The hub executes it (same clock; 1 ms relay -> hub).
+            r = hub.handle(PID, pl.LINK_BLE, dict(m), now=clock[0] + 0.001)
+            assert r == "hb", r
+    assert worst <= pl.STALE_FRAME_S
+    assert hub.link_status(PID, now=clock[0])["ble"]["too_old"] == 0
+
+
+def test_relay_bound_validity_rules():
+    clock = [10.0]
+    sess, up = _authed_session(clock)
+    _hub_status(sess)
+    clock[0] = 10.05
+    sc = P.decode_read(sess.read(), KEY)["sc"]
+    s, hub = _ble_hub()
+
+    seq = [0]
+
+    def send(sc_, sh_ms, at):
+        clock[0] = at
+        seq[0] += 1
+        sess.write(P.encode_frame({"type": "hb", "seq": seq[0], "sc": sc_, "sh": sh_ms}, KEY))
+        return _last_up(up)
+
+    # Fresh: 100 ms after the read, held 60 ms.
+    assert abs(send(sc, 60, 10.15)["ab"] - 0.04) < 1e-6
+    # Unknown counter (never served on this connection): no bound, OLD.
+    m = send((sc + 1000) % 65536, 0, 10.16)
+    assert "ab" not in m and sess.too_old == 1
+    assert hub.handle(PID, pl.LINK_BLE, m, now=10.161) == "too_old"
+    # A hold longer than the time since the read: OLD.
+    assert "ab" not in send(sc, 400, 10.20)
+    # A saturated hold (255 x 4 ms): OLD.
+    assert "ab" not in send(sc, 5000, 10.20)
+    # A frame that really is late: 300 ms on the way.
+    m = send(sc, 0, 10.05 + 0.30)
+    assert m["ab"] > pl.STALE_FRAME_S
+    assert hub.handle(PID, pl.LINK_BLE, m, now=10.351) == "too_old"
+
+
+def test_counter_from_another_connection_is_unknown():
+    clock = [10.0]
+    a, up_a = _authed_session(clock)
+    b, up_b = _authed_session(clock)
+    a._next_rc, b._next_rc = 100, 30000
+    _hub_status(a)
+    _hub_status(b)
+    sc_a = P.decode_read(a.read(), KEY)["sc"]
+    P.decode_read(b.read(), KEY)
+    clock[0] = 10.05
+    b.write(P.encode_frame({"type": "hb", "seq": 1, "sc": sc_a, "sh": 10}, KEY))
+    assert "ab" not in _last_up(up_b)
+    a.write(P.encode_frame({"type": "hb", "seq": 1, "sc": sc_a, "sh": 10}, KEY))
+    assert "ab" in _last_up(up_a)
+
+
+def test_read_ring_overflow_makes_the_oldest_counter_unknown():
+    clock = [10.0]
+    sess, up = _authed_session(clock)
+    _hub_status(sess)
+    first = P.decode_read(sess.read(), KEY)["sc"]
+    for i in range(B.READ_RING - 1):
+        clock[0] += 0.001
+        sess.read()
+    sess.write(P.encode_frame({"type": "hb", "seq": 1, "sc": first, "sh": 0}, KEY))
+    assert "ab" in _last_up(up)                 # still in the ring
+    sess.read()                                  # one more: the first falls out
+    sess.write(P.encode_frame({"type": "hb", "seq": 2, "sc": first, "sh": 0}, KEY))
+    assert "ab" not in _last_up(up)
+
+
+def test_every_read_gets_its_own_counter_but_only_while_the_hub_is_fresh():
+    clock = [10.0]
+    sess, up = _authed_session(clock)
+    _hub_status(sess, estop_latched=True)
+    r1 = P.decode_read(sess.read(), KEY)
+    clock[0] += 0.1
+    r2 = P.decode_read(sess.read(), KEY)
+    assert r1["sc"] != r2["sc"] and r2["estop_latched"] and r2["mac_ok"]
+    # The wall-e side goes quiet: the same bytes again, no new counter, so
+    # the page does not count it as a fresh status (bleStatusFresh).
+    clock[0] += B.HUB_STATUS_FRESH_S + 0.01
+    raw = sess.read()
+    assert P.decode_read(raw, KEY)["sc"] == r2["sc"]
+    assert sess.read() == raw
+
+
+def test_hub_takes_the_relay_bound_only_for_ble():
+    s, hub = _ble_hub()
+    hub.open_link(PID, pl.LINK_WIFI, "ws1")
+    # BLE without a bound: OLD. With a bound from the future (relay clock
+    # ahead): OLD. With a fresh bound plus transit: runs.
+    assert hub.handle(PID, pl.LINK_BLE, {"type": "hb", "seq": 1}, now=100.0) == "too_old"
+    assert hub.handle(PID, pl.LINK_BLE, {"type": "hb", "seq": 2, "ab": 0.01, "at": 100.5},
+                      now=100.0) == "too_old"
+    assert hub.handle(PID, pl.LINK_BLE, {"type": "hb", "seq": 3, "ab": 0.1, "at": 99.9},
+                      now=100.0) == "hb"
+    assert hub.handle(PID, pl.LINK_BLE, {"type": "hb", "seq": 4, "ab": 0.2, "at": 99.9},
+                      now=100.0) == "too_old"          # 0.2 + 0.1 transit
+    # Wi-Fi ignores ab/at: it has no counter of the hub's ring, so OLD.
+    assert hub.handle(PID, pl.LINK_WIFI, {"type": "hb", "seq": 5, "ab": 0.0, "at": 100.0},
+                      now=100.0) == "too_old"
+    # Serial too.
+    hub.open_link(PID, pl.LINK_BT, "bt1")
+    assert hub.handle(PID, pl.LINK_BT, {"type": "hb", "seq": 6, "ab": 0.0, "at": 100.0},
+                      now=100.0) == "too_old"
+
+
+@pytest.mark.parametrize("offset,ok", [(None, False), (0.0, True), (-0.5, True),
+                                       (0.05, False), (-3.0, False)])
+def test_ble_relay_must_share_the_hosts_monotonic_clock(offset, ok):
+    """offset: the relay's clock minus the hub's, at the open line."""
+    s = TeleopSession(command_sink=lambda l, r: None, require_rc_arm=False)
+    hub = pl.PhoneLinkHub(s)
+    now = time.monotonic()
+    c = pl.BtLinkConnection(hub, TOKEN, "relay1", link=pl.LINK_BLE, now_fn=lambda: now,
+                            relay_mono=None if offset is None else now + offset)
+    out = json.loads(c.start()[0])
+    assert (out["type"] == "hello") is ok and c.closed is (not ok)
+
+
+def test_ble_open_line_carries_the_relay_clock():
+    clock = [42.5]
+    sess, up = _authed_session(clock)
+    ev = json.loads(up.sent[0].decode())
+    assert ev == {"ev": "open", "addr": "P", "link": "ble", "mono": 42.5}
+
+
+# -- 5. fourth review: no device from BlueZ, address-spoof loop ------------------
+
+def test_no_device_option_is_refused_and_counted(caplog):
+    assert B.central_key({}) is None
+    assert B.central_key({"device": ""}) is None
+    assert B.central_key({"device": "unknown"}) is None
+    assert B.central_key(None) is None
+    assert B.central_key({"device": "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"}) == \
+        "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+    br = B.BleBridge(lambda: FakeUp(), start_threads=False)
+    with caplog.at_level("ERROR", logger="wall_e_ble"):
+        for _ in range(5):
+            br.refuse_no_device("write")
+        br.refuse_no_device("read")
+    assert br.no_device == 6
+    assert sum("without a device" in r.getMessage() for r in caplog.records) == 1
+    assert br.sessions == {} and br.table._conns == {}
+    # The D-Bus glue refuses before the bridge is touched.
+    src = open(B.__file__).read()
+    assert 'options.get("device", "unknown")' not in src
+    assert src.count('raise dbus.exceptions.DBusException("org.bluez.Error.NotAuthorized")') == 2
+
+
+def test_address_spoof_loop_cannot_keep_the_phone_out():
+    """Fourth review: an attacker sends with the phone's address (so the
+    same BlueZ device path), fails a handshake, disconnects, again and
+    again. Before, each failure put the address on a 5 s cool-down and the
+    phone, coming back on that address, was refused for as long as he went
+    on. Now the phone's own connection is admitted at once."""
+    clock = [0.0]
+    br, ups = _fake_bridge(clock)
+    path = "/org/bluez/hci0/dev_11_22_33_44_55_66"     # the phone's address
+    phone_in = None
+    for i in range(100):
+        # The attacker's connection, from the phone's address.
+        clock[0] = round(clock[0] + 0.05, 3)
+        br.on_connected(path)
+        br.on_write(path, P.encode_link(secrets.token_bytes(16)))
+        assert path in br.sessions
+        br.sessions[path].on_line(json.dumps({"type": "error", "error": "unauthorized"}))
+        br.on_disconnect(path)
+        if i == 10:
+            # The phone connects between two attacker rounds.
+            clock[0] = round(clock[0] + 0.05, 3)
+            br.on_connected(path)
+            br.on_write(path, P.encode_link(secrets.token_bytes(16)))
+            assert path in br.sessions
+            phone_in = clock[0]
+            br.on_disconnect(path)
+    assert phone_in is not None

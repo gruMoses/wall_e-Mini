@@ -124,3 +124,118 @@ def test_status_counter_take_rule():
 def test_arm_ready_needs_a_recent_status():
     r = run_js("return [armReady(1000, 0), armReady(1000, 900), armReady(2000, 900)];")
     assert r == [False, True, False]
+
+
+# -- fourth review: the BLE GATT scheduler (bleSchedule) -------------------------
+
+def _sched(**kw):
+    s = {"busy": False, "now": 1000, "lastRead": 0, "period": 200, "canRead": True,
+         "canWrite": True, "kinds": [], "deferred": False, "lastOp": "write"}
+    s.update(kw)
+    return run_js("return bleSchedule(%s);" % json.dumps(s))
+
+
+def test_ble_schedule_estop_goes_before_a_due_read_then_the_read():
+    r = _sched(kinds=["hb", "drive", "estop"])
+    assert r == {"op": "write", "idx": 2, "deferred": True}
+    # The very next slot is the read, whatever is still queued.
+    r = _sched(kinds=["hb", "drive", "disarm"], deferred=True)
+    assert r == {"op": "read", "idx": -1, "deferred": False}
+    # A due read goes before ordinary frames.
+    assert _sched(kinds=["hb", "drive"])["op"] == "read"
+    # Not due: urgent first, then queue order.
+    assert _sched(now=100, lastRead=0, kinds=["hb", "neutral", "disarm", "estop"])["idx"] == 3
+    assert _sched(now=100, lastRead=0, kinds=["hb", "drive"])["idx"] == 0
+    # Never two operations at once; no write before authentication.
+    assert _sched(busy=True, kinds=["estop"])["op"] == "none"
+    assert _sched(canWrite=False, kinds=["estop"], now=100)["op"] == "none"
+    # Never two reads in a row while frames wait (a read longer than the
+    # period must not starve the heartbeat); then the read comes next.
+    assert _sched(kinds=["hb"], lastOp="read") == {"op": "write", "idx": 0, "deferred": True}
+    assert _sched(kinds=["hb"], lastOp="write", deferred=True)["op"] == "read"
+    assert _sched(kinds=[], lastOp="read")["op"] == "read"
+
+
+SIM = r"""
+/* The page's BLE loop against a robot, 1 ms steps. Writes take wMs, reads
+   rMs (a read needs two connection events). The page produces a heartbeat
+   every 100 ms and a forward drive every 66 ms (always a queue to send);
+   from pressAt it sends an E-STOP every 100 ms until a read shows the
+   latch. The robot latches when the E-STOP write completes. */
+function sim(wMs, rMs, pressAt, endAt) {
+  var q = [], busy = false, doneAt = 0, op = null, deferred = false, lastRead = -1e9, lastOp = '';
+  var writesDone = [];   /* completed writes */
+  var reads = [], latched = false, latchAt = null, ackAt = null, estopWrites = [];
+  var nextHb = 0, nextDrive = 0, nextEstop = pressAt, seq = 1;
+  for (var t = 0; t <= endAt; t++) {
+    if (busy && t >= doneAt) {
+      busy = false;
+      if (op.op === 'read') {
+        reads.push(op.start);
+        if (op.latched && ackAt == null) ackAt = t;
+      } else if (op.kind === 'estop' && !latched) { latched = true; latchAt = t; }
+      if (op.op === 'write') writesDone.push(t);
+    }
+    if (t >= nextHb) { q = btQueuePush(q, {kind: 'hb', seq: seq++}); nextHb += 100; }
+    if (t >= nextDrive) { q = btQueuePush(q, {kind: 'drive', seq: seq++}); nextDrive += 66; }
+    if (ackAt == null && t >= nextEstop) {
+      q = btQueuePush(q, {kind: 'estop', seq: seq++}); estopWrites.push(t); nextEstop += 100;
+    }
+    var d = bleSchedule({busy: busy, now: t, lastRead: lastRead, period: 200, canRead: true,
+                         canWrite: true, kinds: q.map(function (i) { return i.kind; }),
+                         deferred: deferred, lastOp: lastOp});
+    deferred = d.deferred;
+    if (d.op !== 'none') lastOp = d.op;
+    if (d.op === 'write') {
+      var it = q.splice(d.idx, 1)[0];
+      busy = true; doneAt = t + wMs; op = {op: 'write', kind: it.kind, start: t};
+    } else if (d.op === 'read') {
+      busy = true; doneAt = t + rMs; lastRead = t;
+      op = {op: 'read', start: t, latched: null};
+    }
+    /* the robot serves the read in its second event: state at that moment */
+    if (busy && op.op === 'read' && op.latched === null && t >= op.start + rMs / 2)
+      op.latched = latched;
+  }
+  var gaps = [], wGaps = [];
+  for (var i = 1; i < reads.length; i++) gaps.push(reads[i] - reads[i - 1]);
+  for (var j = 1; j < writesDone.length; j++) wGaps.push(writesDone[j] - writesDone[j - 1]);
+  return {maxGap: Math.max.apply(null, gaps), nReads: reads.length, latchAt: latchAt,
+          writeMaxGap: wGaps.length ? Math.max.apply(null, wGaps) : 1e9,
+          ackAt: ackAt, estopSends: estopWrites.length, qLeft: q.length};
+}
+"""
+
+
+@pytest.mark.parametrize("w_ms,r_ms", [(10, 60), (30, 60), (50, 100), (100, 200),
+                                       (100, 250)])
+def test_ble_schedule_saturated_queue_still_reads_on_time(w_ms, r_ms):
+    """Writes that take as long as the frame period keep the queue full for
+    ever. Reads still come every READ_UP_MS (200), or as soon as the read
+    in flight and at most two writes allow; heartbeats still go out too."""
+    r = run_js(SIM + "return sim(%d, %d, 1e9, 10000);" % (w_ms, r_ms))
+    bound = max(200 + w_ms + max(w_ms, r_ms), r_ms + 2 * w_ms)
+    assert r["maxGap"] <= bound, r
+    assert r["nReads"] >= 10000 // bound
+    # The other way round: a slow read never shuts the frames out (two
+    # reads never follow each other while frames wait).
+    assert r["writeMaxGap"] <= r_ms + w_ms + 66, r   # 66: the queue may be empty
+
+
+@pytest.mark.parametrize("w_ms,r_ms", [(10, 60), (50, 100), (100, 200)])
+def test_ble_schedule_estop_is_acknowledged_under_a_full_queue(w_ms, r_ms):
+    r = run_js(SIM + "return sim(%d, %d, 3000, 8000);" % (w_ms, r_ms))
+    assert r["latchAt"] is not None and r["latchAt"] - 3000 <= 2 * max(w_ms, r_ms) + w_ms, r
+    assert r["ackAt"] is not None, r
+    # Acknowledged within about one read period after the latch, and the
+    # repeats stop then.
+    assert r["ackAt"] - r["latchAt"] <= 200 + 2 * max(w_ms, r_ms) + w_ms, r
+    assert r["estopSends"] <= (r["ackAt"] - 3000) // 100 + 1
+
+
+def test_ble_scheduler_is_wired_into_the_page():
+    from pi_app.web.teleop import _DRIVE_HTML as H
+    blk = H.split("/* BLE link (2026-12-17")[1].split("</script>")[0]
+    assert "var d = bleSchedule({busy: busy, now: now, lastRead: lastRead," in blk
+    assert "queue.length < 2" not in blk          # the old starvation rule is gone
+    assert "var READ_UP_MS = 200, READ_HS_MS = 100;" in blk

@@ -94,6 +94,36 @@ class FrameError(ValueError):
     pass
 
 
+# -- round-trip age bound (shared by the hub and the BLE relay) -----------------
+
+STATUS_COUNTER_MOD = 1 << 16
+STATUS_HOLD_MAX_MS = 1000   # a hold over this is OLD (BLE: 255 x 4 ms saturates)
+BOUND_NEG_TOL_S = 0.01      # a bound below -10 ms is implausible: OLD
+
+
+def round_trip_bound(sent: Optional[float], sh_ms, now: float) -> Optional[float]:
+    """Upper bound of a frame's age in s, or None (OLD).
+
+    ``sent``: when the status whose counter the frame echoes left the robot
+    (None: a counter never sent or no longer remembered). ``sh_ms``: how long
+    the phone held that counter before it built the frame. The phone built
+    the frame at least ``sh_ms`` after ``sent``, so age <= now - sent - sh.
+    OLD: no counter, no hold, a hold that is not a finite number, negative or
+    over STATUS_HOLD_MAX_MS, or a bound below -BOUND_NEG_TOL_S (a hold longer
+    than the time since the status left).
+    """
+    if sent is None or sh_ms is None or isinstance(sh_ms, bool):
+        return None
+    if not isinstance(sh_ms, (int, float)) or not math.isfinite(sh_ms):
+        return None
+    if sh_ms < 0 or sh_ms > STATUS_HOLD_MAX_MS:
+        return None
+    bound = now - sent - sh_ms / 1000.0
+    if bound < -BOUND_NEG_TOL_S:
+        return None
+    return max(0.0, bound)
+
+
 # -- keys and MACs -------------------------------------------------------------
 
 def ble_auth_mac(token: str, nr_hex: str, np_hex: str, pid: str) -> str:

@@ -1037,7 +1037,7 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         except Exception:
             return None
 
-    def _status_payload(client_id=None, pid=None):
+    def _status_payload(client_id=None, pid=None, stamp=True):
         st = session.status(client_id=client_id)
         st["battery_v"] = _battery_v()
         st["server_t"] = time.time()
@@ -1048,14 +1048,17 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
             except Exception:
                 logger.exception("phone link status failed")
             # Status counter for the round-trip age bound (phone_link.py):
-            # stamped last, right before the caller sends it.
-            st["sc"] = hub.stamp_status(pid)
+            # stamped last, right before the caller sends it. Not for BLE:
+            # its relay stamps a counter of its own when the phone reads.
+            if stamp:
+                st["sc"] = hub.stamp_status(pid)
         return st
 
     if phone_bt_link:
         listener = _pl.BtLinkListener(
             hub, token,
-            lambda pid: _status_payload(_pl.phone_client_id(pid), pid))
+            lambda pid, link=_pl.LINK_BT: _status_payload(
+                _pl.phone_client_id(pid), pid, stamp=(link != _pl.LINK_BLE)))
         listener.start()
 
     # -- page ---------------------------------------------------------------
@@ -2093,6 +2096,10 @@ let ws = null, connected = false;   /* connected: some link (Wi-Fi or Bluetooth)
 let wsOpen = false;
 let rtt = null, lastSt = {}, seq = 1;
 var scCur = null, scAt = 0;   /* newest status counter held, and when it came */
+/* BLE counters are a space of their own (fourth review): the BLE relay
+   stamps a counter on every read it serves, so BLE frames echo the BLE
+   counter and Wi-Fi / serial frames the hub's. Set by the BLE block. */
+var bleSc = null, bleScAt = 0;
 /* Two links (2026-12-17, docs/phone_bluetooth_link_design.md): every message
    carries this page's phone id and one sequence number for all message
    types, and goes out on every link that is up. The robot executes the
@@ -2295,6 +2302,39 @@ function scTake(c, cur, at, now) {
 /* ARM is only worth sending with a status counter that is still usable
    (the robot drops an arm whose hold is over 1 s, or that has none). */
 function armReady(now, at) { return at > 0 && now - at < SC_HOLD_MAX_MS - 200; }
+/* BLE GATT scheduler (fourth review). Chrome runs one GATT operation at a
+   time, so one decision per free slot: 'read' (the mailbox), 'write' (queue
+   item idx) or 'none'. Writes go E-STOP, disarm, neutral first, then the
+   queue's order. A read is due every period ms whatever the queue holds:
+   when it is due it takes the next slot, except that ONE urgent frame
+   (E-STOP, disarm, neutral) may go just before it (deferred marks that it
+   did). So the statuses, and with them the E-STOP acknowledgement, never
+   starve, and a stop is never held behind a read. The other way round, two
+   reads never follow each other while frames wait (a read that takes
+   longer than the period, at a long connection interval, would otherwise
+   leave no slot for the heartbeat). */
+var BLE_URGENT = ['estop', 'disarm', 'neutral'];
+function blePick(kinds) {
+  for (var u = 0; u < BLE_URGENT.length; u++) {
+    var i = kinds.indexOf(BLE_URGENT[u]);
+    if (i >= 0) return i;
+  }
+  return kinds.length ? 0 : -1;
+}
+function bleSchedule(s) {
+  /* s: {busy, now, lastRead, period, canRead, canWrite, kinds, deferred, lastOp} */
+  if (s.busy) return {op: 'none', idx: -1, deferred: !!s.deferred};
+  var due = !!s.canRead && s.now - s.lastRead >= s.period;
+  var idx = s.canWrite ? blePick(s.kinds) : -1;
+  if (due && idx >= 0 && s.lastOp === 'read') return {op: 'write', idx: idx, deferred: true};
+  if (due) {
+    if (!s.deferred && idx >= 0 && BLE_URGENT.indexOf(s.kinds[idx]) >= 0)
+      return {op: 'write', idx: idx, deferred: true};
+    return {op: 'read', idx: -1, deferred: false};
+  }
+  if (idx >= 0) return {op: 'write', idx: idx, deferred: false};
+  return {op: 'none', idx: -1, deferred: false};
+}
 /* PURE:end */
 let leftV = 0, rightV = 0;   // mixed arcade values, sent as tank protocol
 let stickX = 0, stickY = 0;  // raw joystick axes [-1,1]
@@ -2348,7 +2388,8 @@ function updateConnected() {
 setInterval(updateConnected, 250);
 function onStatus(m, link) {
   statusAt[link] = performance.now();
-  if (scTake(m.sc, scCur, scAt, statusAt[link])) { scCur = m.sc; scAt = statusAt[link]; }
+  /* BLE counters belong to the BLE relay; the BLE block keeps them. */
+  if (link !== 'ble' && scTake(m.sc, scCur, scAt, statusAt[link])) { scCur = m.sc; scAt = statusAt[link]; }
   /* A BLE status is compact (the fields the page acts on); the rest stays
      from the last full status. */
   if (m.compact) m = Object.assign({}, lastSt, m);
@@ -2597,7 +2638,7 @@ function cancelHold() {
 armEl.addEventListener('pointerdown', function(e) {
   e.preventDefault();
   if (lastSt.armed || lastSt.estop_latched || isHolding) return;
-  if (!armReady(performance.now(), scAt)) { renderArm(); return; }
+  if (!armReady(performance.now(), Math.max(scAt, bleScAt))) { renderArm(); return; }
   isHolding = true;
   holdStart = performance.now();
   armEl.classList.add('arming');
@@ -2607,7 +2648,7 @@ armEl.addEventListener('pointerdown', function(e) {
   holdTmr = setTimeout(function() {
     holdTmr  = null;
     isHolding = false;
-    if (!armReady(performance.now(), scAt)) { cancelHold(); return; }
+    if (!armReady(performance.now(), Math.max(scAt, bleScAt))) { cancelHold(); return; }
     justArmed = true;
     armPending = true;
     send({type:'arm',
@@ -2656,7 +2697,7 @@ function renderArm() {
   } else if (lastSt.estop_latched) {
     armEl.textContent = 'CLEAR E-STOP FIRST';
     armEl.disabled = true;
-  } else if (!armReady(performance.now(), scAt)) {
+  } else if (!armReady(performance.now(), Math.max(scAt, bleScAt))) {
     /* No fresh status yet (page start, a phone that just woke): the robot
        would drop the arm as too old. Wait for a status on any link. */
     armEl.textContent = 'WAITING FOR ROBOT STATUS';
@@ -3173,14 +3214,22 @@ connect();
   function save() { try { localStorage.setItem('walle-ble-wanted', wanted ? '1' : '0'); } catch (_) {} }
 
   /* One GATT operation in flight (Chrome on Android allows one): the newest
-     frame of each kind (btQueuePush), or a mailbox read when one is due. */
-  var queue = [], busy = false;
+     frame of each kind (btQueuePush), or a mailbox read when one is due.
+     bleSchedule decides; a read runs at least every READ_UP_MS whatever the
+     queue holds (fourth review). */
+  var queue = [], busy = false, deferred = false, lastOp = '';
   function pump() {
     if (busy || !rx || !tx) return;
     var g = gen, now = performance.now();
-    var readDue = now - lastRead >= (authed ? READ_UP_MS : READ_HS_MS);
-    if (authed && queue.length && !(readDue && queue.length < 2)) {
-      var it = queue.shift();
+    var d = bleSchedule({busy: busy, now: now, lastRead: lastRead,
+                         period: authed ? READ_UP_MS : READ_HS_MS,
+                         canRead: hs.phase !== 'off', canWrite: authed,
+                         kinds: queue.map(function (q) { return q.kind; }),
+                         deferred: deferred, lastOp: lastOp});
+    deferred = d.deferred;
+    if (d.op !== 'none') lastOp = d.op;
+    if (d.op === 'write') {
+      var it = queue.splice(d.idx, 1)[0];
       busy = true;
       bleMac6(key, 'F', it.body).then(function (mac) {
         if (g !== gen || !rx) throw new Error('gone');
@@ -3191,18 +3240,26 @@ connect();
         .then(function () { busy = false; if (g === gen) setTimeout(pump, 0); });
       return;
     }
-    if (readDue && hs.phase !== 'off') {
+    if (d.op === 'read') {
       busy = true; lastRead = now;
       tx.readValue().then(function (v) {
         if (g !== gen) return;
-        onRead(Array.prototype.slice.call(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)), g);
+        /* The hold of a BLE counter counts from here: the relay stamped it
+           when it served this read, so read-to-here is the downlink. */
+        var at = performance.now();
+        onRead(Array.prototype.slice.call(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)), g, at);
       }, function () {}).then(function () { busy = false; if (g === gen) setTimeout(pump, 0); });
     }
   }
   setInterval(pump, 50);
   window.__bleSend = function (o, kind) {
     if (!authed || !rx) return;
-    var b = bleEncodeBody(o);
+    /* The BLE copy echoes the BLE relay's read counter, held since that
+       read came back (floored: a short hold only lengthens the bound). */
+    var ob = Object.assign({}, o);
+    delete ob.sc; delete ob.sh;
+    if (bleSc != null) { ob.sc = bleSc; ob.sh = Math.max(0, Math.floor(performance.now() - bleScAt)); }
+    var b = bleEncodeBody(ob);
     if (!b) return;
     queue = btQueuePush(queue, {kind: kind, body: b, seq: o.seq & 0xffff});
     pump();
@@ -3238,7 +3295,7 @@ connect();
     }, Promise.resolve());
   }
 
-  function onRead(bytes, g) {
+  function onRead(bytes, g, at) {
     var m = bleParseRead(bytes);
     if (!m || m.type === 'empty') return;
     if (m.type === 'status') {
@@ -3248,6 +3305,7 @@ connect();
         if (!bleSameBytes(mac, m.mac)) { nBadMac++; return; }
         if (!bleStatusFresh(m, lastSc, lastSent)) return;
         lastSc = m.sc;
+        bleSc = m.sc; bleScAt = at;
         window.__onStatus(m, 'ble');
       });
       return;
@@ -3312,6 +3370,7 @@ connect();
     var was = authed;
     gen++;
     authed = false; connecting = false; rx = null; tx = null; queue = []; busy = false;
+    deferred = false; lastOp = ''; bleSc = null; bleScAt = 0;
     key = null; pending = null; hs = {phase: 'off', answered: false}; statusAt.ble = 0;
     if (hsTmr) { clearTimeout(hsTmr); hsTmr = null; }
     if (!already && device && device.gatt && device.gatt.connected) { try { device.gatt.disconnect(); } catch (_) {} }

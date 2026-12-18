@@ -139,14 +139,16 @@ MAX_CLIENTS = 3
 MAX_UNAUTH = 2
 UNAUTH_MAX_S = 5.0
 MIN_EVICT_AGE_S = 1.0
-# Round-3 review: a connection whose handshake failed (bad answer, or no
-# answer in time) is closed and its address cannot take an unauthenticated
-# slot again for COOLDOWN_S. With MIN_EVICT_AGE_S this stops two outsiders
-# from keeping both unauthenticated slots "young" for ever by re-opening
-# them in turn. An age always counts from the transport connection (the
-# RFCOMM accept here; the BLE connection in ble_server.py), never from a
-# later message on it.
-COOLDOWN_S = 5.0
+# An age always counts from the transport connection (the RFCOMM accept
+# here; the BLE connection in ble_server.py), never from a later message on
+# it. A connection whose handshake failed (bad answer, or no answer in time)
+# is closed by the wall-e side.
+# Fourth review (2026-12-17): the address cool-down of round 3 is gone. An
+# attacker can send with the phone's Bluetooth address and fail a handshake
+# on purpose; the cool-down then kept the PHONE out, for as long as he
+# repeated it. No rule here depends on an address. Cycling fresh
+# connections to hold the unauthenticated slots stays possible; it is
+# equivalent to jamming (docs/phone_bluetooth_link_design.md 6.4).
 
 
 class ConnTable:
@@ -162,37 +164,17 @@ class ConnTable:
         self._unauth_max_s = unauth_max_s
         self._min_evict_age_s = min_evict_age_s
         self._conns = {}   # key -> [opened, authed]
-        self._cool = {}    # address -> no unauthenticated slot until then
 
-    def penalize(self, addr, now: float, secs: float = COOLDOWN_S) -> None:
-        """A failed handshake: ``addr`` gets no unauthenticated slot for ``secs``."""
-        if addr is None:
-            return
-        with self._lock:
-            self._cool[addr] = max(self._cool.get(addr, 0.0), now + secs)
-
-    def cooling(self, addr, now: float) -> bool:
-        with self._lock:
-            until = self._cool.get(addr)
-            if until is None:
-                return False
-            if now >= until:
-                del self._cool[addr]
-                return False
-            return True
-
-    def admit(self, key, now: float, *, opened: Optional[float] = None, addr=None):
+    def admit(self, key, now: float, *, opened: Optional[float] = None):
         """Return ``(admitted, keys_to_evict)`` for a new connection.
 
         ``opened`` is when the transport connection was made (default now):
-        the age that protects a young connection counts from there. An
-        address in its cool-down is refused. Evicts the oldest
+        the age that protects a young connection counts from there. Evicts
+        the oldest
         unauthenticated connections that are at least ``min_evict_age_s``
         old, as far as the limits need. When that is not enough the
         newcomer is refused and nothing is evicted.
         """
-        if addr is not None and self.cooling(addr, now):
-            return False, []
         opened = now if opened is None else min(opened, now)
         with self._lock:
             unauth = sorted((v[0], k) for k, v in self._conns.items()
@@ -344,7 +326,6 @@ def run_server() -> int:
     import threading
     table = ConnTable(unauth_max_s=None if control_output_enabled() else UNAUTH_MAX_S)
     socks = {}
-    addrs = {}   # key -> peer Bluetooth address (cool-down after a failed handshake)
     socks_lock = threading.Lock()
     ids = itertools.count(1)
     print(f"Phone link relay {'ENABLED' if relay_enabled() else 'DISABLED'} "
@@ -362,7 +343,6 @@ def run_server() -> int:
         while should_run:
             now = time.monotonic()
             for key in table.expired(now):
-                table.penalize(addrs.get(key), now)
                 kick(key, f"not authenticated within {UNAUTH_MAX_S:.0f} s")
             time.sleep(0.5)
 
@@ -371,12 +351,10 @@ def run_server() -> int:
     def serve(key, client_sock, client_info):
         try:
             _serve_client(client_sock, client_info,
-                          on_auth=lambda: table.mark_authed(key),
-                          on_fail=lambda: table.penalize(addrs.get(key), time.monotonic()))
+                          on_auth=lambda: table.mark_authed(key))
         finally:
             with socks_lock:
                 socks.pop(key, None)
-                addrs.pop(key, None)
             table.remove(key)
 
     while should_run:
@@ -385,8 +363,7 @@ def run_server() -> int:
         except Exception:
             continue
         key = next(ids)
-        peer = client_info[0] if isinstance(client_info, (tuple, list)) and client_info else None
-        admitted, evict = table.admit(key, time.monotonic(), addr=peer)
+        admitted, evict = table.admit(key, time.monotonic())
         for old in evict:
             kick(old, "evicted for a new connection (unauthenticated)")
         if not admitted:
@@ -395,7 +372,6 @@ def run_server() -> int:
             continue
         with socks_lock:
             socks[key] = client_sock
-            addrs[key] = peer
         threading.Thread(target=serve, args=(key, client_sock, client_info),
                          name="SppClient", daemon=True).start()
 
