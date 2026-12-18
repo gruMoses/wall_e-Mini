@@ -118,9 +118,13 @@ class TestRecorderVideo(unittest.TestCase):
 
 class TestVideoWithGesturesDefault(unittest.TestCase):
 
-    def test_default_keeps_todays_camera_load(self):
-        # True adds a 1080p encoder next to hand tracking: measure first.
-        self.assertFalse(default_config.oak_recording.video_with_gestures)
+    def test_default_records_video_next_to_hand_tracking(self):
+        # Was False ("measure first"). Measured on the robot 2026-12-17
+        # 17:55-18:01, parked and disarmed, encoder next to hand tracking:
+        # detection latency median 0.183 s (0.181 s before), detections and
+        # depth 15 fps, RTK correction age 1.0 s, no stale frame. Kevin: on.
+        # Not measured yet: while a session records, and an RTK fix outdoors.
+        self.assertTrue(default_config.oak_recording.video_with_gestures)
 
 
 if __name__ == "__main__":
