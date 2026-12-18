@@ -1553,6 +1553,12 @@ class OakDepthReader:
         self._last_depth_recv_ts = 0.0
         self._depth_recv_count = 0
         self._depth_quality_reject_count = 0
+        # Corridor quality of the latest poll, written on EVERY poll, also
+        # when the reading is rejected and published as clear (the stats
+        # are not refreshed then). (monotonic ts, rejected, valid_pct,
+        # support_px) or None before the first poll. Read by the blind-depth
+        # floor (pi_app/control/blind_depth_floor.py, 2026-12-17).
+        self._corridor_quality: tuple | None = None
         # 2 s moving rates for the vision thread (2026-09-20): the 14:58 run
         # suggested the loop runs at 6-10 Hz in follow-me, not the 15 Hz
         # everything assumes, and nothing logged it.
@@ -1803,6 +1809,21 @@ class OakDepthReader:
         """Return rich depth ROI statistics. Thread-safe."""
         with self._lock:
             return self._depth_state.stats
+
+    def get_corridor_quality(self) -> "tuple[bool, float, int, float] | None":
+        """(rejected, valid_pct, support_px, age_s) of the latest depth poll, or None.
+
+        Written on every poll, also when the corridor reading is rejected for
+        too little valid depth and the distance is published as clear (the
+        DepthStats are not refreshed then). None before the first poll.
+        Thread-safe. Used by the blind-depth floor (2026-12-17).
+        """
+        with self._lock:
+            q = self._corridor_quality
+        if q is None:
+            return None
+        ts, rejected, valid_pct, support = q
+        return bool(rejected), float(valid_pct), int(support), time.monotonic() - ts
 
     def get_depth_reading(self) -> tuple[float, float, "DepthStats | None"]:
         """(min_distance_m, age_s, stats of THAT poll or None), in one lock. Thread-safe.
@@ -4347,6 +4368,13 @@ class OakDepthReader:
 
             if corridor_rejected:
                 self._corridor_persistence.reset()
+            # Blind-depth floor input: written before either publish path
+            # below, so a rejected ("clear") poll is visible too.
+            with self._lock:
+                self._corridor_quality = (
+                    time.monotonic(), bool(corridor_rejected),
+                    float(corridor_valid_pct), int(corridor_support_px),
+                )
 
             # Canonical YOLO person/animal stop tier — see
             # _apply_safety_tier_override. A "stop"-tier detection within

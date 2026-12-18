@@ -746,6 +746,47 @@ class ObstacleAvoidanceConfig:
     stale_timeout_s: float = 0.5
     stale_policy: str = "stop"   # fail-safe: stop when depth data is stale
     manual_stale_throttle_scale: float = 0.10  # MANUAL mode: slow (not stop) when depth is stale
+    # Blind-depth floor (2026-12-17, pi_app/control/blind_depth_floor.py,
+    # docs/blind_depth_floor.md). When the corridor REJECTS its reading
+    # (fewer than min_valid_pct valid pixels, or fewer than the support
+    # floor) the reader publishes "clear". On 2026-12-17 17:19:34-36 a gate
+    # at dusk gave corridor_valid_pct 0.0-2.1 for ~2 s at 15 fps and the
+    # throttle scale stayed 1.0. Kevin's decision: the AUTONOMOUS modes
+    # (FOLLOW_ME, WAYPOINT_NAV, GATE_PASS, route legs) stop when the
+    # corridor has been blind this long; MANUAL is unchanged. "Blind" is
+    # the corridor's own reject rule, not a new threshold. False removes the
+    # rule (the autonomous modes then drive on "clear" as before).
+    blind_depth_floor_enabled: bool = True
+    # Time the corridor must be blind before the stop. The same budget as
+    # stale_timeout_s (no depth at all stops the autonomous modes after
+    # 0.5 s): a blind corridor carries no more information than a stale one.
+    # 0.5 s at FOLLOW_ME's top ground speed (1.31 m/s) is 0.66 m, at its
+    # usual 0.9 m/s 0.45 m, at the waypoint and gate-pass speeds (~0.4 m/s)
+    # 0.2 m. A blink of one or two frames (67-133 ms) never reaches it.
+    # Replay (arm logs 2026-12-10..17, tools/blind_depth/, docs/
+    # blind_depth_floor.md): 1.0 s would cut the dusk engagements from 1.14
+    # to 0.42 a minute of driving but lets the robot drive 1.3 m blind at
+    # top speed; 0.3 s gives 1.45 a minute.
+    blind_depth_engage_s: float = 0.5
+    # A measured stretch shorter than this does not restart the blind count,
+    # so a corridor that flickers between rejected and measured (the
+    # reading published as clear on most polls) still engages. 0.2 s = 3
+    # polls at 15 fps.
+    blind_depth_gap_s: float = 0.2
+    # Release: every sample measured with at least this valid share
+    # (hysteresis above the corridor's own 8 percent floor: with 8 the dusk
+    # replay engaged 29 times instead of 21, because an open dusk corridor
+    # can sit at 8.0-8.5 percent for minutes, 2026-12-15 17:05) ...
+    blind_depth_release_valid_pct: float = 10.0
+    # ... for this long. The release then ramps through the slew limiter.
+    blind_depth_release_s: float = 0.5
+    # Forward scale cap while engaged in the autonomous modes: 0.0 = stop,
+    # the same as stale depth in the autonomous modes (stale_policy "stop").
+    # A pivot in place passes (forward part only, as at the 0.8 m stop).
+    blind_depth_autonomous_scale: float = 0.0
+    # At most one journal line per this many seconds for the rule's
+    # engage/release lines (the count of skipped changes is in the next one).
+    blind_depth_log_min_interval_s: float = 2.0
     safety_stop_radius_m: float = 0.8  # YOLO "stop" tier detections within this radius force min_distance->0 (applied in oak_depth depth poll)
     # Size backstop (2026-09-20, arm_20260920_154844.log): a genuinely close
     # person with no usable stereo still stops the robot. Shoulders 0.5 m at

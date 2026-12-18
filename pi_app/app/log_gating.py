@@ -500,6 +500,11 @@ def build_log_obj(
             # operator_only (+ reason), chain, chain_present, beyond_streak,
             # resolved, manual_carry.
             "person_stop_hold": telem.get("person_stop_hold"),
+            # Blind-depth floor (2026-12-17, docs/blind_depth_floor.md):
+            # engaged, applied (autonomous modes only), blind_s, release_s,
+            # event, and this tick's corridor_rejected / corridor_valid_pct
+            # (also on a rejected poll, when the stats above are not refreshed).
+            "blind_depth": telem.get("blind_depth"),
         }),
         "follow_me": round1({
             "tracking": telem.get("follow_me_tracking"),

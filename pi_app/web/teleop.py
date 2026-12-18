@@ -2656,6 +2656,8 @@ connect();
         if (!sh.operator_only) parts.push('person stop: waits until you are past 1 m');
         else parts.push('person stop (' + (sh.operator_only_reason || '?') + '): check around it, then flip FOLLOW_ME or the arm switch');
       }
+      var bd = robot.blind_depth;
+      if (bd && bd.applied) parts.push('camera blind (depth ' + (bd.corridor_valid_pct != null ? num(bd.corridor_valid_pct, 0) : '?') + ' %): stopped until depth returns');
       var fr = robot.follow_refused;
       if (fr && mode !== 'FOLLOW_ME') {
         var why = fr.reason === 'no_target' ? 'nobody in view'

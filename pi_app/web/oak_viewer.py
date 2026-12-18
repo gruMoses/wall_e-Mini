@@ -3127,6 +3127,23 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
             "animal_seen": bool(s.get("animal_seen")),
         }
 
+    def _blind_depth_brief():
+        """Blind-depth floor, the fields the phone shows, or None. Never raises."""
+        fn = getattr(controller, "get_blind_depth_status", None) if controller is not None else None
+        if not callable(fn):
+            return None
+        try:
+            s = fn()
+        except Exception:
+            return None
+        if not isinstance(s, dict):
+            return None
+        return {
+            "applied": bool(s.get("applied")),
+            "engaged": bool(s.get("engaged")),
+            "corridor_valid_pct": s.get("corridor_valid_pct"),
+        }
+
     @app.route("/api/drive/robot")
     def api_drive_robot():
         """Small status for the /drive app's MORE panel: mode, follow-me,
@@ -3161,6 +3178,8 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
             # Why FOLLOW_ME is not starting or not driving (2026-11-28).
             "follow_refused": _follow_refusal(),
             "stop_hold": _stop_hold_brief(),
+            # The autonomous modes stopped: the depth corridor sees too little (2026-12-17).
+            "blind_depth": _blind_depth_brief(),
             "gps": {
                 "fix": t.gps_fix,
                 "sats": t.gps_sats,

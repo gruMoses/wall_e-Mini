@@ -37,6 +37,7 @@ try:
     from pi_app.control.safety import SafetyEvent
     from pi_app.control.imu_steering import ImuSteeringCompensator
     from pi_app.control.obstacle_avoidance import ObstacleAvoidanceController
+    from pi_app.control.blind_depth_floor import CorridorQuality, FAIL_CLOSED_QUALITY
     from pi_app.control.follow_me import FollowMeController
     from pi_app.control.gesture_control import GestureStateMachine
     from pi_app.control.waypoint_nav import (
@@ -729,8 +730,27 @@ def run() -> int:
                     getattr(_share_stats, "corridor_near_px", 0) if _share_stats else 0,
                     getattr(_share_stats, "corridor_support_px", 0) if _share_stats else 0,
                 )
+                # Blind-depth floor input (2026-12-17): the latest poll's
+                # corridor quality, also for a rejected ("clear") reading. A
+                # reader without the method gives None (rule inactive); a
+                # failed read is blind (fail closed).
+                _cq = None
+                _cq_get = getattr(oak_reader, "get_corridor_quality", None)
+                if callable(_cq_get):
+                    try:
+                        _q = _cq_get()
+                        if _q is not None:
+                            _cq = CorridorQuality(
+                                rejected=bool(_q[0]), valid_pct=float(_q[1]),
+                                support_px=int(_q[2]), age_s=float(_q[3]),
+                            )
+                        else:
+                            _cq = FAIL_CLOSED_QUALITY
+                    except Exception:
+                        _cq = FAIL_CLOSED_QUALITY
                 controller.set_obstacle_data(
-                    dist_m, dist_age, near_share=_share, beyond_band_m=_beyond
+                    dist_m, dist_age, near_share=_share, beyond_band_m=_beyond,
+                    corridor_quality=_cq,
                 )
                 try:
                     _det_present = detection_drops_mute(

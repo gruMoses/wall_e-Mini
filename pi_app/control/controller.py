@@ -26,6 +26,10 @@ from pi_app.control.state import DriveCommand, AutonomyCommand
 from pi_app.control.imu_steering import ImuSteeringCompensator
 from pi_app.control.obstacle_avoidance import ObstacleAvoidanceController
 from pi_app.control.netting_mute import NettingMute
+from pi_app.control.blind_depth_floor import (
+    BlindDepthFloor,
+    CorridorQuality,
+)
 from pi_app.control.follow_me import FollowMeController, PersonDetection
 from pi_app.control.camera_start_hold import CameraStartHold
 from pi_app.control.gesture_control import (
@@ -391,6 +395,29 @@ class Controller:
             band_watch_memory_s=float(getattr(_oa_cfg, "netting_mute_band_watch_memory_s", 1.0)),
         )
         self._netting_partial_cap = float(getattr(_oa_cfg, "netting_mute_partial_cap", 0.60))
+        # Blind-depth floor (2026-12-17, pi_app/control/blind_depth_floor.py):
+        # the autonomous modes stop when the corridor has rejected its reading
+        # (too little valid depth, published as clear) for engage_s. Ticked in
+        # every mode; applied in the autonomous modes only. MANUAL unchanged.
+        self._blind_depth = BlindDepthFloor(
+            enabled=bool(getattr(_oa_cfg, "blind_depth_floor_enabled", False)),
+            engage_s=float(getattr(_oa_cfg, "blind_depth_engage_s", 0.5)),
+            gap_s=float(getattr(_oa_cfg, "blind_depth_gap_s", 0.2)),
+            release_valid_pct=float(getattr(_oa_cfg, "blind_depth_release_valid_pct", 10.0)),
+            release_s=float(getattr(_oa_cfg, "blind_depth_release_s", 0.5)),
+            stale_s=float(getattr(_oa_cfg, "stale_timeout_s", 0.5)),
+        )
+        self._blind_depth_scale = max(0.0, min(1.0, float(
+            getattr(_oa_cfg, "blind_depth_autonomous_scale", 0.0))))
+        self._blind_depth_log_interval_s = float(
+            getattr(_oa_cfg, "blind_depth_log_min_interval_s", 2.0))
+        # None = no quality source (no OAK reader, unit tests): rule inactive.
+        self._corridor_quality: Optional[CorridorQuality] = None
+        self._blind_depth_applied = False
+        self._blind_depth_last_log: Optional[float] = None
+        self._blind_depth_log_skipped = 0
+        self._blind_depth_status: dict = {"enabled": self._blind_depth.enabled, "engaged": False,
+                                          "applied": False}
         self._obstacle_near_share: float | None = None
         self._obstacle_beyond_band_m: float | None = None
         self._detection_present = False
@@ -696,6 +723,7 @@ class Controller:
     def set_obstacle_data(
         self, distance_m: float, age_s: float, near_share: float | None = None,
         beyond_band_m: float | None = None,
+        corridor_quality: Optional[CorridorQuality] = None,
     ) -> None:
         """Feed latest depth reading from OakDepthReader.
 
@@ -706,9 +734,13 @@ class Controller:
         ``beyond_band_m``: the corridor reading beyond netting_mute_band_m
         from the SAME depth poll as ``distance_m`` (None when unknown or
         from another poll): what MANUAL slows on while the mute is engaged.
+        ``corridor_quality``: the latest poll's corridor quality for the
+        blind-depth floor. None = no quality source (the rule is inactive);
+        a failed read must pass blind_depth_floor.FAIL_CLOSED_QUALITY.
         """
         self._obstacle_distance_m = distance_m
         self._obstacle_age_s = age_s
+        self._corridor_quality = corridor_quality
         self._obstacle_near_share = near_share
         self._obstacle_beyond_band_m = beyond_band_m
 
@@ -1079,6 +1111,67 @@ class Controller:
         elif self._det_floor_reason is not None:
             _logger.warning("person detections live again: stale floor lifted (slew ramps)")
         self._det_floor_reason = reason
+
+    def _apply_blind_depth_floor(self, mono_now: float, scale: float, telemetry: dict) -> float:
+        """Tick the blind-depth floor; cap ``scale`` while it is engaged in an
+        autonomous mode. MANUAL: ``scale`` is returned unchanged (the same
+        object), whatever the corridor (Kevin, 2026-12-17)."""
+        st = self._blind_depth.update(mono_now, self._corridor_quality)
+        applied = bool(st.engaged and self._is_autonomous_mode())
+        if applied:
+            scale = min(scale, self._blind_depth_scale)
+        self._note_blind_depth(mono_now, applied, st)
+        q = self._corridor_quality
+        status = st.as_dict()
+        status.update({
+            "enabled": self._blind_depth.enabled,
+            "applied": applied,
+            "corridor_rejected": None if q is None else bool(q.rejected),
+            "corridor_valid_pct": None if q is None else round(float(q.valid_pct), 1),
+        })
+        self._blind_depth_status = status
+        telemetry["blind_depth"] = status
+        return scale
+
+    def _note_blind_depth(self, mono_now: float, applied: bool, st) -> None:
+        """Journal line when the blind-depth stop starts or ends in an
+        autonomous mode. At most one line per blind_depth_log_min_interval_s;
+        changes in between are counted in the next line, which always gives
+        the current state."""
+        if applied != self._blind_depth_applied:
+            self._blind_depth_log_skipped += 1
+            self._blind_depth_applied = applied
+        if self._blind_depth_log_skipped == 0:
+            return
+        last = self._blind_depth_last_log
+        if last is not None and (mono_now - last) < self._blind_depth_log_interval_s:
+            return
+        extra = ""
+        if self._blind_depth_log_skipped > 1:
+            extra = " (%d changes since the last line)" % self._blind_depth_log_skipped
+        q = self._corridor_quality
+        vp = "?" if q is None else "%.1f" % float(q.valid_pct)
+        if applied:
+            _logger.warning(
+                "blind depth floor ENGAGED in %s: corridor blind %.1f s (valid %s %%), "
+                "forward stopped until depth returns%s",
+                self._mode, st.blind_s, vp, extra,
+            )
+        else:
+            _logger.warning(
+                "blind depth floor released (%s, corridor valid %s %%); the release ramps%s",
+                "depth measured again" if not st.engaged else "left the autonomous mode",
+                vp, extra,
+            )
+        self._blind_depth_last_log = mono_now
+        self._blind_depth_log_skipped = 0
+
+    def get_blind_depth_status(self) -> dict:
+        """Last blind-depth floor status (for the phone panel). Never raises."""
+        try:
+            return dict(self._blind_depth_status)
+        except Exception:
+            return {"engaged": False, "applied": False}
 
     def _merge_vision_telemetry(self, telemetry: dict) -> None:
         """Stamp vision age/stale when the gate is active. No-op otherwise."""
@@ -5591,6 +5684,9 @@ class Controller:
                 muted_distance_m=_muted_dist,
                 muted_scale_cap=_muted_cap,
             )
+            # Blind-depth floor: after every other law, as a cap (min), so
+            # nothing gets looser; MANUAL never reaches the min().
+            obstacle_scale = self._apply_blind_depth_floor(mono_now, obstacle_scale, telemetry)
             if is_forward_motion:
                 # Scale only the common-mode (forward) component; preserve the
                 # differential (yaw) so pivots-during-forward don't distort.
