@@ -84,8 +84,9 @@ def test_conn_table_outsider_cannot_hold_the_phone_out():
     t = spp.ConnTable()
     assert t.admit("x1", 0.0) == (True, [])
     assert t.admit("x2", 0.1) == (True, [])
-    # The phone connects: the oldest unauthenticated connection goes.
-    ok, ev = t.admit("phone", 0.2)
+    # The phone connects: the oldest unauthenticated connection that is at
+    # least MIN_EVICT_AGE_S old goes.
+    ok, ev = t.admit("phone", 1.2)
     assert ok and ev == ["x1"]
     t.mark_authed("phone")
     # The outsider reconnects again and again: only his own connections go.
@@ -124,6 +125,46 @@ def test_conn_table_one_slot_only_authenticated_can_hold():
         t.admit("u%d" % i, float(i))
     unauth = [k for k, v in t._conns.items() if not v[1]]
     assert len(unauth) == spp.MAX_UNAUTH < spp.MAX_CLIENTS
+
+
+def test_conn_table_outsiders_cannot_evict_a_phone_in_its_handshake():
+    """Second review: two outsider connections opened while the phone runs
+    its handshake used to evict it as the oldest unauthenticated one; a loop
+    repeated that for ever. Now a connection younger than MIN_EVICT_AGE_S is
+    never evicted, and the outsider is refused instead."""
+    assert spp.MIN_EVICT_AGE_S == 1.0
+    t = spp.ConnTable()
+    now = 0.0
+    attempts = 0
+    # The outsider loops: a new connection every 50 ms, for 5 rounds of a
+    # phone that needs 400 ms to authenticate.
+    for rnd in range(5):
+        phone = "phone%d" % rnd
+        ok, ev = t.admit(phone, now)
+        if not ok:
+            # Both unauthenticated slots held by young outsiders: the page
+            # retries after 0.5 s; by then they are evictable.
+            now += 0.5
+            ok, ev = t.admit(phone, now)
+        assert ok, rnd
+        t_auth = now + 0.4
+        while now < t_auth:
+            now += 0.05
+            attempts += 1
+            ok2, ev2 = t.admit("x%d" % attempts, now)
+            assert phone not in ev2
+        t.mark_authed(phone)
+        t.remove(phone)   # the page reloads: the next round starts over
+    assert attempts > 30
+
+
+def test_conn_table_refusal_evicts_nothing():
+    t = spp.ConnTable()
+    t.admit("a", 0.0)
+    t.admit("b", 0.5)
+    assert t.admit("c", 0.6) == (False, [])
+    assert set(t._conns) == {"a", "b"}
+    assert t.admit("c", 1.1) == (True, ["a"])
 
 
 class _ChoppySock:

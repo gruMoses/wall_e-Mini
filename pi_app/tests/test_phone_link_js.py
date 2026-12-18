@@ -105,3 +105,22 @@ def test_indicator_no_longer_trusts_an_open_socket():
     # The old fallback ("LINK UP" while a silent link stayed open) is gone.
     assert "'LINK UP'" not in _DRIVE_HTML.split("/* PURE:end */")[1]
     assert "connected = wsOpen ||" not in _DRIVE_HTML
+
+
+def test_status_counter_take_rule():
+    r = run_js(
+        "return ["
+        " scTake(5, null, 0, 1000),"        # first counter
+        " scTake(6, 5, 900, 1000),"         # newer
+        " scTake(4, 5, 900, 1000),"         # older (a slow link's late status)
+        " scTake(0, 65535, 900, 1000),"     # wrap: newer
+        " scTake(65535, 0, 900, 1000),"     # wrap: older
+        " scTake(3, 40000, 100, 1500),"     # held one too old (robot restarted)
+        " scTake(undefined, 5, 900, 1000)"  # status without a counter
+        "];")
+    assert r == [True, True, False, True, False, True, False]
+
+
+def test_arm_ready_needs_a_recent_status():
+    r = run_js("return [armReady(1000, 0), armReady(1000, 900), armReady(2000, 900)];")
+    assert r == [False, True, False]

@@ -33,6 +33,7 @@ TOKEN = "test-token-not-real"
 class Clock:
     def __init__(self):
         self.t = 100.0
+        self.hub = None   # the robot hub whose statuses a live Phone hears
 
     def __call__(self):
         return self.t
@@ -55,6 +56,7 @@ def make(**kw):
     motor = Motor()
     s = TeleopSession(command_sink=motor, require_rc_arm=False, now_fn=clock, **kw)
     hub = PhoneLinkHub(s, now_fn=clock)
+    clock.hub = hub
     hub.open_link(PID, LINK_WIFI, "ws-1")
     hub.open_link(PID, LINK_BT, "bt-1")
     return s, hub, motor, clock
@@ -63,14 +65,33 @@ def make(**kw):
 class Phone:
     """The page: one sequence counter for every message, ``t`` from its own
     monotonic clock (performance.now(), ms), which runs ``offset_s`` behind
-    the robot's and ``rate`` times as fast."""
+    the robot's and ``rate`` times as fast.
 
-    def __init__(self, clock=None, offset_s=-37.0, rate=1.0, pid=PID):
+    Round-trip age bound: a ``live`` phone hears a status from the robot's
+    hub every STATUS_PERIOD_S (robot time) while it sends, with no downlink
+    delay, and tags each frame with the newest status counter (``sc``) and
+    how long it has held it on its own clock (``sh``, ms, floored)."""
+
+    STATUS_PERIOD_S = 0.2
+
+    def __init__(self, clock=None, offset_s=-37.0, rate=1.0, pid=PID, live=True):
         self.seq = 1
         self.clock = clock
         self.offset_s = offset_s
         self.rate = rate
         self.pid = pid
+        self.live = live
+        self.sc = None
+        self.sc_at_ms = None
+        self._last_rx = None
+
+    def receive_status(self, sc=None):
+        """A status arrives now (``sc`` given, or stamped by the hub now)."""
+        if sc is None:
+            sc = self.clock.hub.stamp_status(self.pid)
+        self.sc = sc
+        self.sc_at_ms = self.t_ms()
+        self._last_rx = self.clock.t if self.clock is not None else None
 
     def t_ms(self):
         if self.clock is None:
@@ -78,7 +99,14 @@ class Phone:
         return (self.clock.t * self.rate + self.offset_s) * 1000.0
 
     def msg(self, mtype, **kw):
+        if (self.live and self.clock is not None and self.clock.hub is not None
+                and (self._last_rx is None
+                     or self.clock.t - self._last_rx >= self.STATUS_PERIOD_S - 1e-9)):
+            self.receive_status()
         m = {"type": mtype, "pid": self.pid, "seq": self.seq, "t": self.t_ms()}
+        if self.sc is not None:
+            m["sc"] = self.sc
+            m["sh"] = max(0, int(self.t_ms() - self.sc_at_ms))
         m.update(kw)
         self.seq += 1
         return m
@@ -186,9 +214,13 @@ def test_deadman_numbers_unchanged():
 
 def test_bad_sequence_numbers_are_not_executed():
     s, hub, motor, clock = make()
-    for bad in (None, -1, "7", True, 1.5, 2 ** 60):
+    # Absent: refused. A wrong type or range is malformed at the edge
+    # (second review): dropped and counted, never executed.
+    m = {"type": "arm", "pid": PID, "hold_ms": 600}
+    assert hub.handle(PID, LINK_WIFI, m) == "bad_seq"
+    for bad in (-1, "7", True, 1.5, 2 ** 60):
         m = {"type": "arm", "pid": PID, "seq": bad, "hold_ms": 600}
-        assert hub.handle(PID, LINK_WIFI, m) == "bad_seq"
+        assert hub.handle(PID, LINK_WIFI, m) == "malformed"
     assert not s.armed
 
 
@@ -253,6 +285,7 @@ def test_clear_estop_logs_and_keeps_rc_gate(caplog):
     s = TeleopSession(command_sink=Motor(), rc_state_provider=lambda: rc["v"],
                       require_rc_arm=False, now_fn=clock)
     hub = PhoneLinkHub(s, now_fn=clock)
+    clock.hub = hub
     hub.open_link(PID, LINK_BT, "bt-1")
     ph = Phone(clock)
     caplog.set_level(logging.WARNING)
@@ -571,11 +604,11 @@ def test_review_old_neutral_stops_but_does_not_feed_the_deadman():
     assert s.tick() == "deadman_paused"
 
 
-def test_review_first_frame_of_a_new_page_is_accepted():
+def test_review_first_frame_after_a_status_is_accepted():
     s, hub, motor, clock = make()
     ph = Phone(clock, offset_s=-1234.5)
     assert hub.handle(PID, LINK_WIFI, ph.msg("arm", hold_ms=600)) == "armed"
-    # A reloaded page: new phone id, its own clock offset from its first frame.
+    # A reloaded page: new phone id; it heard one status first.
     other = "00112233445566ff"
     hub.open_link(other, LINK_WIFI, "ws-new")
     ph2 = Phone(clock, offset_s=+99.0, pid=other)
@@ -612,9 +645,9 @@ def test_review_age_counters_in_status_and_journal(caplog):
     assert "1 too old" in caplog.text
 
 
-def test_review_frame_without_a_phone_time_is_old():
+def test_review_frame_without_a_status_counter_is_old():
     s, hub, motor, clock = make()
-    m = {"type": "arm", "pid": PID, "seq": 1, "hold_ms": 600}
+    m = {"type": "arm", "pid": PID, "seq": 1, "t": 5.0, "hold_ms": 600}
     assert hub.handle(PID, LINK_WIFI, m) == "too_old"
     assert not s.armed
 
@@ -744,13 +777,29 @@ def _wait(cond, timeout=3.0):
     return False
 
 
+def _ws_phone(ws):
+    """A page on a real WebSocket: its first tagged frame binds the phone id,
+    then it takes the status counter from the first status that has one."""
+    import time as _t
+    ph = Phone(live=False)
+    ph.t_ms = lambda: _t.monotonic() * 1000.0
+    ws.send(json.dumps(ph.msg("hb")))      # too old (no counter yet): binds the pid
+    end = _t.monotonic() + 3.0
+    while _t.monotonic() < end:
+        st = json.loads(ws.receive(timeout=2))
+        if st.get("type") == "status" and st.get("sc") is not None:
+            ph.sc = st["sc"]
+            ph.sc_at_ms = ph.t_ms()
+            return ph
+    raise AssertionError("no status with a counter")
+
+
 def test_review_real_websocket_binds_a_phone_and_close_respects_other_links():
     s, hub, srv, url, sw = _ws_server()
     try:
         import time as _t
         ws = sw.Client.connect(url)
-        ph = Phone()
-        ph.t_ms = lambda: _t.monotonic() * 1000.0
+        ph = _ws_phone(ws)
         ws.send(json.dumps(ph.msg("arm", hold_ms=600)))
         assert _wait(lambda: s.armed)
         st = json.loads(ws.receive(timeout=2))
@@ -774,8 +823,7 @@ def test_review_real_websocket_close_of_the_only_link_disarms():
     try:
         import time as _t
         ws = sw.Client.connect(url)
-        ph = Phone()
-        ph.t_ms = lambda: _t.monotonic() * 1000.0
+        ph = _ws_phone(ws)
         ws.send(json.dumps(ph.msg("arm", hold_ms=600)))
         assert _wait(lambda: s.armed)
         ws.close()
@@ -828,3 +876,230 @@ def test_review_listener_caps_connections_and_closes_an_idle_link(monkeypatch):
         c.close()
     finally:
         lst.stop()
+
+
+# ===========================================================================
+# 2026-12-17 second review: round-trip age bound, edge validation
+# ===========================================================================
+
+def _drive_live(hub, s, clock, ph, secs, left=0.5, link=LINK_WIFI):
+    """A live link: the phone hears a status every 0.2 s, frames land at once."""
+    out = []
+    for _ in range(int(round(secs / 0.066))):
+        clock.t += 0.066
+        if ph._last_rx is None or clock.t - ph._last_rx >= Phone.STATUS_PERIOD_S:
+            ph.receive_status()
+        out.append(hub.handle(PID, link, ph.msg("drive", left=left, right=left)))
+        s.tick()
+    return out
+
+
+@pytest.mark.parametrize("phone_clock_runs", [False, True])
+def test_rt_suspended_phone_can_arm_and_drive_within_one_status_period(phone_clock_runs):
+    s, hub, motor, clock = make()
+    ph = Phone(clock, live=False)
+    ph.receive_status()
+    arm(hub, ph)
+    assert "accepted" in _drive_live(hub, s, clock, ph, 1.0)
+    # Android suspends the page for 2 minutes. performance.now() may stop
+    # (phone_clock_runs False) or run on; no status reaches the page.
+    clock.t += 120.0
+    if not phone_clock_runs:
+        ph.offset_s -= 120.0
+    s.tick()
+    assert not s.armed                       # the deadman disarmed it
+    # Woken, before any new status: frames carry the old counter.
+    assert hub.handle(PID, LINK_WIFI, ph.msg("hb")) == "too_old"
+    assert hub.handle(PID, LINK_WIFI, ph.msg("arm", hold_ms=600)) == "too_old"
+    assert not s.armed
+    # One status period later a status arrives (no reload, same phone id).
+    clock.t += Phone.STATUS_PERIOD_S
+    ph.receive_status()
+    clock.t += 0.02
+    assert hub.handle(PID, LINK_WIFI, ph.msg("arm", hold_ms=600)) == "armed"
+    clock.t += 0.05
+    hub.handle(PID, LINK_WIFI, ph.msg("drive", left=0.0, right=0.0))
+    res = _drive_live(hub, s, clock, ph, 0.5)
+    assert res[-1] == "accepted" and s.tick() == "driving"
+
+
+@pytest.mark.parametrize("downlink_delay_s", [2.0, 0.0])
+def test_rt_standing_two_second_queue_never_becomes_acceptable(downlink_delay_s):
+    s, hub, motor, clock = make()
+    ph = Phone(clock, live=False)
+    ph.receive_status()
+    arm(hub, ph)
+    hub.handle(PID, LINK_WIFI, ph.msg("drive", left=0.0, right=0.0))
+    # From now on every frame lands 2 s after the phone sent it (a standing
+    # queue), for 60 s; statuses reach the phone after downlink_delay_s.
+    up, down = [], []
+    results = []
+    next_status = clock.t
+    end = clock.t + 60.0
+    while clock.t < end:
+        clock.t += 0.033
+        if clock.t >= next_status:
+            down.append((clock.t + downlink_delay_s, hub.stamp_status(PID)))
+            next_status += 0.2
+        while down and down[0][0] <= clock.t:
+            ph.receive_status(down.pop(0)[1])
+        up.append((clock.t + 2.0, ph.msg("hb")))
+        up.append((clock.t + 2.0, ph.msg("drive", left=0.8, right=0.8)))
+        while up and up[0][0] <= clock.t:
+            results.append(hub.handle(PID, LINK_WIFI, up.pop(0)[1]))
+        s.tick()
+        assert motor.last == NEUTRAL or motor.last is None
+    assert results and set(results) == {"too_old"}
+    assert not s.armed                       # nothing fed the deadman
+    assert hub.link_status(PID)[LINK_WIFI]["max_age_ms"] == 0
+
+
+def test_rt_counter_the_robot_never_sent_is_old():
+    s, hub, motor, clock = make()
+    ph = Phone(clock, live=False)
+    sc = hub.stamp_status(PID)
+    ph.receive_status((sc + 7) % pl.STATUS_COUNTER_MOD)   # never sent
+    assert hub.handle(PID, LINK_WIFI, ph.msg("arm", hold_ms=600)) == "too_old"
+    ph.receive_status(sc)
+    assert hub.handle(PID, LINK_WIFI, ph.msg("arm", hold_ms=600)) == "armed"
+
+
+def test_rt_replayed_old_frame_with_a_once_valid_counter_is_old():
+    s, hub, motor, clock = make()
+    ph = Phone(clock, live=False)
+    ph.receive_status()
+    arm(hub, ph)
+    clock.t += 0.05
+    fwd = ph.msg("drive", left=0.9, right=0.9)
+    assert hub.handle(PID, LINK_WIFI, dict(fwd)) == "accepted"
+    # The same frame replayed later: late by sequence number.
+    clock.t += 3.0
+    assert hub.handle(PID, LINK_BT, dict(fwd)) == "late"
+    # Replayed with a newer sequence number: the counter is still in the
+    # ring but 3 s old, so the bound is over 0.25 s.
+    r = dict(fwd); r["seq"] = ph.seq + 5
+    assert hub.handle(PID, LINK_BT, r) == "too_old"
+    # After the ring moved on the counter is unknown, whatever the hold says.
+    for _ in range(pl.STATUS_RING + 1):
+        hub.stamp_status(PID)
+    r2 = dict(fwd); r2["seq"] = ph.seq + 6; r2["sh"] = 2900
+    assert hub.handle(PID, LINK_BT, r2) == "too_old"
+    assert hub.link_status(PID)[LINK_BT]["too_old"] == 2
+
+
+@pytest.mark.parametrize("sh", [-1, pl.STATUS_HOLD_MAX_MS + 1, 10 ** 6])
+def test_rt_implausible_hold_is_old(sh):
+    s, hub, motor, clock = make()
+    ph = Phone(clock, live=False)
+    ph.receive_status()
+    m = ph.msg("arm", hold_ms=600)
+    m["sh"] = sh
+    assert hub.handle(PID, LINK_WIFI, m) == "too_old"
+    assert not s.armed
+
+
+def test_rt_hold_longer_than_the_time_since_the_status_is_old():
+    s, hub, motor, clock = make()
+    ph = Phone(clock, live=False)
+    ph.receive_status()
+    clock.t += 0.1
+    m = ph.msg("arm", hold_ms=600)
+    m["sh"] = 400            # claims 400 ms since a status sent 100 ms ago
+    assert hub.handle(PID, LINK_WIFI, m) == "too_old"
+
+
+def test_rt_bound_is_age_plus_downlink():
+    s, hub, motor, clock = make()
+    ph = Phone(clock, live=False)
+    sc = hub.stamp_status(PID)
+    clock.t += 0.08                     # downlink 80 ms
+    ph.receive_status(sc)
+    clock.t += 0.15                     # the page holds it 150 ms, then sends
+    m = ph.msg("arm", hold_ms=600)
+    clock.t += 0.03                     # uplink 30 ms
+    assert hub.handle(PID, LINK_WIFI, m) == "armed"
+    assert hub.link_status(PID)[LINK_WIFI]["max_age_ms"] in (110, 111)
+
+
+def test_rt_status_counter_wraps_and_ring_is_bounded():
+    s, hub, motor, clock = make()
+    hub._phones[PID].next_sc = pl.STATUS_COUNTER_MOD - 2
+    seen = [hub.stamp_status(PID) for _ in range(4)]
+    assert seen == [pl.STATUS_COUNTER_MOD - 2, pl.STATUS_COUNTER_MOD - 1, 0, 1]
+    for _ in range(500):
+        hub.stamp_status(PID)
+    assert len(hub._phones[PID].status_sent) == pl.STATUS_RING
+
+
+def test_rt_status_rate_keeps_the_hold_well_under_its_limit():
+    # 5 statuses a second per link: the hold stays near 200 ms, far under
+    # the 1 s limit, so the status period only delays a woken phone.
+    assert pl.BT_STATUS_HZ == 5.0
+    assert 1000.0 / pl.BT_STATUS_HZ * 3 < pl.STATUS_HOLD_MAX_MS
+
+
+def test_rt_page_waits_for_a_status_before_arm_and_tags_frames():
+    assert "if (!armReady(performance.now(), scAt)) { renderArm(); return; }" in _DRIVE_HTML
+    assert "armEl.textContent = 'WAITING FOR ROBOT STATUS';" in _DRIVE_HTML
+    assert "o.sh = Math.max(0, Math.floor(performance.now() - scAt));" in _DRIVE_HTML
+    assert "if (scTake(m.sc, scCur, scAt, statusAt[link]))" in _DRIVE_HTML
+
+
+# -- 3. every field checked once at the edge --------------------------------
+
+def test_edge_old_neutral_with_a_string_time_is_malformed_not_an_exception():
+    s, hub, motor, clock = make()
+    ph = Phone(clock)
+    arm(hub, ph)
+    m = ph.msg("drive", left=0.0, right=0.0)
+    m["t"] = "12"
+    clock.t += 0.6
+    assert hub.handle(PID, LINK_WIFI, m) == "malformed"
+    assert hub.link_status(PID)[LINK_WIFI]["malformed"] == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("left", "0.5"), ("left", float("nan")), ("right", True), ("right", [1]),
+    ("t", "x"), ("t", float("inf")), ("sc", -1), ("sc", 1 << 16), ("sc", "3"),
+    ("sh", "10"), ("sh", True), ("seq", "5"), ("hold_ms", "600"),
+    ("rc_in_hand", "yes"), ("level", 7), ("level", "x" * 100),
+])
+def test_edge_every_field_is_typed(field, value):
+    s, hub, motor, clock = make()
+    ph = Phone(clock)
+    arm(hub, ph)
+    for mtype, extra in (("drive", {"left": 0.3, "right": 0.3}),
+                         ("arm", {"hold_ms": 600, "rc_in_hand": False}),
+                         ("speed", {"level": "fast"}), ("hb", {})):
+        m = ph.msg(mtype, **extra)
+        if field not in m and field not in ("t", "sc", "sh", "seq"):
+            continue
+        m[field] = value
+        assert hub.handle(PID, LINK_WIFI, m) == "malformed", (mtype, field)
+
+
+def test_edge_unknown_type_and_non_dict_are_malformed():
+    s, hub, motor, clock = make()
+    assert hub.handle(PID, LINK_WIFI, {"type": "fly", "seq": 1}) == "malformed"
+    assert hub.handle(PID, LINK_WIFI, ["hb"]) == "malformed"
+    assert hub.handle(PID, LINK_WIFI, None) == "malformed"
+
+
+@pytest.mark.parametrize("mtype", ["estop", "disarm"])
+def test_edge_a_stop_with_garbage_fields_still_stops(mtype):
+    s, hub, motor, clock = make()
+    ph = Phone(clock)
+    arm(hub, ph)
+    m = {"type": mtype, "pid": PID, "seq": "x", "t": "y", "sc": "z", "sh": [1]}
+    assert hub.handle(PID, LINK_BT, m) == mtype
+    assert not s.armed
+    if mtype == "estop":
+        assert s.estop_latched
+
+
+def test_edge_normalize_frame_values():
+    f = pl.normalize_frame({"type": "drive", "seq": 3.0, "left": 2.0, "right": -7,
+                            "sc": 9, "sh": 12.5, "t": 1})
+    assert f == {"type": "drive", "seq": 3, "t": 1.0, "sc": 9, "sh": 12.5,
+                 "left": 1.0, "right": -1.0}
+    assert pl.normalize_frame({"type": "arm", "seq": 1, "hold_ms": -5}) is None

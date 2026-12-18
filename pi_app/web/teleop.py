@@ -1047,6 +1047,9 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
                 st["links"] = hub.link_status(pid)
             except Exception:
                 logger.exception("phone link status failed")
+            # Status counter for the round-trip age bound (phone_link.py):
+            # stamped last, right before the caller sends it.
+            st["sc"] = hub.stamp_status(pid)
         return st
 
     if phone_bt_link:
@@ -2082,6 +2085,7 @@ const TOKEN = resolveToken();
 let ws = null, connected = false;   /* connected: some link (Wi-Fi or Bluetooth) is up */
 let wsOpen = false;
 let rtt = null, lastSt = {}, seq = 1;
+var scCur = null, scAt = 0;   /* newest status counter held, and when it came */
 /* Two links (2026-12-17, docs/phone_bluetooth_link_design.md): every message
    carries this page's phone id and one sequence number for all message
    types, and goes out on every link that is up. The robot executes the
@@ -2132,6 +2136,21 @@ function linkView(now, atWifi, atBt, t0) {
     overlay: !up && now - t0 > 2000
   };
 }
+/* Round-trip age bound (2026-12-17 second review, phone_link.py): every
+   status carries a counter sc; every frame carries the newest counter the
+   page holds and how long it has held it (sh, ms). Take a status counter
+   when it is newer (16-bit wrap), or when the one held is too old to use
+   (over SC_HOLD_MAX_MS: also covers a restarted robot). */
+var SC_HOLD_MAX_MS = 1000;
+function scTake(c, cur, at, now) {
+  if (typeof c !== 'number') return false;
+  if (cur == null || !(at > 0) || now - at > SC_HOLD_MAX_MS) return true;
+  var d = (c - cur) & 0xffff;
+  return d > 0 && d < 0x8000;
+}
+/* ARM is only worth sending with a status counter that is still usable
+   (the robot drops an arm whose hold is over 1 s, or that has none). */
+function armReady(now, at) { return at > 0 && now - at < SC_HOLD_MAX_MS - 200; }
 /* PURE:end */
 let leftV = 0, rightV = 0;   // mixed arcade values, sent as tank protocol
 let stickX = 0, stickY = 0;  // raw joystick axes [-1,1]
@@ -2180,10 +2199,12 @@ function updateConnected() {
   if (connected && downShown) { downShown = false; hideOverlay(); }
   if (v.overlay && !downShown) { downShown = true; showOverlay('disconnected'); }
   renderConn();
+  renderArm();   /* "WAITING FOR ROBOT STATUS" follows the status counter's age */
 }
 setInterval(updateConnected, 250);
 function onStatus(m, link) {
   statusAt[link] = performance.now();
+  if (scTake(m.sc, scCur, scAt, statusAt[link])) { scCur = m.sc; scAt = statusAt[link]; }
   if (!connected) updateConnected();
   var wasArmed = lastSt.armed;
   lastSt = m;
@@ -2220,6 +2241,10 @@ function send(o) {
   o.pid = PID;
   o.seq = seq++;
   if (o.t == null) o.t = performance.now();
+  if (scCur != null) {   /* floor: a hold too short only makes the bound longer */
+    o.sc = scCur;
+    o.sh = Math.max(0, Math.floor(performance.now() - scAt));
+  }
   var line = JSON.stringify(o);
   if (ws && ws.readyState === 1) { try { ws.send(line); } catch(_) {} }
   if (window.__btSend) window.__btSend(line, btKind(o));
@@ -2424,6 +2449,7 @@ function cancelHold() {
 armEl.addEventListener('pointerdown', function(e) {
   e.preventDefault();
   if (lastSt.armed || lastSt.estop_latched || isHolding) return;
+  if (!armReady(performance.now(), scAt)) { renderArm(); return; }
   isHolding = true;
   holdStart = performance.now();
   armEl.classList.add('arming');
@@ -2433,6 +2459,7 @@ armEl.addEventListener('pointerdown', function(e) {
   holdTmr = setTimeout(function() {
     holdTmr  = null;
     isHolding = false;
+    if (!armReady(performance.now(), scAt)) { cancelHold(); return; }
     justArmed = true;
     armPending = true;
     send({type:'arm',
@@ -2481,6 +2508,12 @@ function renderArm() {
   } else if (lastSt.estop_latched) {
     armEl.textContent = 'CLEAR E-STOP FIRST';
     armEl.disabled = true;
+  } else if (!armReady(performance.now(), scAt)) {
+    /* No fresh status yet (page start, a phone that just woke): the robot
+       would drop the arm as too old. Wait for a status on any link. */
+    armEl.textContent = 'WAITING FOR ROBOT STATUS';
+    armEl.disabled = true;
+    setRing(0);
   } else {
     armEl.textContent = 'HOLD TO ARM';
     armEl.disabled = false;

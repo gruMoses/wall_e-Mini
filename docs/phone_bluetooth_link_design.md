@@ -43,20 +43,27 @@ Choice: Web Serial over Bluetooth RFCOMM. It reuses the SPP server and its SDP r
 - A page that does not tag its messages (an old cached page) takes the old WebSocket path unchanged.
 - Sequence bound: a number more than `SEQ_SLACK` (1000) + `SEQ_RATE_PER_S` (200/s) x the time since the last accepted one ahead is refused; the page sends at most about 50 a second. An E-STOP or disarm with such a number still runs but does not move the counter, so one bad number cannot lock a phone id out.
 
-### 3.1a Age filter (review 2026-12-17)
+### 3.1a Age filter (review 2026-12-17; round-trip bound since the second review)
 
 - Sequence numbers alone let a backlog drive: both links stall for seconds, the backlog arrives in order, its heartbeat marks the link fresh, its neutral ends the link hold, and its seconds-old forward frames run.
-- `t` is the page's `performance.now()` (monotonic, ms), never the wall clock.
-- Per phone id the robot estimates the phone clock offset: the smallest (arrival - `t`) over the last 60 one-second buckets that had traffic (`CLOCK_WINDOW_BUCKETS`). Only seconds with traffic count, so a stall of any length never ages out the good samples taken before it: a backlog after a 20 s RFCOMM stall still looks 20 s old.
-- Age of a frame = (arrival - `t`) - offset. Over `STALE_FRAME_S` = 0.25 s (half the 500 ms deadman; never above it) the frame is old:
+- First version (replaced): a phone clock offset estimated as the smallest (arrival - `t`) over the last minute. The second review found two holes: a phone whose `performance.now()` stops while Android suspends the page looked seconds old for a minute after waking (no arm, no drive, until a reload); and a link with a standing 2 s queue for 60 s became the new zero, so 2 s old frames passed. The estimator is removed, not kept as a diagnostic: a relative estimate that can be wrong both ways is a trap for the next change, and the round-trip bound plus the gap counters already show the delays.
+- Now (`PhoneLinkHub._age_bound`, `stamp_status`): every status the robot sends to a phone carries a status counter `sc` (16 bits, one counter per phone over all its links, random start). The robot keeps the time it built each of the last 64 counters (`STATUS_RING`; 3 links x 5 Hz = about 4 s). Every frame from the phone carries the newest counter it has received on any link (`sc`) and how long it has held it on its own monotonic clock (`sh`, ms, floored). The phone sent the frame at least `sh` after the robot sent `sc`, so age <= now - sent(sc) - sh. No clock estimate: the bound is the true age plus the downlink delay of that status, so it errs on the safe side.
+- Over `STALE_FRAME_S` = 0.25 s (unchanged) the frame is OLD:
   - an old heartbeat is dropped: it does not refresh the deadman and does not mark a link hold fresh;
   - an old forward drive frame, arm, clear or speed is dropped;
   - an old neutral drive frame sets the stick to neutral but does not refresh the deadman and does not end a link hold (`TeleopSession.drive(stale=True)`);
   - an E-STOP and a disarm are never dropped, for age or for order.
-- A frame without a usable `t` counts as old.
-- First frames: the first frame of a phone id sets the offset from itself (age 0). The estimate is the best path seen so far; it assumes a frame travelled at the link's normal speed at least once in the window. A new page load is a new phone id with its own estimator; the page was just loaded over a live link, and arming takes a 0.5 s hold, so the estimator has data before anything can drive.
-- Clock rates: a phone clock that runs fast lowers the offset; the minimum follows at once. One that runs slow raises it; the old minimum stays up to 60 s of traffic, so frames look older than they are by the drift: 6 ms at 100 ppm (the safe side). Test: 180 s at a 200 ppm difference, no frame dropped, ages under 15 ms.
-- Cost: a link whose delay rises by more than 0.25 s above its best in the last minute no longer drives (the deadman then holds neutral). Today that link drives with a stale stick. The summaries show `too old` and the oldest frame run per link, so the field log shows if 0.25 s is too tight.
+- Also OLD: no counter, a counter the robot never sent or that left the ring, a hold that is negative or over 1000 ms (`STATUS_HOLD_MAX_MS`; BLE saturates at 255 x 4 ms), a bound below -10 ms (a hold longer than the time since the status).
+- A suspended phone: a stopped clock makes the hold too short, a running one too long; both make the frames OLD until the next status, one status period (200 ms) after a link is up again. No reload.
+- A standing queue of D seconds keeps the bound above D for ever.
+- Status rate: the period is not in the bound (the hold subtracts it). It must keep the hold far under 1 s and it is the wait of a woken phone. 5 Hz per link is kept (a hold of about 200 ms).
+- First frames: before the page has a status it has no counter, so nothing it sends can drive. The arm button shows WAITING FOR ROBOT STATUS and sends no ARM until it holds a counter younger than 0.8 s (`armReady`). The page takes a counter when it is newer (16-bit wrap) or when the one held is over 1 s old (`scTake`; covers a restarted robot).
+- The summaries show `too old`, `malformed` and the largest bound of an executed frame per link (`oldest run`).
+
+### 3.1b Edge validation (second review)
+
+- `normalize_frame` checks the type of every field of every frame once, for all transports: `type` from a fixed list, `seq` a non-negative int up to 2^53, `t` a finite number, `sc` an int 0..65535, `sh` a finite number, `left`/`right` finite (clamped to -1..1), `hold_ms` a non-negative number, `rc_in_hand` a bool, `level` a string up to 16 characters. A bool is never a number.
+- A malformed frame is dropped and counted (`malformed` per link), never an exception. An E-STOP or a disarm is never malformed: a bad field is ignored and the stop runs.
 
 ### 3.2 Deadman
 
@@ -83,7 +90,7 @@ Choice: Web Serial over Bluetooth RFCOMM. It reuses the SPP server and its SDP r
 - With the token off (bench mode), the Bluetooth link is refused outright: Bluetooth reaches anyone in range, the WebSocket only the LAN and the tailnet.
 - The SPP server is only a relay. It passes the bytes to the wall-e process over a Linux abstract Unix socket. The wall-e side accepts only root (the relay) or its own user (`SO_PEERCRED`), at most 3 connections, and closes a link that sent nothing for 10 s after the handshake.
 - The `mac` must be 64 hex characters before the constant-time compare (which raises on non-ASCII text).
-- Slots (`spp_server.ConnTable`): at most 3 connections, at most 2 unauthenticated, so one slot can only be held by a connection that passed the handshake. A new connection evicts the OLDEST unauthenticated one, never an authenticated one. An unauthenticated connection lives at most 5 s (the 3 s handshake plus margin); this also covers the old line protocol, unless `WALL_E_SPP_CONTROL_ENABLED` is set for a bench test. The relay learns that a connection authenticated from the wall-e side's `auth_ok` line. An outsider who reconnects faster than the phone can authenticate can still disturb it, as jamming can; he cannot hold it out.
+- Slots (`spp_server.ConnTable`): at most 3 connections, at most 2 unauthenticated, so one slot can only be held by a connection that passed the handshake. A new connection evicts the OLDEST unauthenticated one that is at least 1 s old (`MIN_EVICT_AGE_S`), never an authenticated one. Second review: before that rule, two outsider connections opened during the phone's handshake (a few hundred ms) evicted the phone, in a loop for ever. Now a newcomer that finds both unauthenticated slots held by younger connections is refused and the page retries. An unauthenticated connection lives at most 5 s (the 3 s handshake plus margin); this also covers the old line protocol, unless `WALL_E_SPP_CONTROL_ENABLED` is set for a bench test. The relay learns that a connection authenticated from the wall-e side's `auth_ok` line. An outsider who reconnects faster than the phone can authenticate can still disturb it, as jamming can; he cannot hold it out.
 - Status pump: a failed status send drops that one status; if sends keep failing for more than 2 s the link is closed, so the page reconnects instead of running a link that takes commands but never answers.
 
 ### 3.5 The command file
@@ -126,6 +133,8 @@ D. Radio sharing: on 2026-12-17 the battery BLE link took 1-8 minutes to come ba
 5. Latency and gaps: from the journal summaries (won, late, max gap per link) on a real outdoor drive. Also the Wi-Fi gap count with Bluetooth on and off.
 6. BMS: confirm the BMS keeps polling with the phone link up (no "dark" journal lines).
 7. A second phone or laptop paired with "walle" without the token: confirm the link is refused and logged.
+8. Lock the phone for 2 minutes on the Drive page, wake it on the same page (no reload), and arm. Expected: WAITING FOR ROBOT STATUS for at most a moment after a link is back, then arm works.
+9. Bluetooth connects while a laptop opens RFCOMM connections to "walle" in a loop (and, for BLE, GATT connections in a loop): the phone still gets through within a few retries.
 
 ## 5. Staged install
 

@@ -127,39 +127,57 @@ PHONE_LINK_ADDR = "\0wall_e_phone_link"   # phone_link.BT_LINK_ADDR
 #     side's 3 s handshake limit plus margin for the relay set-up). This
 #     covers the old line protocol too, unless WALL_E_SPP_CONTROL_ENABLED is
 #     set for a supervised bench test.
-# An outsider who reconnects faster than the phone can authenticate can
-# still disturb it, as radio jamming can; he cannot hold the phone out.
+#   * (second review, 2026-12-17) a connection younger than MIN_EVICT_AGE_S
+#     is never evicted: it may be the real phone in its handshake (a few
+#     hundred ms). A newcomer that finds every unauthenticated slot held by
+#     such young connections is refused; the page retries. Before this, two
+#     outsider connections opened during the phone's handshake evicted it as
+#     the oldest unauthenticated one, and a loop could repeat that for ever.
+# An outsider who reconnects in a loop can still delay the phone by up to
+# MIN_EVICT_AGE_S per attempt, as radio jamming can; he cannot hold it out.
 MAX_CLIENTS = 3
 MAX_UNAUTH = 2
 UNAUTH_MAX_S = 5.0
+MIN_EVICT_AGE_S = 1.0
 
 
 class ConnTable:
     """Who holds a slot, and who must go. Pure bookkeeping, thread-safe."""
 
     def __init__(self, *, max_total: int = MAX_CLIENTS, max_unauth: int = MAX_UNAUTH,
-                 unauth_max_s: Optional[float] = UNAUTH_MAX_S) -> None:
+                 unauth_max_s: Optional[float] = UNAUTH_MAX_S,
+                 min_evict_age_s: float = MIN_EVICT_AGE_S) -> None:
         import threading
         self._lock = threading.Lock()
         self._max_total = max_total
         self._max_unauth = max_unauth
         self._unauth_max_s = unauth_max_s
+        self._min_evict_age_s = min_evict_age_s
         self._conns = {}   # key -> [opened, authed]
 
     def admit(self, key, now: float):
-        """Return ``(admitted, keys_to_evict)`` for a new connection."""
+        """Return ``(admitted, keys_to_evict)`` for a new connection.
+
+        Evicts the oldest unauthenticated connections that are at least
+        ``min_evict_age_s`` old, as far as the limits need. When that is not
+        enough the newcomer is refused and nothing is evicted.
+        """
         with self._lock:
-            evict = []
-            unauth = sorted((v[0], k) for k, v in self._conns.items() if not v[1])
+            unauth = sorted((v[0], k) for k, v in self._conns.items()
+                            if not v[1] and now - v[0] >= self._min_evict_age_s)
+            n_unauth = sum(1 for v in self._conns.values() if not v[1])
             total = len(self._conns)
-            while unauth and (len(unauth) + 1 > self._max_unauth
+            evict = []
+            while unauth and (n_unauth + 1 > self._max_unauth
                               or total + 1 > self._max_total):
                 _, k = unauth.pop(0)
                 evict.append(k)
-                del self._conns[k]
+                n_unauth -= 1
                 total -= 1
-            if total + 1 > self._max_total:
-                return False, evict   # every slot holds an authenticated phone
+            if n_unauth + 1 > self._max_unauth or total + 1 > self._max_total:
+                return False, []   # slots held by phones or young handshakes
+            for k in evict:
+                del self._conns[k]
             self._conns[key] = [now, False]
             return True, evict
 

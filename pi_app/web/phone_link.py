@@ -51,7 +51,7 @@ import struct
 import threading
 import math
 import time
-from collections import deque
+from collections import OrderedDict
 from typing import Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -71,24 +71,36 @@ _PID_RE = re.compile(r"^[0-9a-f]{8,32}$")
 _MAC_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _MAX_SEQ = 2 ** 53  # JavaScript's exact integer range
 
-# Age filter (2026-12-17 review). A frame the phone sent longer ago than this
-# is old. An old heartbeat does not feed the deadman; an old drive frame,
-# arm, clear or speed is not executed; an old neutral stops but proves
-# nothing (TeleopSession.drive(stale=True)). E-STOP and disarm are never
-# dropped. Half the 500 ms deadman: a frame that would only act after the
-# deadman should have stopped the robot is never executed. Must stay
-# <= DEADMAN_TIMEOUT_S.
+# Age filter (2026-12-17 review; round-trip bound since the second review).
+# A frame is OLD unless the robot can prove it was sent at most this long
+# ago. An old heartbeat does not feed the deadman; an old drive frame, arm,
+# clear or speed is not executed; an old neutral stops but proves nothing
+# (TeleopSession.drive(stale=True)). E-STOP and disarm are never dropped.
+# Half the 500 ms deadman. Must stay <= DEADMAN_TIMEOUT_S.
 STALE_FRAME_S = 0.25
-# Phone clock offset = the smallest (arrival - phone send time) seen over the
-# last CLOCK_WINDOW_BUCKETS one-second buckets THAT HAD TRAFFIC. Counting
-# only seconds with traffic means a stall of any length never ages out the
-# good samples taken before it, so a backlog arriving after a 20 s RFCOMM
-# stall still looks 20 s old. 60 buckets follow a phone clock that runs
-# fast at once (a new minimum) and one that runs slow within 60 s of
-# traffic; at a 100 ppm clock difference the error is 6 ms (frames look
-# older than they are: the safe side).
-CLOCK_BUCKET_S = 1.0
-CLOCK_WINDOW_BUCKETS = 60
+# Round-trip age bound (second review, 2026-12-17). Every status the robot
+# sends to a phone carries a status counter ``sc`` (16 bits, one counter per
+# phone over all its links); the robot remembers when it built each of the
+# last STATUS_RING counters. Every frame from the phone carries the newest
+# counter it has received on ANY link (``sc``) and how long it has held it
+# (``sh``, ms, on the phone's monotonic clock). The phone sent the frame at
+# least ``sh`` after the robot sent ``sc``, so
+#     age <= now - sent(sc) - sh
+# with no clock estimate: the bound is the true age plus the downlink delay
+# of that status (the safe side). A phone clock that stopped while Android
+# suspended the page makes ``sh`` too SHORT, so the bound grows (safe); the
+# next status, one status period later, makes the phone's frames fresh again.
+# A standing queue of D seconds keeps the bound above D for ever.
+# Unknown counter (never sent, or older than the ring), no counter, a hold
+# that is negative or over STATUS_HOLD_MAX_MS: the frame is OLD.
+# The status rate is NOT in the bound (the hold subtracts the time since the
+# status arrived); it only has to keep the hold under STATUS_HOLD_MAX_MS and
+# sets how long a woken phone waits: 5 Hz per link (BT_STATUS_HZ, the
+# WebSocket pump) gives a hold of 200 ms plus jitter. Kept at 5 Hz.
+STATUS_COUNTER_MOD = 1 << 16
+STATUS_RING = 64            # 3 links x 5 Hz = 15 a second: about 4 s
+STATUS_HOLD_MAX_MS = 1000   # BLE carries 8 bits in 4 ms steps (255 = saturated)
+_BOUND_NEG_TOL_S = 0.01     # a bound below -10 ms is implausible: OLD
 # Sequence number bound: the page sends at most about 50 messages a second.
 # A number further ahead than this is refused (an E-STOP carrying it still
 # stops, but does not move the counter), so one bad number cannot lock the
@@ -139,39 +151,6 @@ def _as_t(v) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
-class _ClockOffset:
-    """Smallest (arrival - phone send time) over the last seconds with traffic."""
-
-    def __init__(self) -> None:
-        self._buckets: deque = deque()   # [bucket key, min offset s]
-
-    def add(self, arrival_s: float, t_ms: float) -> None:
-        off = arrival_s - t_ms / 1000.0
-        key = int(arrival_s // CLOCK_BUCKET_S)
-        if self._buckets and self._buckets[-1][0] == key:
-            if off < self._buckets[-1][1]:
-                self._buckets[-1][1] = off
-        else:
-            self._buckets.append([key, off])
-            while len(self._buckets) > CLOCK_WINDOW_BUCKETS:
-                self._buckets.popleft()
-
-    def estimate(self) -> Optional[float]:
-        if not self._buckets:
-            return None
-        return min(b[1] for b in self._buckets)
-
-    def age(self, arrival_s: float, t_ms: Optional[float]) -> Optional[float]:
-        """Add this frame's sample, then return its age in seconds (>= 0).
-
-        None when the frame carries no usable phone time: treated as old.
-        """
-        if t_ms is None:
-            return None
-        self.add(arrival_s, t_ms)
-        return max(0.0, (arrival_s - t_ms / 1000.0) - self.estimate())
-
-
 def _as_seq(v) -> Optional[int]:
     if isinstance(v, bool):
         return None
@@ -182,6 +161,93 @@ def _as_seq(v) -> Optional[int]:
     return v
 
 
+FRAME_TYPES = ("hb", "drive", "arm", "disarm", "estop", "clear_estop", "speed")
+_SAFE_TYPES = ("estop", "disarm")
+_MAX_LEVEL_LEN = 16
+_BAD = object()
+
+
+def _num(v):
+    """A finite int or float (never a bool), else _BAD."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return _BAD
+    v = float(v)
+    return v if math.isfinite(v) else _BAD
+
+
+def normalize_frame(msg) -> Optional[dict]:
+    """Check the type of every field of one phone frame, once, at the edge.
+
+    Same for every transport (the WebSocket JSON, the SPP relay, the BLE
+    bridge). Returns a clean dict, or None for a malformed frame (counted
+    and dropped, never an exception). Fields: ``type``; ``seq`` (int or None
+    when absent: the caller refuses it); ``t`` (phone ms, diagnosis only);
+    ``sc`` (int 0..65535) and ``sh`` (ms, may be negative: then OLD);
+    ``left``/``right`` (drive, finite, default 0); ``hold_ms`` and
+    ``rc_in_hand`` (arm); ``level`` (speed).
+
+    An E-STOP or a disarm is never malformed: a bad field becomes None, the
+    stop still runs.
+    """
+    if not isinstance(msg, dict):
+        return None
+    mtype = msg.get("type")
+    if mtype not in FRAME_TYPES:
+        return None
+    safe = mtype in _SAFE_TYPES
+    out = {"type": mtype}
+
+    def field(name, conv, default=None):
+        if name not in msg or msg[name] is None:
+            return default
+        v = conv(msg[name])
+        if v is _BAD:
+            if safe:
+                return default
+            raise ValueError(name)
+        return v
+
+    def seq_conv(v):
+        r = _as_seq(v)
+        return _BAD if r is None else r
+
+    def sc_conv(v):
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < STATUS_COUNTER_MOD:
+            return _BAD
+        return v
+
+    def unit(v):
+        v = _num(v)
+        return v if v is _BAD else max(-1.0, min(1.0, v))
+
+    def hold_conv(v):
+        v = _num(v)
+        return _BAD if v is _BAD or v < 0 else int(min(v, 60000.0))
+
+    def bool_conv(v):
+        return v if isinstance(v, bool) else _BAD
+
+    def level_conv(v):
+        return v if isinstance(v, str) and len(v) <= _MAX_LEVEL_LEN else _BAD
+
+    try:
+        out["seq"] = field("seq", seq_conv)
+        out["t"] = field("t", _num)
+        out["sc"] = field("sc", sc_conv)
+        out["sh"] = field("sh", _num)
+        if mtype == "drive":
+            out["left"] = field("left", unit, 0.0)
+            out["right"] = field("right", unit, 0.0)
+        elif mtype == "arm":
+            out["hold_ms"] = field("hold_ms", hold_conv, 0)
+            out["rc_in_hand"] = field("rc_in_hand", bool_conv, False)
+        elif mtype == "speed":
+            out["level"] = field("level", level_conv, "")
+    except ValueError:
+        return None
+    return out
+
+
 class _LinkStats:
     """Per-link counters for one phone. Diagnosis only."""
 
@@ -190,14 +256,15 @@ class _LinkStats:
         self.frames = 0          # messages that arrived on this link
         self.won = 0             # accepted (this link delivered it first)
         self.late = 0            # dropped: a newer message had already won
-        self.too_old = 0         # dropped: sent more than STALE_FRAME_S ago
+        self.too_old = 0         # not executed: age bound over STALE_FRAME_S
+        self.malformed = 0       # dropped at the edge: a field of the wrong type
         self.max_age_s = 0.0     # oldest frame executed
         self.last_arrival: Optional[float] = None
         self.max_gap_s = 0.0     # longest gap between two arrivals
         self.gaps_over_500 = 0
         # the same, since the last journal summary
         self.w_frames = self.w_won = self.w_late = self.w_gaps_over_500 = 0
-        self.w_too_old = 0
+        self.w_too_old = self.w_malformed = 0
         self.w_max_gap_s = self.w_max_age_s = 0.0
 
     def arrive(self, now: float) -> None:
@@ -216,7 +283,7 @@ class _LinkStats:
 
     def reset_window(self) -> None:
         self.w_frames = self.w_won = self.w_late = self.w_gaps_over_500 = 0
-        self.w_too_old = 0
+        self.w_too_old = self.w_malformed = 0
         self.w_max_gap_s = self.w_max_age_s = 0.0
 
 
@@ -226,7 +293,9 @@ class _Phone:
         self.client_id = phone_client_id(pid)
         self.last_seq = -1
         self.last_seq_t = now
-        self.clock = _ClockOffset()
+        # status counter -> robot time it was built (round-trip age bound)
+        self.status_sent: "OrderedDict[int, float]" = OrderedDict()
+        self.next_sc = secrets.randbelow(STATUS_COUNTER_MOD)
         self.last_winner: Optional[str] = None
         self.links: Dict[str, _LinkStats] = {k: _LinkStats() for k in LINKS}
         self.conns: Dict[str, str] = {}   # conn id -> link
@@ -292,17 +361,23 @@ class PhoneLinkHub:
     def handle(self, pid: str, link: str, msg: dict,
                now: Optional[float] = None) -> str:
         """Apply one message from ``link``. Returns what happened (for tests)."""
-        if not isinstance(msg, dict) or link not in LINKS or not valid_pid(pid):
+        if link not in LINKS or not valid_pid(pid):
             return "bad"
-        mtype = msg.get("type")
         with self._lock:
             now = self._now() if now is None else now
             ph = self._phone(pid, now)
             ph.last_seen = now
             st = ph.links[link]
             st.arrive(now)
-            seq = _as_seq(msg.get("seq"))
-            age = ph.clock.age(now, _as_t(msg.get("t")))
+            f = normalize_frame(msg)
+            if f is None:
+                st.malformed += 1
+                st.w_malformed += 1
+                self._maybe_summary(ph, now)
+                return "malformed"
+            mtype = f["type"]
+            seq = f["seq"]
+            age = self._age_bound(ph, f["sc"], f["sh"], now)
             cid = ph.client_id
             in_range = seq is not None and self._seq_in_range(ph, seq, now)
             newer = in_range and seq > ph.last_seq
@@ -328,8 +403,7 @@ class PhoneLinkHub:
                 st.w_late += 1
                 self._maybe_summary(ph, now)
                 return "late"
-            old = age is None or age > STALE_FRAME_S
-            if old:
+            if age is None or age > STALE_FRAME_S:
                 # It wins the sequence (so nothing older can follow) but is
                 # not executed. An old neutral still stops the robot.
                 ph.last_seq = seq
@@ -337,26 +411,16 @@ class PhoneLinkHub:
                 st.too_old += 1
                 st.w_too_old += 1
                 result = "too_old"
-                if mtype == "drive" and self._is_neutral(msg):
+                if mtype == "drive" and f["left"] == 0.0 and f["right"] == 0.0:
                     result = self._session.drive(
-                        left_f=0.0, right_f=0.0, seq=seq, client_ts=msg.get("t"),
+                        left_f=0.0, right_f=0.0, seq=seq, client_ts=f["t"],
                         client_id=cid, stale=True)
                 self._maybe_summary(ph, now)
                 return result
             self._win(ph, st, link, seq, now, age)
-            try:
-                result = self._dispatch(cid, link, mtype, msg, seq)
-            except (TypeError, ValueError):
-                result = "bad_payload"
+            result = self._dispatch(cid, link, mtype, f, seq)
             self._maybe_summary(ph, now)
             return result
-
-    @staticmethod
-    def _is_neutral(msg: dict) -> bool:
-        try:
-            return float(msg.get("left", 0.0)) == 0.0 and float(msg.get("right", 0.0)) == 0.0
-        except (TypeError, ValueError):
-            return False
 
     @staticmethod
     def _seq_in_range(ph: "_Phone", seq: int, now: float) -> bool:
@@ -377,28 +441,61 @@ class PhoneLinkHub:
             st.max_age_s = max(st.max_age_s, age)
             st.w_max_age_s = max(st.w_max_age_s, age)
 
-    def _dispatch(self, cid: str, link: str, mtype, msg: dict, seq: int) -> str:
+    # -- round-trip age bound ---------------------------------------------
+
+    def stamp_status(self, pid: Optional[str], now: Optional[float] = None) -> Optional[int]:
+        """Number the next status for ``pid`` and remember when it was built.
+
+        Call it right before the status is sent. Built-before-sent makes the
+        recorded time early, so the bound errs long (the safe side).
+        """
+        if not valid_pid(pid):
+            return None
+        with self._lock:
+            now = self._now() if now is None else now
+            ph = self._phone(pid, now)
+            sc = ph.next_sc
+            ph.next_sc = (sc + 1) % STATUS_COUNTER_MOD
+            ph.status_sent.pop(sc, None)
+            ph.status_sent[sc] = now
+            while len(ph.status_sent) > STATUS_RING:
+                ph.status_sent.popitem(last=False)
+            return sc
+
+    @staticmethod
+    def _age_bound(ph: "_Phone", sc: Optional[int], sh: Optional[float],
+                   now: float) -> Optional[float]:
+        """Upper bound of a frame's age in s, or None when it cannot be bounded."""
+        if sc is None or sh is None:
+            return None
+        if sh < 0 or sh > STATUS_HOLD_MAX_MS:
+            return None
+        sent = ph.status_sent.get(sc)
+        if sent is None:
+            return None
+        bound = now - sent - sh / 1000.0
+        if bound < -_BOUND_NEG_TOL_S:
+            return None
+        return max(0.0, bound)
+
+    def _dispatch(self, cid: str, link: str, mtype, f: dict, seq: int) -> str:
         s = self._session
-        t = msg.get("t")
+        t = f["t"]
         if mtype == "drive":
-            return s.drive(left_f=float(msg.get("left", 0.0)),
-                           right_f=float(msg.get("right", 0.0)),
+            return s.drive(left_f=f["left"], right_f=f["right"],
                            seq=seq, client_ts=t, client_id=cid)
         if mtype == "hb":
             s.heartbeat(client_ts=t, client_id=cid)
             return "hb"
         if mtype == "arm":
-            ok, reason = s.arm(rc_in_hand=bool(msg.get("rc_in_hand", False)),
-                               hold_ms=int(msg.get("hold_ms", 0)), client_id=cid)
+            ok, reason = s.arm(rc_in_hand=f["rc_in_hand"],
+                               hold_ms=f["hold_ms"], client_id=cid)
             return reason
-        if mtype == "disarm":
-            s.disarm(client_id=cid)
-            return "disarmed"
         if mtype == "clear_estop":
             ok, reason = s.clear_estop(source=link)
             return reason
         if mtype == "speed":
-            s.set_speed(str(msg.get("level", "")))
+            s.set_speed(f["level"])
             return "speed"
         return "unknown_type"
 
@@ -421,6 +518,7 @@ class PhoneLinkHub:
                     "won": st.won if st else 0,
                     "late": st.late if st else 0,
                     "too_old": st.too_old if st else 0,
+                    "malformed": st.malformed if st else 0,
                     "max_age_ms": int(round(st.max_age_s * 1000.0)) if st else 0,
                     "max_gap_ms": int(round(st.max_gap_s * 1000.0)) if st else 0,
                     "gaps_over_500": st.gaps_over_500 if st else 0,
@@ -437,10 +535,11 @@ class PhoneLinkHub:
             if st.w_frames == 0 and st.open_conns == 0:
                 continue
             parts.append("%s %s: %d frames, %d won, %d late, %d too old, "
-                         "oldest run %.0f ms, max gap %.0f ms, "
+                         "%d malformed, oldest run %.0f ms, max gap %.0f ms, "
                          "%d gaps over 500 ms" % (
                              lk, "open" if st.open_conns else "closed",
                              st.w_frames, st.w_won, st.w_late, st.w_too_old,
+                             st.w_malformed,
                              st.w_max_age_s * 1000.0,
                              st.w_max_gap_s * 1000.0, st.w_gaps_over_500))
             st.reset_window()
