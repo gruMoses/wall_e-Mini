@@ -353,6 +353,207 @@ class TestMp4FrameRate(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class _BlockingFile:
+    """A video file whose write() waits on an event (a stalled disk)."""
+
+    def __init__(self, path, gate):
+        self._fh = open(path, "wb")
+        self.name = self._fh.name
+        self._gate = gate
+
+    def write(self, data):
+        self._gate.wait(10.0)
+        return self._fh.write(data)
+
+    def flush(self):
+        self._fh.flush()
+
+    def close(self):
+        self._fh.close()
+
+
+class TestReviewFixes(_RecorderCase):
+    """Review findings 2026-12-17 (items 1-4) and the named test gaps."""
+
+    def _small_cap(self):
+        self.rec._cfg = replace(self.rec._cfg, max_total_mb=1, max_age_days=0, min_free_mb=0)
+
+    def _fill(self, name, mb=2):
+        d = Path(self.tmp) / name
+        d.mkdir()
+        with open(d / "video.mp4", "wb") as fh:
+            fh.truncate(int(mb * 1024 * 1024))
+        return d
+
+    # 1. Only real session folders are pruned or count as newest.
+    def test_prune_leaves_other_folders_alone(self):
+        self._small_cap()
+        self._fill("keep")
+        self._fill("zzz_notes")
+        self._fill("20261201_100000")
+        self._fill("20261202_100000_2")
+        self._fill("20261203_100000")
+        self.rec._cleanup_storage()
+        names = sorted(p.name for p in Path(self.tmp).iterdir())
+        self.assertEqual(names, ["20261203_100000", "keep", "zzz_notes"])
+
+    # 2. A closed session stays protected until writer close + conversion.
+    def test_session_protected_until_written_and_converted(self):
+        gate = threading.Event()
+        conv_gate = threading.Event()
+        self.rec._convert_session_video = lambda d: conv_gate.wait(10.0)
+        self._small_cap()
+        with mock.patch.object(rec_mod, "open", create=True,
+                               side_effect=lambda p, m: _BlockingFile(p, gate)):
+            self.q.items.append(_Pkt(KEY))
+            self.tick(motor_left=170, motor_right=170)
+            (sess,) = self.sessions()
+            self.tick(is_armed=False)
+            self.tick(dt=61.0, is_armed=False)  # session ends, close queued
+            self.assertEqual(self.rec.recording_state, "IDLE")
+            self._fill("20991231_235959")  # a newer session exists
+            with open(sess / "video.mp4", "wb") as fh:
+                fh.truncate(3 * 1024 * 1024)
+            self.rec._cleanup_storage()
+            self.assertTrue(sess.exists(), "still being written")
+            gate.set()
+            self.assertTrue(self.rec.wait_writer_idle(2.0))
+            time.sleep(0.1)
+            self.rec._cleanup_storage()
+            self.assertTrue(sess.exists(), "still being converted")
+            conv_gate.set()
+            deadline = time.monotonic() + 2.0
+            while sess.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)  # maintenance prunes after the conversion
+            self.assertFalse(sess.exists(), "pruned once written and converted")
+
+    # 3. Writer failures are counted as dropped and flagged once.
+    def test_failed_open_counts_drops_and_flags(self):
+        def bad_open(p, m):
+            raise OSError("disk gone")
+        with mock.patch.object(rec_mod, "open", create=True, side_effect=bad_open):
+            with self.assertLogs("pi_app.hardware.oak_recorder", level="WARNING") as cm:
+                self.tick(motor_left=170, motor_right=170)
+                self.q.items.extend(_Pkt(b"x") for _ in range(5))
+                self.tick(motor_left=170, motor_right=170)
+                self.q.items.extend(_Pkt(b"y") for _ in range(5))
+                self.tick(motor_left=170, motor_right=170)
+                self.assertTrue(self.rec.wait_writer_idle(2.0))
+        st = self.rec.video_stats()
+        self.assertEqual(st["dropped"], 10)
+        self.assertTrue(st["write_failed"])
+        self.assertEqual(len([m for m in cm.output if "Cannot open H.265" in m]), 1)
+
+    # 4. A session that got no packets leaves no 0-byte video.h265.
+    def test_empty_video_file_removed(self):
+        self.tick(motor_left=170, motor_right=170)
+        self.tick(is_armed=False)
+        self.tick(dt=61.0, is_armed=False)
+        self.assertTrue(self.rec.wait_writer_idle(2.0))
+        (d,) = self.sessions()
+        self.assertFalse((d / "video.h265").exists())
+
+    # Gap: update() stays prompt while the writer is stalled.
+    def test_update_prompt_with_a_stalled_writer(self):
+        gate = threading.Event()
+        try:
+            with mock.patch.object(rec_mod, "open", create=True,
+                                   side_effect=lambda p, m: _BlockingFile(p, gate)):
+                worst = 0.0
+                t0 = time.perf_counter()
+                for _ in range(300):
+                    self.q.items.append(_Pkt(b"z" * 25000))
+                    a = time.perf_counter()
+                    self.tick(motor_left=170, motor_right=170)
+                    worst = max(worst, time.perf_counter() - a)
+                total = time.perf_counter() - t0
+        finally:
+            gate.set()
+        self.assertLess(worst, 0.05)
+        self.assertLess(total, 1.5)
+
+    # Gap: pruning runs after a session and on the timer, not only at start.
+    def test_prune_after_session_and_on_timer(self):
+        calls = []
+        self.rec._cleanup_storage = lambda: calls.append(time.monotonic())
+        time.sleep(0.1)
+        n0 = len(calls)  # start-up prune
+        self.q.items.append(_Pkt(KEY))
+        self.tick(motor_left=170, motor_right=170)
+        self.tick(is_armed=False)
+        self.tick(dt=61.0, is_armed=False)
+        deadline = time.monotonic() + 2.0
+        while len(calls) <= n0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertGreater(len(calls), n0, "pruned after the session")
+
+    def test_prune_on_the_timer(self):
+        rec = OakRecorder(replace(default_config.oak_recording, recording_dir=self.tmp,
+                                  mcap_enabled=False, prune_interval_s=0.05), video_fps=15.0)
+        rec._MIN_PRUNE_INTERVAL_S = 0.05
+        calls = []
+        rec._cleanup_storage = lambda: calls.append(1)
+        rec._recover_unconverted = lambda: None
+        rec.start(_Reader({}))
+        try:
+            time.sleep(0.5)
+            self.assertGreaterEqual(len(calls), 4, "start-up prune plus timer prunes")
+        finally:
+            rec.stop()
+
+
+class TestParkedArmedStillAutoDisarms(unittest.TestCase):
+    """Bytes exactly 126 while parked: no recording, and the 10-min auto-disarm fires."""
+
+    def test_auto_disarm_with_the_moving_trigger_present(self):
+        from pi_app.control.controller import Controller, RCInputs
+        from pi_app.control.safety import SafetyEvent, SafetyParams
+
+        class _M:
+            def set_tracks(self, l, r):
+                pass
+
+            def stop(self):
+                pass
+
+        class _R:
+            def set_armed(self, a):
+                pass
+
+        class _S:
+            def schedule_shutdown(self, d):
+                pass
+
+        clock = {"t": 0.0}
+        tmp = tempfile.mkdtemp(prefix="walle_ad_")
+        rec = OakRecorder(replace(default_config.oak_recording, recording_dir=tmp,
+                                  mcap_enabled=False), video_fps=15.0)
+        rec._clock = lambda: clock["t"]
+        try:
+            with mock.patch("pi_app.control.controller.time.monotonic",
+                            side_effect=lambda: clock["t"]):
+                ctl = Controller(motor_driver=_M(), arm_relay=_R(), shutdown_scheduler=_S(),
+                                 safety_params=SafetyParams(debounce_seconds=0.0,
+                                                            arm_high_persist_s=0.0))
+                disarmed_at = None
+                for t in range(0, 631, 30):
+                    clock["t"] = float(t)
+                    rc = RCInputs(ch1_us=1500, ch2_us=1500, ch3_us=1900, ch4_us=1000,
+                                  ch5_us=1000, last_update_mono_s=float(t))
+                    cmd, events, _ = ctl.process(rc, now_epoch_s=float(t), bt_override_bytes=None)
+                    if cmd.is_armed:
+                        self.assertEqual((cmd.left_byte, cmd.right_byte), (126, 126))
+                    rec.update(_telem(is_armed=cmd.is_armed, motor_left=cmd.left_byte,
+                                      motor_right=cmd.right_byte, vesc_actual_speed_mps=0.0))
+                    self.assertEqual(rec.recording_state, "IDLE")
+                    if SafetyEvent.DISARMED in events and disarmed_at is None:
+                        disarmed_at = t
+                self.assertEqual(disarmed_at, 600)
+        finally:
+            rec.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestRecordingsRoutes(unittest.TestCase):
     """/api/recordings and /recordings/<session>/<file> (phone playback)."""
 
@@ -395,6 +596,35 @@ class TestRecordingsRoutes(unittest.TestCase):
         # "%2E%2E" reaches the route as session ".." (one folder up).
         r = self.client.get("/recordings/%2E%2E/walle_web_secret.txt")
         self.assertEqual(r.status_code, 404)
+        r = self.client.get("/recordings/../walle_web_secret.txt")
+        self.assertEqual(r.status_code, 404)
+        secret = str(self.tmp.parent / "walle_web_secret.txt")
+        r = self.client.get("/recordings/20261217_180000/" + secret.replace("/", "%2F"))
+        self.assertEqual(r.status_code, 404)  # absolute path as the file name
+        r = self.client.get("/recordings/20261217_180000%0A/video.mp4")
+        self.assertEqual(r.status_code, 404)  # trailing newline in the session
+
+    def test_session_name_with_a_trailing_newline_is_refused(self):
+        odd = self.tmp / "20261217_180000\n"
+        odd.mkdir()
+        (odd / "video.mp4").write_bytes(b"m")
+        r = self.client.get("/recordings/20261217_180000%0A/video.mp4")
+        self.assertEqual(r.status_code, 404)
+        names = [s["name"] for s in json.loads(self.client.get("/api/recordings").data)]
+        self.assertEqual(names, ["20261217_180000"])
+
+    def test_no_symlink_out_of_a_session(self):
+        sess = self.tmp / "20261217_180000"
+        (sess / "link.txt").symlink_to(self.tmp.parent / "walle_web_secret.txt")
+        r = self.client.get("/recordings/20261217_180000/link.txt")
+        self.assertEqual(r.status_code, 404)
+        (self.tmp / "20261217_190000").symlink_to(self.tmp.parent)
+        r = self.client.get("/recordings/20261217_190000/walle_web_secret.txt")
+        self.assertEqual(r.status_code, 404)
+        names = [s["name"] for s in json.loads(self.client.get("/api/recordings").data)]
+        self.assertEqual(names, ["20261217_180000"])
+        (self.tmp / "keep").mkdir()
+        (self.tmp / "keep" / "x.mp4").write_bytes(b"k")
 
 
 if __name__ == "__main__":

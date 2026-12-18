@@ -3678,11 +3678,13 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
                 sessions = []
                 if rec_dir.exists():
                     for d in sorted(rec_dir.iterdir(), reverse=True):
-                        if not d.is_dir():
+                        if (not _REC_SESSION_RE.fullmatch(d.name) or d.is_symlink()
+                                or not d.is_dir()):
                             continue
                         files = sorted(
                             f.name for f in d.iterdir()
-                            if f.is_file() and not f.name.endswith(".part")
+                            if f.is_file() and not f.is_symlink()
+                            and not f.name.endswith(".part")
                         )
                         if files:
                             sizes = {}
@@ -3700,15 +3702,21 @@ def create_app(recorder, config: OakWebViewerConfig, controller=None, oak_reader
     @app.route("/recordings/<session>/<filename>")
     def serve_recording(session: str, filename: str):
         # Session folders only: "<session>" = ".." served any file in logs/.
-        if not _REC_SESSION_RE.match(session):
+        if not _REC_SESSION_RE.fullmatch(session):
             abort(404)
-        rec_dir = (recorder.recordings_dir if recorder is not None else Path("/nonexistent")) / session
-        if not rec_dir.exists():
+        base = recorder.recordings_dir if recorder is not None else Path("/nonexistent")
+        rec_dir = base / session
+        try:
+            # No symlink may lead out of logs/oak/<session>.
+            real_dir = rec_dir.resolve(strict=True)
+            fpath = (rec_dir / filename).resolve(strict=True)
+            if real_dir != base.resolve(strict=True) / session or fpath.parent != real_dir:
+                abort(404)
+        except (OSError, RuntimeError):
             abort(404)
-        fpath = rec_dir / filename
-        if not fpath.exists() or not fpath.is_file():
+        if not fpath.is_file():
             abort(404)
-        return send_from_directory(str(rec_dir), filename)
+        return send_from_directory(str(real_dir), fpath.name)
 
     # -- Post-drive reports (read-only, pi_app/web/drive_reports_ui.py) -------
     try:

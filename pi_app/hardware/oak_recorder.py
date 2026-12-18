@@ -661,6 +661,14 @@ class OakRecorder:
         self._maint_queue: queue.Queue = queue.Queue()
         self._open_session_lock = threading.Lock()
         self._open_session_name: str | None = None
+        # Sessions not yet safe to prune: from start until the writer has
+        # closed the video AND its conversion has finished or failed.
+        # Guarded by _open_session_lock, never held during I/O.
+        self._inflight_sessions: set[str] = set()
+        # Writer side: the current file failed to open or to write.
+        self._write_failed = False
+        self._write_failed_logged = False
+        self._h265_file_bytes = 0
 
         # Video telemetry (main thread writes, readers take a snapshot).
         self._cam_session_t0: float | None = None
@@ -948,6 +956,7 @@ class OakRecorder:
             return
         with self._open_session_lock:
             self._open_session_name = ts
+            self._inflight_sessions.add(ts)
 
         # No file without an encoder queue: a 0-byte video.h265 next to every
         # session.mcap hid for months that the encoder was never built.
@@ -986,13 +995,20 @@ class OakRecorder:
         self._session_pkts += 1
 
     def _end_session(self) -> None:
+        name = self._session_start
+        handed_to_writer = False
         if self._video_open:
             if self._h265_queue is not None:
-                # Queued behind every packet of this session: nothing is lost.
-                self._h265_queue.put(("close", None))
+                # Queued behind every packet of this session: nothing is
+                # lost. The writer passes the session on to conversion,
+                # which ends its pruning protection.
+                self._h265_queue.put(("close", name))
+                handed_to_writer = True
             self._video_open = False
         with self._open_session_lock:
             self._open_session_name = None
+            if not handed_to_writer and name is not None:
+                self._inflight_sessions.discard(name)
 
         if self._mcap_ctx is not None:
             writer, fh, _ = self._mcap_ctx
@@ -1245,18 +1261,29 @@ class OakRecorder:
                 if self._h265_fh is not None:
                     try:
                         self._h265_fh.write(arg)
+                        self._h265_file_bytes += len(arg)
                     except Exception:
-                        logger.warning("H.265 write failed; closing the file", exc_info=True)
+                        self._writer_failed("H.265 write failed; the rest of this session's video is dropped")
                         self._writer_close()
+                        self._count_writer_drop()
+                else:
+                    self._count_writer_drop()
             elif kind == "open":
                 self._writer_close()
+                self._write_failed = False
+                self._write_failed_logged = False
+                self._h265_file_bytes = 0
                 try:
                     self._h265_fh = open(arg, "wb")
                 except Exception:
-                    logger.warning("Cannot open H.265 file %s", arg, exc_info=True)
                     self._h265_fh = None
+                    self._writer_failed(f"Cannot open H.265 file {arg}; this session's video is dropped")
             elif kind == "close":
                 self._writer_close()
+                if arg is not None:
+                    # Conversion (or the "nothing to convert" path) ends the
+                    # session's pruning protection on the maintenance thread.
+                    self._maint_queue.put(("convert", self._base_dir / arg))
             elif kind == "stop":
                 self._writer_close()
                 self._writer_idle.set()
@@ -1265,7 +1292,7 @@ class OakRecorder:
                 self._writer_idle.set()
 
     def _writer_close(self) -> None:
-        """Close the open video file and hand its session to maintenance."""
+        """Close the open video file; remove it if it got no bytes."""
         fh = self._h265_fh
         if fh is None:
             return
@@ -1275,10 +1302,24 @@ class OakRecorder:
             fh.close()
         except Exception:
             pass
-        try:
-            self._maint_queue.put(("convert", Path(fh.name).parent))
-        except Exception:
-            pass
+        if self._h265_file_bytes == 0:
+            # A camera queue that delivered nothing: no 0-byte file.
+            try:
+                Path(fh.name).unlink(missing_ok=True)
+                logger.info("Recording %s: no video packets; empty video.h265 removed",
+                            Path(fh.name).parent.name)
+            except Exception:
+                pass
+
+    def _writer_failed(self, msg: str) -> None:
+        self._write_failed = True
+        if not self._write_failed_logged:
+            self._write_failed_logged = True
+            logger.warning(msg, exc_info=True)
+
+    def _count_writer_drop(self) -> None:
+        with self._h265_pending_lock:
+            self._dropped_pkts += 1
 
     def wait_writer_idle(self, timeout_s: float = 2.0) -> bool:
         """Wait until the writer has written everything queued (tests, tools)."""
@@ -1320,7 +1361,8 @@ class OakRecorder:
         opened (recording or not). pkt_age_s: seconds since the last packet
         (None before the first). session: open recording session or None.
         session_pkts: packets queued for that session. dropped: packets
-        dropped because the writer fell behind (since start).
+        not written since start (writer 60 s behind, or a failed open or
+        write). write_failed: the current video file failed to open or write.
         """
         last = self._last_pkt_mono
         return {
@@ -1331,13 +1373,16 @@ class OakRecorder:
             "session": self._session_start,
             "session_pkts": self._session_pkts,
             "dropped": self._dropped_pkts,
+            "write_failed": self._write_failed,
         }
 
     # -- Maintenance thread (MP4 conversion, pruning) ------------------------
 
+    _MIN_PRUNE_INTERVAL_S = 10.0
+
     def _maint_loop(self) -> None:
         _lower_thread_priority()
-        interval = max(10.0, float(getattr(self._cfg, "prune_interval_s", 300.0)))
+        interval = max(self._MIN_PRUNE_INTERVAL_S, float(getattr(self._cfg, "prune_interval_s", 300.0)))
         while True:
             try:
                 kind, arg = self._maint_queue.get(timeout=interval)
@@ -1347,7 +1392,11 @@ class OakRecorder:
                 if kind == "stop":
                     return
                 if kind == "convert":
-                    self._convert_session_video(arg)
+                    try:
+                        self._convert_session_video(arg)
+                    finally:
+                        with self._open_session_lock:
+                            self._inflight_sessions.discard(Path(arg).name)
                     self._cleanup_storage()
                 elif kind == "recover":
                     self._recover_unconverted()
@@ -1361,11 +1410,11 @@ class OakRecorder:
         """Convert sessions an earlier run left with only a raw video.h265."""
         if not self._base_dir.exists():
             return
-        for d in sorted(p for p in self._base_dir.iterdir() if p.is_dir()):
+        for d in self._session_dirs():
             if self._stop_event.is_set():
                 return
             with self._open_session_lock:
-                if d.name == self._open_session_name:
+                if d.name == self._open_session_name or d.name in self._inflight_sessions:
                     continue
             (d / "video.mp4.part").unlink(missing_ok=True)
             if (d / "video.h265").exists() and not (d / "video.mp4").exists():
@@ -1530,6 +1579,17 @@ class OakRecorder:
 
     # -- Storage cleanup -----------------------------------------------------
 
+    def _session_dirs(self) -> list[Path]:
+        """Real session folders (name matches SESSION_NAME_RE), oldest first."""
+        try:
+            return sorted(
+                (d for d in self._base_dir.iterdir()
+                 if SESSION_NAME_RE.fullmatch(d.name) and d.is_dir() and not d.is_symlink()),
+                key=lambda d: d.name,
+            )
+        except Exception:
+            return []
+
     def _cleanup_storage(self) -> None:
         """Delete the oldest sessions until all limits hold (maintenance thread).
 
@@ -1539,13 +1599,10 @@ class OakRecorder:
         """
         if not self._base_dir.exists():
             return
-        try:
-            sessions = sorted(
-                (d for d in self._base_dir.iterdir() if d.is_dir()),
-                key=lambda d: d.name,
-            )
-        except Exception:
-            return
+        # Only session folders count, for the size cap and for "newest":
+        # anything else in logs/oak (a hand-made "keep" folder) is never
+        # touched. The free-disk rule sees the whole disk anyway.
+        sessions = self._session_dirs()
         if not sessions:
             return
         newest = sessions[-1].name
@@ -1561,7 +1618,7 @@ class OakRecorder:
             if d.name == newest:
                 break
             with self._open_session_lock:
-                if d.name == self._open_session_name:
+                if d.name == self._open_session_name or d.name in self._inflight_sessions:
                     continue
             too_old = False
             if cutoff is not None:
