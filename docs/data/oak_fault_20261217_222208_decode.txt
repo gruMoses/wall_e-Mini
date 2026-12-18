@@ -1,0 +1,96 @@
+capture 2026-12-17 22:19:55.215102 .. 2026-12-17 22:22:21.215855  (146.0 s, 161605 URB records, 64608 XLink headers)
+headers: IN CLOSE_STREAM_RESP 1, IN CREATE_STREAM_REQ 10, IN CREATE_STREAM_RESP 10, IN PING_RESP 1, IN READ_REL_REQ 562, IN READ_REL_RESP 15576, IN WRITE_REQ 15576, IN WRITE_RESP 562, OUT CLOSE_STREAM_REQ 1, OUT CREATE_STREAM_REQ 10, OUT CREATE_STREAM_RESP 10, OUT PING_REQ 1, OUT READ_REL_REQ 15581, OUT READ_REL_RESP 563, OUT RESET_REQ 1, OUT WRITE_REQ 563, OUT WRITE_RESP 15580
+
+USB errors: 1
+  2026-12-17 22:22:15.101667 C bus 4 dev 73 ep 0x81 status -108 ESHUTDOWN
+
+anomalies: 7
+  2026-12-17 22:22:08.939487  host->dev  READ_REL_REQ       id=300094     stream=6                         size=363      flags=0x1  <-- request id REUSED (same id and type sent before)
+  2026-12-17 22:22:08.939908  dev->host  READ_REL_RESP      id=300094     stream=6    __x_6_bitstream      size=363      flags=0x1  <-- DUPLICATE response (its request was already answered)
+  2026-12-17 22:22:20.561057  host->dev  WRITE_RESP         id=300        stream=7    __x_3_depth          size=598      flags=0x1  <-- NO REQUEST in the capture; pending WRITE_REQ on stream 7: none
+  2026-12-17 22:22:20.563314  host->dev  WRITE_RESP         id=301        stream=6    __x_3_depth          size=337      flags=0x1  <-- NO REQUEST in the capture; pending WRITE_REQ on stream 6: none
+  2026-12-17 22:22:20.565169  host->dev  WRITE_RESP         id=302        stream=3    __x_3_depth          size=16       flags=0x1  <-- NO REQUEST in the capture; pending WRITE_REQ on stream 3: none
+  2026-12-17 22:22:20.565615  host->dev  READ_REL_RESP      id=304        stream=3    __x_3_depth          size=16       flags=0x1  <-- NO REQUEST in the capture; pending READ_REL_REQ on stream 3: none
+  2026-12-17 22:22:20.587726  host->dev  WRITE_RESP         id=305        stream=5    __x_3_depth          size=776693   flags=0x1  <-- NO REQUEST in the capture; pending WRITE_REQ on stream 5: none
+
+
+headers 22:22:08.80 .. 22:22:09.10 (from the 1 s listing; the stream-name column is a stale field, ignore it):
+  2026-12-17 22:22:08.800640  dev->host  READ_REL_RESP      id=300062     stream=6    __x_6_bitstream      size=363      flags=0x1
+  2026-12-17 22:22:08.801434  dev->host  WRITE_REQ          id=157263     stream=9                         size=512521   flags=0x1
+  2026-12-17 22:22:08.803862  dev->host  WRITE_REQ          id=157264     stream=8                         size=461356   flags=0x1
+  2026-12-17 22:22:08.803876  host->dev  WRITE_RESP         id=157263     stream=9    __x_3_depth          size=512521   flags=0x1
+  2026-12-17 22:22:08.803986  host->dev  READ_REL_REQ       id=300064     stream=9                         size=512521   flags=0x1
+  2026-12-17 22:22:08.805763  dev->host  READ_REL_RESP      id=300064     stream=9    __x_6_bitstream      size=512521   flags=0x1
+  2026-12-17 22:22:08.805806  host->dev  WRITE_RESP         id=157264     stream=8    __x_3_depth          size=461356   flags=0x1
+  2026-12-17 22:22:08.805881  host->dev  READ_REL_REQ       id=300065     stream=8                         size=461356   flags=0x1
+  2026-12-17 22:22:08.806052  dev->host  READ_REL_RESP      id=300065     stream=8    __x_6_bitstream      size=461356   flags=0x1
+  2026-12-17 22:22:08.816497  dev->host  WRITE_REQ          id=157265     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.816601  host->dev  WRITE_RESP         id=157265     stream=6    __x_3_depth          size=363      flags=0x1
+  2026-12-17 22:22:08.816671  host->dev  READ_REL_REQ       id=300068     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.816804  dev->host  READ_REL_RESP      id=300068     stream=6    __x_6_bitstream      size=363      flags=0x1
+  2026-12-17 22:22:08.820883  dev->host  WRITE_REQ          id=157266     stream=7                         size=25555    flags=0x1
+  2026-12-17 22:22:08.821149  host->dev  WRITE_RESP         id=157266     stream=7    __x_3_depth          size=25555    flags=0x1
+  2026-12-17 22:22:08.821221  host->dev  READ_REL_REQ       id=300070     stream=7                         size=25555    flags=0x1
+  2026-12-17 22:22:08.821338  dev->host  READ_REL_RESP      id=300070     stream=7    __x_6_bitstream      size=25555    flags=0x1
+  2026-12-17 22:22:08.831568  dev->host  WRITE_REQ          id=157267     stream=5                         size=776697   flags=0x1
+  2026-12-17 22:22:08.839982  dev->host  WRITE_REQ          id=157268     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.840037  host->dev  WRITE_RESP         id=157267     stream=5    __x_3_depth          size=776697   flags=0x1
+  2026-12-17 22:22:08.840125  host->dev  WRITE_RESP         id=157268     stream=6    __x_3_depth          size=363      flags=0x1
+  2026-12-17 22:22:08.840205  host->dev  READ_REL_REQ       id=300072     stream=5                         size=776697   flags=0x1
+  2026-12-17 22:22:08.840272  host->dev  READ_REL_REQ       id=300073     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.840395  dev->host  READ_REL_RESP      id=300072     stream=5    __x_6_bitstream      size=776697   flags=0x1
+  2026-12-17 22:22:08.840440  dev->host  READ_REL_RESP      id=300073     stream=6    __x_6_bitstream      size=363      flags=0x1
+  2026-12-17 22:22:08.856205  dev->host  WRITE_REQ          id=157269     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.856323  host->dev  WRITE_RESP         id=157269     stream=6    __x_3_depth          size=363      flags=0x1
+  2026-12-17 22:22:08.856394  host->dev  READ_REL_REQ       id=300076     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.856515  dev->host  READ_REL_RESP      id=300076     stream=6    __x_6_bitstream      size=363      flags=0x1
+  2026-12-17 22:22:08.868453  dev->host  WRITE_REQ          id=157270     stream=8                         size=461356   flags=0x1
+  2026-12-17 22:22:08.870288  dev->host  WRITE_REQ          id=157271     stream=9                         size=512521   flags=0x1
+  2026-12-17 22:22:08.870319  host->dev  WRITE_RESP         id=157270     stream=8    __x_3_depth          size=461356   flags=0x1
+  2026-12-17 22:22:08.870437  host->dev  READ_REL_REQ       id=300078     stream=8                         size=461356   flags=0x1
+  2026-12-17 22:22:08.872293  dev->host  READ_REL_RESP      id=300078     stream=8    __x_6_bitstream      size=461356   flags=0x1
+  2026-12-17 22:22:08.872337  host->dev  WRITE_RESP         id=157271     stream=9    __x_3_depth          size=512521   flags=0x1
+  2026-12-17 22:22:08.872402  host->dev  READ_REL_REQ       id=300079     stream=9                         size=512521   flags=0x1
+  2026-12-17 22:22:08.872650  dev->host  READ_REL_RESP      id=300079     stream=9    __x_6_bitstream      size=512521   flags=0x1
+  2026-12-17 22:22:08.876374  dev->host  WRITE_REQ          id=157272     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.876468  host->dev  WRITE_RESP         id=157272     stream=6    __x_3_depth          size=363      flags=0x1
+  2026-12-17 22:22:08.876534  host->dev  READ_REL_REQ       id=300082     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.876748  dev->host  READ_REL_RESP      id=300082     stream=6    __x_6_bitstream      size=363      flags=0x1
+  2026-12-17 22:22:08.882326  dev->host  WRITE_REQ          id=157273     stream=7                         size=25555    flags=0x1
+  2026-12-17 22:22:08.882615  host->dev  WRITE_RESP         id=157273     stream=7    __x_3_depth          size=25555    flags=0x1
+  2026-12-17 22:22:08.882700  host->dev  READ_REL_REQ       id=300084     stream=7                         size=25555    flags=0x1
+  2026-12-17 22:22:08.882826  dev->host  READ_REL_RESP      id=300084     stream=7    __x_6_bitstream      size=25555    flags=0x1
+  2026-12-17 22:22:08.897666  dev->host  WRITE_REQ          id=157274     stream=5                         size=776697   flags=0x1
+  2026-12-17 22:22:08.906055  dev->host  WRITE_REQ          id=157275     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.906112  host->dev  WRITE_RESP         id=157274     stream=5    __x_3_depth          size=776697   flags=0x1
+  2026-12-17 22:22:08.906203  host->dev  WRITE_RESP         id=157275     stream=6    __x_3_depth          size=363      flags=0x1
+  2026-12-17 22:22:08.906260  host->dev  READ_REL_REQ       id=300086     stream=5                         size=776697   flags=0x1
+  2026-12-17 22:22:08.906328  host->dev  READ_REL_REQ       id=300087     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.906433  dev->host  READ_REL_RESP      id=300086     stream=5    __x_6_bitstream      size=776697   flags=0x1
+  2026-12-17 22:22:08.906527  dev->host  READ_REL_RESP      id=300087     stream=6    __x_6_bitstream      size=363      flags=0x1
+  2026-12-17 22:22:08.917330  dev->host  WRITE_REQ          id=157276     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.917424  host->dev  WRITE_RESP         id=157276     stream=6    __x_3_depth          size=363      flags=0x1
+  2026-12-17 22:22:08.917503  host->dev  READ_REL_REQ       id=300090     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.917634  dev->host  READ_REL_RESP      id=300090     stream=6    __x_6_bitstream      size=363      flags=0x1
+  2026-12-17 22:22:08.934682  dev->host  WRITE_REQ          id=157277     stream=9                         size=512521   flags=0x1
+  2026-12-17 22:22:08.937034  host->dev  WRITE_RESP         id=157277     stream=9    __x_3_depth          size=512521   flags=0x1
+  2026-12-17 22:22:08.937051  dev->host  WRITE_REQ          id=157278     stream=8                         size=461356   flags=0x1
+  2026-12-17 22:22:08.937132  host->dev  READ_REL_REQ       id=300092     stream=9                         size=512521   flags=0x1
+  2026-12-17 22:22:08.939169  dev->host  WRITE_REQ          id=157279     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.939195  host->dev  WRITE_RESP         id=157278     stream=8    __x_3_depth          size=461356   flags=0x1
+  2026-12-17 22:22:08.939274  dev->host  READ_REL_RESP      id=300092     stream=9    __x_6_bitstream      size=512521   flags=0x1
+  2026-12-17 22:22:08.939301  host->dev  WRITE_RESP         id=157279     stream=6    __x_3_depth          size=363      flags=0x1
+  2026-12-17 22:22:08.939380  host->dev  READ_REL_REQ       id=300093     stream=8                         size=461356   flags=0x1
+  2026-12-17 22:22:08.939441  host->dev  READ_REL_REQ       id=300094     stream=6                         size=363      flags=0x1
+  2026-12-17 22:22:08.939583  dev->host  READ_REL_RESP      id=300093     stream=8    __x_6_bitstream      size=461356   flags=0x1
+  2026-12-17 22:22:08.939826  dev->host  READ_REL_RESP      id=300094     stream=6    __x_6_bitstream      size=363      flags=0x1
+  2026-12-17 22:22:08.955190  dev->host  WRITE_REQ          id=157280     stream=7                         size=25555    flags=0x1
+  2026-12-17 22:22:08.955431  host->dev  WRITE_RESP         id=157280     stream=7    __x_3_depth          size=25555    flags=0x1
+  2026-12-17 22:22:08.955507  host->dev  READ_REL_REQ       id=300098     stream=7                         size=25555    flags=0x1
+  2026-12-17 22:22:08.955602  dev->host  READ_REL_RESP      id=300098     stream=7    __x_6_bitstream      size=25555    flags=0x1
+  2026-12-17 22:22:08.972305  dev->host  WRITE_REQ          id=157282     stream=5                         size=776697   flags=0x1
+  2026-12-17 22:22:08.975260  host->dev  WRITE_RESP         id=157282     stream=5    __x_3_depth          size=776697   flags=0x1
+  2026-12-17 22:22:08.975334  host->dev  READ_REL_REQ       id=300100     stream=5                         size=776697   flags=0x1
+  2026-12-17 22:22:08.975487  dev->host  READ_REL_RESP      id=300100     stream=5    __x_6_bitstream      size=776697   flags=0x1
+  2026-12-17 22:22:08.939487  host->dev  READ_REL_REQ       id=300094     stream=6                         size=363      flags=0x1  <-- request id REUSED (same id and type sent before)
+  2026-12-17 22:22:08.939908  dev->host  READ_REL_RESP      id=300094     stream=6    __x_6_bitstream      size=363      flags=0x1  <-- DUPLICATE response (its request was already answered)

@@ -6,10 +6,10 @@ Read this before you change the OAK session code, the USB wiring, the camera pow
 
 There are two different faults. Only one of them is a real fault.
 
-1. **The real fault: one stream dies, the link stays up.** It happened 22 times in 779 h of camera time (2026-11-15 to 12-17), about once every 35 h. The USB link, the device and the other streams keep running. The kernel logs nothing at that moment. The fault sits inside the XLink protocol between depthai and the camera's firmware: a release reply arrives that matches no pending request, XLink drops it, and the stream thread waits for it for ever. This is shown in the source and fits every event. What sends the wrong reply (the camera's firmware or the host library) is **not proven**. It is not the cable, not the USB speed, not heat and not power: the data contradict each of these.
+1. **The real fault: one stream dies, the link stays up.** It happened 22 times in 779 h of camera time (2026-11-15 to 12-17), about once every 35 h. The USB link, the device and the other streams keep running. The kernel logs nothing at that moment. The fault sits inside the XLink protocol between depthai and the camera's firmware: a release reply arrives that matches no pending request, XLink drops it, and the stream thread waits for it for ever. This is shown in the source and fits every event. The first real capture (2026-12-17 22:22:08, section 14) shows who starts it: the host sent one release request twice, 46 µs apart, and the camera answered both. So the fault starts in the host library (XLink inside depthai, on the Pi), not in the camera's firmware. This rests on one capture; where in the host code it happens is not yet known. It is not the cable, not the USB speed, not heat and not power: the data contradict each of these.
 2. **The other fault: the whole camera drops off the bus.** Five drops in the record match a moment when Kevin was working on the cable or right at the robot. For four of them, his own notes give the time to the second. No spontaneous drop of the whole camera is in the record.
 
-The deciding experiment is a USB header capture on the camera's bus, kept in a ring until the next fault (section 7). It shows the request and reply IDs on the wire, and tells host from firmware.
+The deciding experiment is a USB header capture on the camera's bus, kept in a ring until the next fault (section 7). It shows the request and reply IDs on the wire, and tells host from firmware. It caught its first fault on 2026-12-17 (section 14).
 
 ## 1. How the camera is wired and powered today
 
@@ -287,7 +287,51 @@ How to read the anomalies:
 
 ### Not verified until a real capture exists
 
-- That libpcap on the Pi gives link type 220 and that the `link[]` filter matches. `install.sh` compiles the filter but cannot prove it matches.
-- That every header goes in its own 84-byte transfer on this firmware (true in the XLink host source; the device side is not visible).
-- The real record rate, history length and CPU cost.
-- The decoder was tested only on synthetic captures built in the test.
+All four points were settled by the capture of 2026-12-17 22:22:08 (section 14):
+- The filter matches and the decoder read the real capture without a change.
+- Every header was in its own 84-byte transfer, in both directions: 64,608 headers decoded, and the requests and replies pair up.
+- Record rate 1,107 a second (161,605 records in 146 s). The 160 MB ring holds 146 s. The watcher saved the ring 12 s after the fault line. tcpdump takes about 6 % of one core.
+- The decoder's anomaly rules worked on real traffic. After a session restart it flags the first replies of the new session (ids 300 to 305 here) as `NO REQUEST`: they are answers to requests that fell outside the ring. Ignore them.
+
+## 14. First real capture: 2026-12-17 22:22:08 (IMU stream)
+
+This is fault 23. The robot was disarmed and parked in the garage. The device session was 22 min old. USB 3, the 3 ft cord with ferrites. The watchdog restarted the session; the camera was healthy again 10.9 s after the fault.
+
+- Saved on the robot: `/home/pi/oak_usb_captures/20261217_222208/` (16 ring files, 146 s of traffic, the run log, the journal, the kernel lines). The raw capture is not in the repo (25 MB).
+- Decoder extract: `docs/data/oak_fault_20261217_222208_decode.txt`.
+- USB errors: none before the fault. The only one is `-108 ESHUTDOWN` at 22:22:15.10; that is the watchdog closing the session.
+
+### The wire at the fault
+
+Stream 6 is the IMU stream: packets of 363 bytes, 47 to 50 a second.
+
+| Time 22:22:08 | Direction | Type | ID | Stream | Note |
+|---|---|---|---|---|---|
+| .939169 | camera to host | WRITE_REQ | 157279 | 6 | the last IMU packet |
+| .939301 | host to camera | WRITE_RESP | 157279 | 6 | |
+| .939380 | host to camera | READ_REL_REQ | 300093 | 8 | another stream, normal |
+| .939441 | host to camera | READ_REL_REQ | 300094 | 6 | release of the IMU packet |
+| .939487 | host to camera | READ_REL_REQ | 300094 | 6 | **the same request again, 46 µs later** |
+| .939583 | camera to host | READ_REL_RESP | 300093 | 8 | |
+| .939826 | camera to host | READ_REL_RESP | 300094 | 6 | reply to the first |
+| .939908 | camera to host | READ_REL_RESP | 300094 | 6 | reply to the second |
+| .939975 | (host log) | | | | `no request for this response: XLINK_READ_REL_RESP 1` |
+
+### What it shows
+
+- The host sent one release request twice: the same ID, stream and size. Only one IMU packet had arrived since the last release.
+- The camera answered both. The host matched the first reply. For the second it had nothing pending, and it logged the `F:` line 67 µs later.
+- After that the camera sent no packet on stream 6. The other streams ran on at 61 to 66 packets a second until the restart.
+- In the table of section 13 ("After a fault") this is the row `request id REUSED`. The `DUPLICATE response` next to it is the camera's correct answer to the doubled request.
+
+### What it means
+
+- The fault starts in the host library. Case (a) of section 5, the camera sending a reply with an ID the host never had pending, is ruled out for this event: the ID was the host's own, sent twice.
+- Section 5 said that the host thread which sent the release "is never woken". For this event that is wrong: the first reply woke it. The stream dies on the camera's side: the camera stops sending on a stream that got two releases for one packet. Why it stops is a guess until the source is read: the device counts each release against the stream's fill level, so a second release probably breaks that count and the device's writer for the stream then waits for ever.
+- Section 5 also said the host path "has no ordering race". The send has one: an event went out twice. Where in the host code this happens is not yet known (source work started 2026-12-18).
+- Hypotheses 2 to 5 of section 6 (signal, host starvation, heat, power) do not fit: no USB error, a clean doubled request, the robot idle.
+
+### Limits
+
+- One capture. Nineteen earlier faults have the same log line and the same picture on the host; whether each was a doubled request is not known. The three "silent" faults are open.
+- The capture service stays on the robot to catch a second fault. Removing it stops a service and needs Kevin's go.
