@@ -77,6 +77,7 @@ except ModuleNotFoundError:
     from pi_app.control.safety import SafetyEvent  # type: ignore
     from pi_app.control.imu_steering import ImuSteeringCompensator  # type: ignore
     from pi_app.control.obstacle_avoidance import ObstacleAvoidanceController  # type: ignore
+    from pi_app.control.blind_depth_floor import CorridorQuality, FAIL_CLOSED_QUALITY  # type: ignore
     from pi_app.control.follow_me import FollowMeController  # type: ignore
     from pi_app.control.gesture_control import GestureStateMachine  # type: ignore
     from pi_app.control.waypoint_nav import (  # type: ignore
