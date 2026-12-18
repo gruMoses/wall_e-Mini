@@ -54,6 +54,7 @@ try:
     from pi_app.app.imu_stall import ImuStallMonitor, imu_status_text
     from pi_app.app.phone_override import fresh_override_bytes
     from pi_app.app.oak_startup import start_oak_reader
+    from pi_app.app.host_health import HostHealthSampler
     from pi_app.control.netting_mute import near_share, detection_drops_mute
     from pi_app.control.person_stop_hold import NeutralTimer, rc_link_live
     from config import config
@@ -92,6 +93,7 @@ except ModuleNotFoundError:
     from pi_app.app.imu_stall import ImuStallMonitor, imu_status_text  # type: ignore
     from pi_app.app.phone_override import fresh_override_bytes  # type: ignore
     from pi_app.app.oak_startup import start_oak_reader  # type: ignore
+    from pi_app.app.host_health import HostHealthSampler  # type: ignore
     from pi_app.control.netting_mute import near_share, detection_drops_mute  # type: ignore
     from pi_app.control.person_stop_hold import NeutralTimer, rc_link_live  # type: ignore
     from config import config  # type: ignore
@@ -599,6 +601,7 @@ def run() -> int:
         _vesc_debug_last_t = 0.0
         _console_last_print_t = 0.0
         _last_slow_write_t = 0.0
+        _host_health_sampler = None  # created on the first slow line
         prev_imu_ts = getattr(controller, "_last_imu_update", None)
         bt_shared_path = Path("/tmp/wall_e_bt_latest.json")
         bt_cached_data = None
@@ -1624,12 +1627,20 @@ def run() -> int:
                             _gps_health = gps_reader.get_health()
                         except Exception:
                             _gps_health = None
+                    _host_health = None
+                    try:
+                        if _host_health_sampler is None:
+                            _host_health_sampler = HostHealthSampler()
+                        _host_health = _host_health_sampler.sample()
+                    except Exception:
+                        _host_health = None
                     slow_obj = build_slow_obj(
                         now_ts=time.time(),
                         imu_pipeline=imu_pipeline,
                         oak_camera_health=oak_camera_health,
                         chip_temp_c=_chip_temp_c,
                         gps_health=_gps_health,
+                        host_health=_host_health,
                     )
                     if log_fh is not None:
                         try:

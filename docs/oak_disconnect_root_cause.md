@@ -1,0 +1,196 @@
+# Why the camera drops: root-cause analysis (2026-12-17)
+
+Read this before you change the OAK session code, the USB wiring, the camera power or the depthai version. `docs/oak_fast_recovery.md` has the recovery side.
+
+## Answer
+
+There are two different faults. Only one of them is a real fault.
+
+1. **The real fault: one stream dies, the link stays up.** It happened 22 times in 779 h of camera time (2026-11-15 to 12-17), about once every 35 h. The USB link, the device and the other streams keep running. The kernel logs nothing at that moment. The fault sits inside the XLink protocol between depthai and the camera's firmware: a release reply arrives that matches no pending request, XLink drops it, and the stream thread waits for it for ever. This is shown in the source and fits every event. What sends the wrong reply (the camera's firmware or the host library) is **not proven**. It is not the cable, not the USB speed, not heat and not power: the data contradict each of these.
+2. **The other fault: the whole camera drops off the bus.** Five drops in the record match a moment when Kevin was working on the cable or right at the robot. For four of them, his own notes give the time to the second. No spontaneous drop of the whole camera is in the record.
+
+The deciding experiment is a USB header capture on the camera's bus, kept in a ring until the next fault (section 7). It shows the request and reply IDs on the wire, and tells host from firmware.
+
+## 1. How the camera is wired and powered today
+
+- OAK-D Lite (`1944301041EB087E00`) straight into a USB 3 port of the Pi 5 (`usb 4-1`, 5000M). There is no hub.
+- Hub history:
+  - On 2026-11-05 the Pi-to-hub cable got its 5 V wire cut ("hub VBUS cut"). This stopped the hub back-feeding the Pi. The hub then ran on its own supply from the pack.
+  - On 11-13 the hub was removed (`docs/rc_arduino_gps_wiring.md`).
+  - On 11-15 the camera moved to a Pi port for data and power (`docs/pi_power_architecture.md` 7).
+- Power: the camera's 5 V comes from the Pi port. `usb_max_current_enable=1` is set in `config.txt`, which allows 1.6 A for all ports together. The camera declares 896 mA. The Arduino (CH340, `usb 3-2`) is the only other USB device.
+- Cord history: old cords until 12-05 12:26. Then a 6 ft Tripp Lite U428-006, with ferrites from 12-08. Since 12-10 15:41, a 3 ft Tripp Lite with ferrites.
+- USB speed: USB 2 (`max_usb_speed = "HIGH"`) until 12-08 11:00, USB 3 since.
+- Software: depthai 3.6.1, XLink commit `f001d710`, device firmware commit `358472a9`, bootloader 0.0.28 (from the crash dump metadata). Kernel 6.12.34+rpt-rpi-2712.
+- Settings: no XLink chunk size is set, and no depthai or XLink log level. Device watchdog: 1500 ms, initial delay 8000 ms (the depthai defaults, read from the crash dump). The camera's USB autosuspend is off (`power/control` = `on`).
+- Pi power since the 12-06 boot: `throttled=0x0`, so there was no under-voltage, throttling or capping at any time (the flags stick). EXT5V reads 5.17 V now.
+
+## 2. The real faults: one stream dies
+
+Sources: the `wall-e` journal (from 2026-11-13), the kernel journal (`journalctl _TRANSPORT=kernel`), the run logs (from 12-10; these carry the OAK chip temperature every second). The test faults of 12-17 16:35-16:39 (software unplug) and the deploy restarts are left out.
+
+"F" means depthai logged `dispatcherResponseServe:923 no request for this response: XLINK_READ_REL_RESP 1`. "silent" means the same picture without that line. "Age" is how long the device session had been up. Cord: O = old, 6 = 6 ft Tripp Lite, 3 = 3 ft Tripp Lite.
+
+| # | Time (CST) | Stream | Log | Age h | USB | Cord | Robot | Chip °C | Kernel at the fault |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 11-15 14:58:22 | IMU | F | 1.7 | 2 | O | disarmed | - | nothing until the restart (+10 s) |
+| 2 | 11-19 05:53:36 | IMU | silent | 57.1 | 2 | O | disarmed | - | nothing until the restart |
+| 3 | 11-19 21:37:35 | IMU | F | 15.7 | 2 | O | disarmed | - | nothing until the restart |
+| 4 | 11-22 03:11:59 | IMU | F | 53.6 | 2 | O | disarmed | - | nothing until the restart |
+| 5 | 11-22 08:43:46 | depth | F | 5.5 | 2 | O | disarmed | - | nothing (no watchdog then; dead 25.6 h) |
+| 6 | 11-25 20:51:38 | depth | F | 3.6 | 2 | O | disarmed | - | nothing (dead 11.8 h) |
+| 7 | 11-26 21:33:33 | depth | F | 6.0 | 2 | O | disarmed | - | nothing until the restart |
+| 8 | 11-30 00:23:35 | depth | F | 32.7 | 2 | O | disarmed | - | nothing until the restart |
+| 9 | 11-30 06:21:31 | depth | F | 6.0 | 2 | O | disarmed, charging | - | nothing until the restart |
+| 10 | 12-01 02:02:05 | IMU | F | 3.9 | 2 | O | disarmed | - | nothing until the restart |
+| 11 | 12-02 20:38:53 | RGB/NN | silent | 42.6 | 2 | O | disarmed | - | nothing until the restart |
+| 12 | 12-03 05:28:04 | IMU | F | 8.8 | 2 | O | disarmed | - | nothing until the restart |
+| 13 | 12-04 19:39:06 | IMU | F | 3.5 | 2 | O | disarmed, charging | - | nothing until the restart |
+| 14 | 12-06 19:58:51 | IMU | F | 2.9 | 2 | 6 | disarmed | - | nothing until the restart |
+| 15 | 12-08 14:57:16 | RGB/NN | F | 0.4 | 2 | 6+f | disarmed | - | nothing until the restart |
+| 16 | 12-10 08:42:50 | clock sync (per the 12-15 count) | F | 40.2 | 3 | 6+f | disarmed | - | nothing; no data stream stopped |
+| 17 | 12-10 19:46:23 | RGB/NN | silent | 4.1 | 3 | 3 | disarmed | 72-73 | nothing until the restart |
+| 18 | 12-13 07:43:11 | RGB/NN | F | 0.4 | 3 | 3+f | disarmed | 75 | nothing until the restart |
+| 19 | 12-13 18:44:14 | IMU | F | 0.8 | 3 | 3+f | disarmed | 76 | nothing until the restart |
+| 20 | 12-15 14:29:01 | IMU | F | 27.6 | 3 | 3+f | disarmed | 73 | nothing until the restart |
+| 21 | 12-15 17:12:42 | RGB/NN | F | 0.5 | 3 | 3+f | **armed** | 57 | nothing until the restart |
+| 22 | 12-16 01:42:17 | RGB/NN | F | 3.2 | 3 | 3+f | disarmed | 69 | nothing until the restart |
+
+"Nothing until the restart" means this. The first kernel line is `usb 4-1: USB disconnect` (or `3-1`) 2.8 to 11 s after the fault. That is the watchdog closing the session. Then the camera re-enumerates as the bootloader (`03e7:2485`) and as the booted device (`03e7:f63b`), as on every normal start. There was no xhci error, reset, over-current or under-voltage at any fault. The only over-current lines since 11-13 are one burst on 11-15 at 13:07, during the re-cabling.
+
+### Pattern
+
+- **Rate:** 22 in 779 h, 2.8 per 100 h.
+  - USB 2: 15 in 558 h, 2.7 per 100 h.
+  - USB 3: 7 in 222 h, 3.2 per 100 h.
+  - Old cords: 13 in 488 h, 2.7 per 100 h.
+  - 6 ft cord: 3 in 123 h, 2.4 per 100 h.
+  - 3 ft cord: 6 in 168 h, 3.6 per 100 h.
+  - None of these differ beyond chance.
+- **Robot state:** 21 of 22 with the robot disarmed and parked, mostly at night in the garage. That is where the robot spends most of its time. Two were during a charge, about the charger's share of the time. One was armed.
+- **Temperature:** chip at 57 °C (#21, outside, cold) up to 76 °C (#19). The chip reached 76.7 °C on 12-13 18:10-18:40 with no fault. The 1 s records before #20 and #22 show no change in frame rate, latency, loop time or temperature.
+- **Stream:** IMU 10, depth 5, RGB/NN 6, clock sync 1.
+  - The IMU sends about 100 messages a second (50 since 12-15). Depth and NN send 15 each.
+  - If the risk were per message, the IMU would take about 77 % of the faults, 16 of 21. It took 10 (binomial p ≈ 0.003).
+  - If the risk were per byte, depth (about 7.7 MB/s) would dominate. It took 5.
+  - So each stream carries a similar risk per hour, whatever its traffic. This is a measured pattern; the reason is not known.
+- **Session age:** in the first 4 h, 10 faults in 192 h (5.2 per 100 h). After that, 12 in 588 h (2.0 per 100 h). Weak: p ≈ 0.05, and early sessions are mostly daytime with more activity.
+- **Time of day:** none from 09:00 to 13:59, against 4.5 expected (p ≈ 0.01). This window was picked after looking at the data, so it is probably chance. Keep watching.
+- **Clustering:** none. The gaps run from 6 h to 4 days.
+- **Since the 12-15 traffic cut** (45 % fewer messages): 1 fault in 46 h. Too short to judge.
+
+## 3. The whole-camera drops: they were cable work
+
+These show `Couldn't read data from stream` on all five streams at once, and `Device likely crashed but did not reboot in time to get the crash dump`. The kernel logs `USB disconnect` within 0.2-0.8 s, with no xhci error. The camera is then off the bus for 6-80 s.
+
+| Time | Off the bus | What was going on (source) |
+|---|---|---|
+| 11-14 14:23-14:43 (3) | - | The day the X1202 went on the robot. Many reboots and power tests. Kernel log not kept for that boot. |
+| 11-26 15:22:32 | about 100 s | Kevin flipped the USB-C plug to get USB 3 (`docs/rtk_float_investigation.md` 2.3e: USB 3 "at 15:24:17 (it needed the USB-C plug flipped)"). |
+| 12-05 12:26:29 | 27 s | Cord swap to the 6 ft Tripp Lite ("after the swap (12:26:29)", 2.3g). |
+| 12-05 13:18:58 | 6 s | Kevin turned the USB-C plug over ("(13:18:58)", 2.3g). |
+| 12-10 15:39:51 | 80 s | Cord swap to the 3 ft Tripp Lite ("reconnected ... at 15:41:15", 2.3h). |
+| 12-12 15:01:18 | 23 s | Someone was right at the robot: camera range 1.20 m → 0.66 m at 15:00:55, GPS satellites 33 → 9 → 0 at 15:00:25-15:00:44 (the antenna plate work). Probable, not proven. |
+
+All happened disarmed, between 12:00 and 16:00, which is when Kevin works on the robot. A software unplug (12-17 test) gives the same log lines, so `Device likely crashed` does not mean that the device crashed.
+
+## 4. The crash dumps
+
+There are two dumps besides the test ones:
+- **2026-11-11 15:44:15.** errorId 9001, at a device uptime of 9.0 s. The device's once-a-second line shows USB TX at 14.9 MB/s at 3.5 s, then 289 B/s at 4.5 s. The host stopped talking 4.5 s after boot, and the device watchdog (1500 ms) reset it. This is not a firmware crash. The journal does not go back to 11-11, so the reason the host stopped is not known.
+- **2026-12-17 16:37:21 (test).** The same errorId 9001, after `VSC2_EVENT_INTERFACE_DOWN`. So 9001 means "the host went away", not a fault inside the camera.
+
+Device load in both: LeonOS 32 %, LeonRT 26 %, heap 48 %. Temperatures 71-77 °C.
+
+No dump exists for a real stream fault. None is expected: the device does not crash in that fault.
+
+## 5. Mechanism (from the XLink source, commit `f001d710`)
+
+- Each depthai output queue has a host thread. It calls `XLinkReadMoveData` (no timeout). That call takes the packet and then calls `XLinkReleaseData`. `XLinkReleaseData` queues a `READ_REL_REQ` with a new event ID and waits on the thread's semaphore with **no timeout**.
+- One scheduler thread marks the request PENDING and then sends it. The same thread later matches the device's `READ_REL_RESP` by event ID and type (`dispatcherResponseServe`).
+- If nothing PENDING matches, it logs the `F:` line and drops the reply. The waiting thread is never woken. That stream is dead until the session closes. The other streams run on.
+- The mark and the match run on the same thread, so the normal host path has no ordering race.
+
+That leaves two places for the fault:
+- (a) The camera sends a reply with an ID the host never had pending: a firmware or device-side XLink fault.
+- (b) The host's queue entry was changed by something else.
+
+depthai 3.6.1 makes no timed XLink calls in steady state. The watchdog, timesync and log threads block, and so do the queue readers. So the known host bug fixed in XLink `45c3339c` (in depthai 3.12.0 and later) is probably not our path. That bug was a timed-out read leaving a dangling entry.
+
+The three "silent" faults show the same picture without the `F:` line. Either the line was lost, or the reply matched the wrong request. This is not known.
+
+## 6. Hypotheses, ranked
+
+| Rank | Cause | What it predicts | For | Against | Confidence |
+|---|---|---|---|---|---|
+| 1 | Protocol defect in XLink: camera firmware or host library (section 5) | One stream hangs, the link stays up, no kernel event, rate set by software not hardware | Every event fits. No kernel event. The same rate at USB 2 and 3, three cords, ferrites on and off. Luxonis forum reports of the same message on Jetson, Windows and other hosts have no cause given. | Cannot yet say host or firmware. The per-stream (not per-message) risk is unexplained. | Likely (about 70 %) |
+| 2 | Signal or EMI corruption of one packet | Rate changes with cord, speed and ferrites; byte-heavy depth hit most; USB errors in the kernel | - | USB has CRC and retries. No kernel errors. The rate did not change across 3 cords, 2 speeds and ferrites. The IMU (smallest packets) is hit most. | Unlikely (about 10 %) |
+| 3 | Host starved (CPU load, a stalled thread) | Faults during heavy load or stalls | Not tested: host CPU load was never logged | 21 of 22 at idle, mostly at night. No loop or latency change in the second before. The matching thread does not depend on Python. | Unlikely, not excluded (about 10 %) |
+| 4 | Camera overheating | Faults at the highest chip temperatures | - | Faults at 57 °C and 76 °C; 76.7 °C without a fault. Luxonis measured 87-100 °C on an OAK-D Lite at 30-40 °C ambient, inside its rating; it crashed only at 125 °C. | Very unlikely |
+| 5 | Power: Pi port limit, X1202 charge bursts | Whole-device resets, under-voltage flags | - | A brownout resets the whole camera; this fault keeps it up. `throttled=0x0` over 9 faults since 12-06. `walle-power` logged no input dip except at its own halts, and no charge burst after 11-15; the cells sit at 3.95 V, above the hold. | Ruled out for the stream fault |
+
+For the whole-camera drops: human cable work is proven for four, probable for one. A spontaneous device crash or power drop is not seen.
+
+## 7. The deciding experiment: capture the IDs on the wire
+
+Keep a header-only USB capture of bus 4 in a ring buffer, and save it when the next `F:` line appears.
+
+- **How:** `modprobe usbmon`, then `tcpdump -i usbmon4 -s 128 -B 4096 -C 8 -W 8 -w /run/oakrca/usb.pcap`.
+  - That is 8 rotating files of 8 MB in RAM, roughly the last 5-10 minutes.
+  - About 500 transfers a second at 128 bytes is about 150 KB/s.
+  - A small watcher follows `journalctl -u wall-e -f` and copies the ring files to disk when it sees `no request for this response`.
+- **Cost:** a short script, root, and Kevin's go: it loads a kernel module and runs a root capture on the camera bus. It runs at `nice 19` and does not touch the camera. Expect about 35 h to the next fault; there is a 95 % chance of one within 105 h.
+- **Read:** decode the XLink event headers (id, type, stream, size) in the second before the fault. Find the stream's last `READ_REL_REQ` (host to device) and the matching `READ_REL_RESP` (device to host).
+
+| What the capture shows | Meaning | Next step |
+|---|---|---|
+| The reply carries a different ID from the request, or a second reply follows one request | Camera firmware or device-side XLink | Report to Luxonis with the capture; try a newer firmware (depthai upgrade) |
+| The IDs match on the wire, yet the host logged "no request" | Host XLink bug (queue entry changed) | Upgrade depthai; report with the capture |
+| No reply at all for the last request, and a stray reply elsewhere | Same split as row 1 | As row 1 |
+| USB errors (status -71, -32, short or retried transfers) at that moment | Physical layer after all | Cord, port, powered camera path |
+
+Rejected:
+- `XLINK_LEVEL=debug`: it logs every event, thousands of lines a second, and would change the timing it is meant to observe.
+- A depthai upgrade on its own: it can show whether the rate drops, but not why.
+
+## 8. Logging added on this branch
+
+The 1 Hz `slow` line in the run log gets a `host` block: Pi CPU temperature, 1-min load, all-core busy share since the last second, and the live under-voltage alarm (`rpi_volt` `in0_lcrit_alarm`).
+- Code: `pi_app/app/host_health.py`; tests in `pi_app/tests/test_host_health.py`.
+- It reads four small kernel files once a second and never touches the camera or USB. Any failed read gives `null`.
+- It tests hypothesis 3 at the next fault.
+
+## 9. What would fix it
+
+| Option | What it does | Cost | Risk |
+|---|---|---|---|
+| Keep the fast recovery (done, about 8 s) | Hides the fault, does not fix it | none | 8 s on the stale floor each time |
+| Upgrade depthai to 3.13 or later | New camera firmware and XLink: USB read changes, crash and hang fixes. No release note names this fault. | About a day, plus re-checks: IMU axes (3.6.1 flipped RAW), `camera_fps` latency, `Pipeline.start` freeze, recording, hand tracking | Regressions. It needs about 150 h to judge: with no change, the chance of 0 faults in 150 h is 1.5 %. |
+| Fewer streams on the link | Each stream seems to carry its own share of the risk, so dropping one (for example the RGB preview when no viewer is open) cuts faults by about its share | Code change | Loses that function |
+| Report to Luxonis with the capture of section 7 | A real fix in firmware or XLink | Free | Slow; not in our hands |
+| Separate 5 V for the camera (USB-C Y-cable or powered hub) | Luxonis advice for any Pi. Our data shows no power fault. | About $15-25 | Low. Does not fix the stream fault. |
+| Strain relief on the camera plug | Stops drops from cable work and knocks | Cheap | none |
+
+## 10. Side finding
+
+`rpi-connect-wayvnc.service` (user service) fails and restarts every 5 to 6 s. The restart counter was 105,103 on 12-02, and it is still looping on 12-17. That means a process start and a systemd job about 16,000 times a day. It is not shown to cause the camera fault: its period is too short to tell by timing. It is waste and jitter either way. Turning Raspberry Pi Connect off (or its screen sharing) is Kevin's call.
+
+## 11. Sources outside the robot
+
+These cover other cameras, hosts and versions, and none gives a cause:
+- The same `no request for this response: XLINK_READ_REL_RESP` line:
+  - https://discuss.luxonis.com/d/4994-error-xlink-read-rel-resp (RVC2, Python API, "after a long period"; one user tied it to a chip at 77 °C, anecdotal)
+  - https://discuss.luxonis.com/d/5766-camera-disconnections (Jetson Orin Nano, OAK-FFC-4P, depthai 2.29)
+  - https://discuss.luxonis.com/d/5534-help-on-using-multiple-cameras (Windows, five OAK-1; fixed with a better supply, alongside device crashes)
+  - https://github.com/luxonis/depthai-core/issues/721
+- XLink history from `f001d710` (depthai 3.6.1) to `a5b18b12` (3.13.0): 16 commits. None changes the "no request" check or the release path. `45c3339c` fixes a timed-out read that left a dangling queue entry (in 3.12.0 and later). https://github.com/luxonis/XLink
+- Power: https://docs.luxonis.com/hardware/platform/deploy/usb-deployment-guide (OAK 500-900 mA with spikes; external power advised for a Pi). https://discuss.luxonis.com/d/5974-pi-5-issue-with-oak-d (Pi 5, staff: brownouts from the port's current limit). Both are about whole-device drops, not one stream.
+- Temperature: https://docs.luxonis.com/hardware/platform/environmental-specifications/operating-temperature
+
+## 12. What was not checked
+
+- Host CPU load at past faults: it was never logged (section 8 adds it).
+- What sent the bad reply: this needs section 7.
+- The 11-14 drops: the kernel log of that boot is lost.
+- Run logs before 12-10 were rotated away, so there is no chip temperature for faults 1 to 16.
+- The `F:` line's missing cause in the three silent faults.

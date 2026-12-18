@@ -759,7 +759,8 @@ def should_write_slow_line(now: float, last_write_t: float, interval_s: float = 
 
 
 def build_slow_obj(
-    *, now_ts: float, imu_pipeline, oak_camera_health, chip_temp_c, gps_health=None
+    *, now_ts: float, imu_pipeline, oak_camera_health, chip_temp_c, gps_health=None,
+    host_health=None,
 ) -> dict:
     """Build the 1 Hz "slow" diagnostics line.
 
@@ -801,4 +802,8 @@ def build_slow_obj(
             "hand_detect_rate": _oak.get("hand_detect_rate"),
         },
         "gps_health": gps_health,
+        # Pi CPU temperature, load, busy share and under-voltage alarm
+        # (pi_app/app/host_health.py, 2026-12-17): lets a camera stream fault
+        # be checked against host load and heat. None when not sampled.
+        "host": host_health,
     }
