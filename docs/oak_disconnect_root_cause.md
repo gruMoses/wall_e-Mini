@@ -6,7 +6,7 @@ Read this before you change the OAK session code, the USB wiring, the camera pow
 
 There are two different faults. Only one of them is a real fault.
 
-1. **The real fault: one stream dies, the link stays up.** It happened 22 times in 779 h of camera time (2026-11-15 to 12-17), about once every 35 h. The USB link, the device and the other streams keep running. The kernel logs nothing at that moment. The fault sits inside the XLink protocol between depthai and the camera's firmware: a release reply arrives that matches no pending request, XLink drops it, and the stream thread waits for it for ever. This is shown in the source and fits every event. The first real capture (2026-12-17 22:22:08, section 14) shows who starts it: the host sent one release request twice, 46 µs apart, and the camera answered both. So the fault starts in the host library (XLink inside depthai, on the Pi), not in the camera's firmware. This rests on one capture; where in the host code it happens is not yet known. It is not the cable, not the USB speed, not heat and not power: the data contradict each of these.
+1. **The real fault: one stream dies, the link stays up.** It happened 22 times in 779 h of camera time (2026-11-15 to 12-17), about once every 35 h. The USB link, the device and the other streams keep running. The kernel logs nothing at that moment. The fault sits inside the XLink protocol between depthai and the camera's firmware: a release reply arrives that matches no pending request, XLink drops it, and the stream thread waits for it for ever. This is shown in the source and fits every event. The first real capture (2026-12-17 22:22:08, section 14) shows who starts it: the host sent one release request twice, 46 µs apart, and the camera answered both. So the fault starts on the host (the Pi), not in the camera's firmware. The source work of 2026-12-18 puts it one layer below XLink: the USB library that depthai bundles (libusb 1.0.26) has a race on ARM that can report a finished send as "success, 0 bytes"; XLink's `usb_write` loop then sends the same 84 bytes again. libusb fixed that race in 1.0.27; no depthai release up to 3.13.0 has the fix. Likely, not proven: it rests on one capture and on reading the source (section 14, `docs/oak_double_send_source_analysis.md`). It is not the cable, not the USB speed, not heat and not power: the data contradict each of these.
 2. **The other fault: the whole camera drops off the bus.** Five drops in the record match a moment when Kevin was working on the cable or right at the robot. For four of them, his own notes give the time to the second. No spontaneous drop of the whole camera is in the record.
 
 The deciding experiment is a USB header capture on the camera's bus, kept in a ring until the next fault (section 7). It shows the request and reply IDs on the wire, and tells host from firmware. It caught its first fault on 2026-12-17 (section 14).
@@ -110,6 +110,8 @@ No dump exists for a real stream fault. None is expected: the device does not cr
 - One scheduler thread marks the request PENDING and then sends it. The same thread later matches the device's `READ_REL_RESP` by event ID and type (`dispatcherResponseServe`).
 - If nothing PENDING matches, it logs the `F:` line and drops the reply. The waiting thread is never woken. That stream is dead until the session closes. The other streams run on.
 - The mark and the match run on the same thread, so the normal host path has no ordering race.
+
+Correction, 2026-12-18 (section 14): in the captured fault the host thread WAS woken (the first reply matched). The stream dies on the camera's side. And the doubled request does not come from the dispatcher; it comes from the USB write below it. Read this section with that in mind.
 
 That leaves two places for the fault:
 - (a) The camera sends a reply with an ID the host never had pending: a firmware or device-side XLink fault.
@@ -328,7 +330,27 @@ Stream 6 is the IMU stream: packets of 363 bytes, 47 to 50 a second.
 
 - The fault starts in the host library. Case (a) of section 5, the camera sending a reply with an ID the host never had pending, is ruled out for this event: the ID was the host's own, sent twice.
 - Section 5 said that the host thread which sent the release "is never woken". For this event that is wrong: the first reply woke it. The stream dies on the camera's side: the camera stops sending on a stream that got two releases for one packet. Why it stops is a guess until the source is read: the device counts each release against the stream's fill level, so a second release probably breaks that count and the device's writer for the stream then waits for ever.
-- Section 5 also said the host path "has no ordering race". The send has one: an event went out twice. Where in the host code this happens is not yet known (source work started 2026-12-18).
+- Section 5 also said the host path "has no ordering race". The dispatcher has none; the race is one layer down (next heading).
+
+### Where the doubled request comes from (source work, 2026-12-18)
+
+Full text with file and line references: `docs/oak_double_send_source_analysis.md`.
+
+- Both copies of the request are byte-identical, the header's nanosecond send stamp included. XLink writes a new stamp on every send call, and consecutive sends differ by about 60 µs. So XLink's send ran once, and one send became two USB transfers. Checked on the capture: 1 byte-identical pair in 32,310 host headers, none from the camera.
+- The first transfer completed with status 0 and all 84 bytes. The second went out 19 µs later.
+- The only code that does this is the loop in XLink's `usb_write()` (`usb_host.cpp`): it sends again when libusb returns success with 0 bytes transferred.
+- libusb 1.0.26 can return that on ARM: the thread that completes a transfer sets "done" with no lock and no barrier, so the sending thread can see "done" before it sees the status and the length, and reads the zeroed defaults. libusb fixed this race in 1.0.27 (commit `c5aec6bd67`, issue 1263). That this race gives "success, 0 bytes" is an inference; nobody upstream names that outcome.
+- On the robot depthai loads its own bundled libusb: `~/.local/lib/python3.11/site-packages/depthai.libs/libusb1-82384abc.0.so`, version 1.0.26.11748. The system libusb is 1.0.26 too, and Debian 12 has nothing newer.
+- No depthai release fixes it: 3.7.1 to 3.13.0 all pin libusb 1.0.26, and `usb_write` is unchanged.
+- Why the stream dies: the camera counts the packets the host still holds, per stream, in unsigned 32-bit counters, and takes one off for each release without a check. With one packet in flight, the second release wraps the counters to about 4 billion. The stream then reads "full" for ever and the camera's next write on it is parked. Other streams have their own counters. (Read in the public XLink source; the firmware's own copy is closed.)
+- Prediction for the "silent" faults, not checked: the same race on a read drops an 84-byte header from the camera. A lost release reply freezes a stream with no `F:` line.
+
+### What would fix it
+
+1. Replace the bundled libusb file by a build of upstream 1.0.27 or later (old file kept). Not done; it changes a library on the robot and needs a restart, so it needs Kevin's go. Not verified: that depthai 3.6.1 runs with it. After the swap, about 10 days without a fault would be good evidence (at one fault per 35 h, 10 fault-free days happen by chance in about 1 case in 1000).
+2. Fewer USB transfers lower the rate but do not fix it: batch the IMU reports, drop the RGB preview when nobody watches.
+3. Faster recovery: restart the session on the `F:` line and keep the stall watchdog for the silent kind.
+4. Report it to Luxonis (draft in the analysis file, not posted).
 - Hypotheses 2 to 5 of section 6 (signal, host starvation, heat, power) do not fit: no USB error, a clean doubled request, the robot idle.
 
 ### Limits
