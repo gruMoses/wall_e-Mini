@@ -247,7 +247,7 @@ def test_ble_busy_shows_the_reason_and_retries_with_backoff():
 
 # -- the robot side: the refusal is sent, then the session ends -----------------
 
-def _relay_to_listener(token, first=b'{"type":"link","v":1}\n'):
+def _relay_to_listener(token, first=b'{"type":"link","v":1}\n', bonded=False, peer_uid=None):
     """phone socket <-> spp.relay_client <-> real BtLinkListener._serve."""
     s = TeleopSession(command_sink=lambda l, r: None, require_rc_arm=False)
     listener = pl.BtLinkListener(pl.PhoneLinkHub(s), token, lambda pid, link: {})
@@ -258,10 +258,11 @@ def _relay_to_listener(token, first=b'{"type":"link","v":1}\n'):
     srv.listen(1)
     phone, robot_side = socket.socketpair()
     t = threading.Thread(target=spp.relay_client, args=(robot_side, ("AA:BB", 1), first),
-                         kwargs={"addr": addr}, daemon=True)
+                         kwargs={"addr": addr, "bonded": bonded}, daemon=True)
     t.start()
     up, _ = srv.accept()
-    threading.Thread(target=listener._serve, args=(up, "relay1"), daemon=True).start()
+    threading.Thread(target=listener._serve, args=(up, "relay1"),
+                     kwargs={"peer_uid": peer_uid}, daemon=True).start()
     phone.settimeout(5.0)
 
     def cleanup():
@@ -278,28 +279,42 @@ def _read_to_eof(sock):
         got += chunk
 
 
-def test_serial_relay_delivers_bt_needs_token_then_closes():
-    phone, t, cleanup = _relay_to_listener("")
+# Serial since 2026-12-19: the bond is the gate, not the drive key. These two
+# tests used to pin the key refusals over serial (bt_needs_token,
+# unauthorized); serial now refuses an unbonded peer with not_paired,
+# whatever the key, and takes a bonded one without a key.
+
+@pytest.mark.parametrize("token", ["", "test-token-not-real"])
+def test_serial_relay_delivers_not_paired_then_closes(token):
+    phone, t, cleanup = _relay_to_listener(token)
     try:
         got = _read_to_eof(phone)          # EOF: the session ended
         assert [json.loads(x) for x in got.splitlines()] == \
-            [{"type": "error", "error": "bt_needs_token"}]
+            [{"type": "error", "error": "not_paired"}]
         t.join(timeout=3.0)
         assert not t.is_alive()
     finally:
         cleanup()
 
 
-def test_serial_relay_delivers_unauthorized_then_closes():
-    phone, t, cleanup = _relay_to_listener("test-token-not-real")
+@pytest.mark.parametrize("token", ["", "test-token-not-real"])
+def test_serial_relay_bonded_phone_gets_in_without_a_key(token):
+    phone, t, cleanup = _relay_to_listener(token, bonded=True, peer_uid=0)
     try:
         f = phone.makefile("rb")
         assert json.loads(f.readline())["type"] == "hello"
-        phone.sendall((json.dumps({"type": "auth", "pid": PID, "mac": "0" * 64}) + "\n").encode())
-        assert json.loads(f.readline()) == {"type": "error", "error": "unauthorized"}
-        assert f.readline() == b""          # then closed
-        t.join(timeout=3.0)
-        assert not t.is_alive()
+        phone.sendall((json.dumps({"type": "auth", "pid": PID}) + "\n").encode())
+        assert json.loads(f.readline()) == {"type": "auth_ok", "pid": PID}
+    finally:
+        cleanup()
+
+
+def test_serial_bonded_claim_from_a_non_root_relay_is_refused():
+    phone, t, cleanup = _relay_to_listener("", bonded=True, peer_uid=1000)
+    try:
+        got = _read_to_eof(phone)
+        assert [json.loads(x) for x in got.splitlines()] == \
+            [{"type": "error", "error": "not_paired"}]
     finally:
         cleanup()
 

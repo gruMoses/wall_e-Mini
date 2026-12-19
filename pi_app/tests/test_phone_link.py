@@ -349,24 +349,28 @@ def test_link_status_and_summary(caplog):
     assert "bt open:" in caplog.text
 
 
-# -- Bluetooth handshake gate ------------------------------------------------
+# -- Bluetooth serial handshake gate -----------------------------------------
+# Since 2026-12-19 (Kevin: pairing is the lock) the serial link's gate is the
+# root relay's word that the peer is a bonded phone (``bonded``), not the
+# drive key. These tests used to pin the HMAC answer with the key; they now
+# pin the bond gate, with the key on and off.
 
-def bt_conn(token=TOKEN, nonce="ab" * 16, clock=None):
+def bt_conn(token=TOKEN, nonce="ab" * 16, clock=None, bonded=True):
     s, hub, motor, clk = make()
     hub.close_link(PID, "bt-1")
     c = BtLinkConnection(hub, token, "bt-9", peer_addr="AA:BB:CC:DD:EE:FF",
-                         now_fn=clock or clk, nonce_fn=lambda: nonce)
+                         now_fn=clock or clk, nonce_fn=lambda: nonce, bonded=bonded)
     return s, hub, c, clk
 
 
-def auth_line(nonce="ab" * 16, pid=PID, token=TOKEN):
-    return json.dumps({"type": "auth", "pid": pid, "mac": bt_auth_mac(token, nonce, pid)})
+def auth_line(pid=PID):
+    return json.dumps({"type": "auth", "pid": pid})
 
 
 def test_bt_good_handshake_opens_the_link():
     s, hub, c, clk = bt_conn()
     hello = json.loads(c.start()[0])
-    assert hello["type"] == "hello" and hello["nonce"] == "ab" * 16
+    assert hello["type"] == "hello" and hello["v"] == 2 and hello["paired"] is True
     assert c.feed_line('{"type":"link","v":1}') == []
     out = c.feed_line(auth_line())
     assert json.loads(out[0]) == {"type": "auth_ok", "pid": PID}
@@ -387,10 +391,9 @@ def test_bt_nothing_counts_before_the_handshake():
 
 
 @pytest.mark.parametrize("bad", [
-    lambda: auth_line(token="wrong"),
-    lambda: auth_line(nonce="cd" * 16),          # a replay of another session
-    lambda: json.dumps({"type": "auth", "pid": PID, "mac": ""}),
-    lambda: json.dumps({"type": "auth", "pid": "NOT-A-PID", "mac": "00"}),
+    lambda: json.dumps({"type": "auth"}),
+    lambda: json.dumps({"type": "auth", "pid": "NOT-A-PID"}),
+    lambda: json.dumps({"type": "auth", "pid": 12345}),
 ])
 def test_bt_bad_auth_is_refused_and_closed(bad):
     s, hub, c, clk = bt_conn()
@@ -403,11 +406,39 @@ def test_bt_bad_auth_is_refused_and_closed(bad):
     assert not s.armed
 
 
-def test_bt_refused_outright_when_the_token_is_off():
-    s, hub, c, clk = bt_conn(token="")
+@pytest.mark.parametrize("token", ["", TOKEN])
+def test_bt_not_bonded_is_refused_whatever_the_key(token):
+    s, hub, c, clk = bt_conn(token=token, bonded=False)
     out = c.start()
-    assert json.loads(out[0])["error"] == "bt_needs_token"
+    assert json.loads(out[0]) == {"type": "error", "error": "not_paired"}
     assert c.closed
+    ph = Phone(clk)
+    assert c.feed_line(auth_line()) == []
+    c.feed_line(json.dumps(ph.msg("arm", hold_ms=600)))
+    c.feed_line(json.dumps(ph.msg("estop")))
+    assert not s.armed and not s.estop_latched and not c.authed
+
+
+@pytest.mark.parametrize("token", ["", TOKEN])
+def test_bt_bonded_is_accepted_with_the_wifi_key_off_and_on(token):
+    s, hub, c, clk = bt_conn(token=token)
+    assert json.loads(c.start()[0])["type"] == "hello"
+    assert json.loads(c.feed_line(auth_line())[0]) == {"type": "auth_ok", "pid": PID}
+    hub.close_link(PID, "ws-1")
+    c.feed_line(json.dumps(Phone(clk).msg("arm", hold_ms=600)))
+    assert s.armed
+
+
+def test_bt_an_old_pages_mac_is_ignored_the_bond_decides():
+    s, hub, c, clk = bt_conn()
+    c.start()
+    out = c.feed_line(json.dumps({"type": "auth", "pid": PID, "mac": "0" * 64}))
+    assert json.loads(out[0])["type"] == "auth_ok"
+    s2, hub2, c2, _ = bt_conn(bonded=False)
+    c2.start()
+    good = bt_auth_mac(TOKEN, "ab" * 16, PID)   # the old right answer opens nothing
+    assert c2.feed_line(json.dumps({"type": "auth", "pid": PID, "mac": good})) == []
+    assert not c2.authed
 
 
 def test_bt_handshake_times_out():
@@ -442,10 +473,10 @@ def test_bt_close_after_auth_releases_the_driver():
     assert not s.armed
 
 
-def test_page_matches_the_server_hmac_and_tags_every_message():
-    # The page's formula and the server's must agree.
-    assert "'walle-bt-v1|' + m.nonce + '|' + PID" in _DRIVE_HTML
-    assert pl.BT_HMAC_LABEL == "walle-bt-v1"
+def test_page_answers_the_serial_hello_without_a_key_and_tags_every_message():
+    # Serial since 2026-12-19: the page answers with its phone id only.
+    assert "writeLine({type: 'auth', pid: PID});" in _DRIVE_HTML
+    assert "'walle-bt-v1|'" not in _DRIVE_HTML
     # Every message gets the phone id and one sequence counter.
     assert "o.pid = PID;" in _DRIVE_HTML and "o.seq = seq++;" in _DRIVE_HTML
     # E-STOP is repeated on every link until a status shows the latch.
@@ -466,17 +497,18 @@ def test_listener_end_to_end_over_a_unix_socket():
     s, hub, motor, clock = make()
     hub.close_link(PID, "bt-1")
     addr = "\0wall_e_phone_link_test_%d" % os.getpid()
-    lst = pl.BtLinkListener(hub, TOKEN, lambda pid: {"armed": s.armed}, addr=addr)
+    lst = pl.BtLinkListener(hub, TOKEN, lambda pid: {"armed": s.armed}, addr=addr,
+                            bond_uids=(0, os.getuid()))
     assert lst.start()
     try:
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         c.connect(addr)
         c.settimeout(2.0)
         f = c.makefile("rwb", buffering=0)
-        f.write(b'{"ev":"open","addr":"AA:BB"}\n{"type":"link","v":1}\n')
+        f.write(b'{"ev":"open","addr":"AA:BB","bonded":true}\n{"type":"link","v":1}\n')
         hello = json.loads(f.readline())
-        mac = bt_auth_mac(TOKEN, hello["nonce"], PID)
-        f.write((json.dumps({"type": "auth", "pid": PID, "mac": mac}) + "\n").encode())
+        assert hello["type"] == "hello"
+        f.write((json.dumps({"type": "auth", "pid": PID}) + "\n").encode())
         assert json.loads(f.readline())["type"] == "auth_ok"
         f.write((json.dumps(Phone(clock).msg("arm", hold_ms=600)) + "\n").encode())
         st = json.loads(f.readline())
@@ -715,8 +747,12 @@ def test_review_sequence_jump_bound():
 
 
 def test_review_non_ascii_mac_is_refused_cleanly():
-    s, hub, c, clk = bt_conn()
+    # The MAC is checked on BLE only since 2026-12-19 (serial: the bond).
+    s, hub, motor, clk = make()
+    c = BtLinkConnection(hub, TOKEN, "ble-9", link=pl.LINK_BLE, now_fn=clk,
+                         nonce_fn=lambda: "ab" * 16, relay_mono=clk.t)
     c.start()
+    c.feed_line(json.dumps({"type": "link", "pn": "cd" * 16}))
     out = c.feed_line(json.dumps({"type": "auth", "pid": PID, "mac": "é" * 64}))
     assert json.loads(out[0])["error"] == "unauthorized"
     assert c.closed
@@ -840,7 +876,8 @@ def test_review_listener_caps_connections_and_closes_an_idle_link(monkeypatch):
     s = TeleopSession(command_sink=Motor(), require_rc_arm=False)
     hub = PhoneLinkHub(s)
     addr = "\0wall_e_phone_link_cap_%d" % os.getpid()
-    lst = pl.BtLinkListener(hub, TOKEN, lambda pid: {"armed": s.armed}, addr=addr)
+    lst = pl.BtLinkListener(hub, TOKEN, lambda pid: {"armed": s.armed}, addr=addr,
+                            bond_uids=(0, os.getuid()))
     assert lst.start()
     socks = []
     try:
@@ -848,7 +885,7 @@ def test_review_listener_caps_connections_and_closes_an_idle_link(monkeypatch):
             c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             c.connect(addr)
             c.settimeout(2.0)
-            c.sendall(b'{"ev":"open","addr":"AA"}\n')
+            c.sendall(b'{"ev":"open","addr":"AA","bonded":true}\n')
             assert b"hello" in c.recv(4096)
             socks.append(c)
         extra = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -864,10 +901,10 @@ def test_review_listener_caps_connections_and_closes_an_idle_link(monkeypatch):
         c.connect(addr)
         c.settimeout(3.0)
         f = c.makefile("rwb", buffering=0)
-        f.write(b'{"ev":"open","addr":"AA"}\n')
+        f.write(b'{"ev":"open","addr":"AA","bonded":true}\n')
         hello = json.loads(f.readline())
-        f.write((json.dumps({"type": "auth", "pid": PID,
-                             "mac": bt_auth_mac(TOKEN, hello["nonce"], PID)}) + "\n").encode())
+        assert hello["type"] == "hello"
+        f.write((json.dumps({"type": "auth", "pid": PID}) + "\n").encode())
         assert json.loads(f.readline())["type"] == "auth_ok"
         t0 = _t.monotonic()
         while f.readline():          # statuses, then EOF on the idle close

@@ -70,7 +70,14 @@ fi
 echo "[run_main] Starting main application (using system Python)..."
 
 cd "$APP_DIR"
-# Drive key (on since 2026-12-19): ~/.config/wall_e/teleop_token; WALL_E_TELEOP_TOKEN="" switches it off, for bench work only.
+# Drive key OFF again (Kevin, 2026-12-19, afternoon): the home network and the
+# tailnet are the trust anchor for the Wi-Fi page, as from 2026-06-11 until the
+# morning of 2026-12-19. Bluetooth serial needs no key: only phones paired
+# during a pairing window get it (docs/phone_bluetooth_link_design.md section 9).
+# BLE still needs the key, so it is refused while this line stands.
+# Set-but-empty switches the key off. To switch it on: delete this line (the
+# key then comes from ~/.config/wall_e/teleop_token, made on first start).
+export WALL_E_TELEOP_TOKEN=""
 # depthai 3.6+ runs AutoCalibration by default, which can change the camera
 # geometry the corridor uses; keep it off until evaluated (docs/depthai_upgrade.md).
 # Older depthai ignores the variable.

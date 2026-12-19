@@ -973,7 +973,8 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
                     token_path: str = DEFAULT_TOKEN_PATH,
                     frame_source: Optional[Callable[[], Optional[bytes]]] = None,
                     frame_client_hook: Optional[Callable[[bool], None]] = None,
-                    phone_bt_link: bool = False):
+                    phone_bt_link: bool = False,
+                    pairing_gate=None):
     """Register the /drive page, the drive WebSocket, and REST fallbacks on ``app``.
 
     Additive only: it adds new routes and does not modify any existing route.
@@ -1001,6 +1002,13 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
     the same session (newest sequence number wins, late copies dropped).
     ``phone_bt_link=True`` also starts the listener for the Bluetooth relay
     from ``wall-e-spp``. Returns the hub.
+
+    Pairing window (2026-12-19, ``pi_app/io/bt_pairing.py``): with
+    ``phone_bt_link`` the routes ``/api/teleop/bt/pairing`` (GET status,
+    POST open / close) and ``/api/teleop/bt/forget`` ask wall-e-spp, which
+    alone talks to BlueZ. A ``PairingGate`` refuses to open a window unless
+    the robot is known to be disarmed and closes it when the robot arms.
+    ``pairing_gate`` injects one (tests).
     """
     from flask import Blueprint, Response, request
     from pi_app.web import phone_link as _pl
@@ -1056,6 +1064,22 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
                 st["sc"] = hub.stamp_status(pid)
         return st
 
+    def _armed_state() -> Optional[bool]:
+        """True / False, or None when the robot's arm state is unknown (no
+        RC telemetry yet): the pairing window then stays shut."""
+        st = session.status()
+        if st.get("armed"):
+            return True
+        rc = st.get("rc_state")
+        if rc is None:
+            return None
+        return bool(rc[0])
+
+    if pairing_gate is None and phone_bt_link:
+        from pi_app.io import bt_pairing as _bp
+        pairing_gate = _bp.PairingGate(_armed_state)
+        pairing_gate.start()
+
     if phone_bt_link:
         listener = _pl.BtLinkListener(
             hub, token,
@@ -1070,7 +1094,7 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         # The page shell is open (2026-12-19): a home-screen app opens plain
         # /drive and cannot send the key, and the page asks for it itself. It
         # is a fixed string with no key and no robot data; every route that
-        # reads state or acts (WebSocket, /api/teleop/*, camera, Bluetooth)
+        # reads state or acts (WebSocket, /api/teleop/*, camera, BLE)
         # still needs the key.
         return Response(_DRIVE_HTML, content_type="text/html")
 
@@ -1136,6 +1160,41 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         if not _auth_ok():
             return _json({"error": "unauthorized"}, 401)
         return _json(_status_payload(_client_id()))
+
+    # -- Bluetooth pairing window (2026-12-19) ------------------------------
+
+    from pi_app.web.peer_guard import local_peer_required
+
+    # Home LAN and tailnet only (peer_guard), like the other control routes:
+    # opening the robot to new phones is a control action.
+    @bp.route("/api/teleop/bt/pairing", methods=["GET", "POST"])
+    @local_peer_required
+    def bt_pairing():
+        if not _auth_ok():
+            return _json({"error": "unauthorized"}, 401)
+        if pairing_gate is None:
+            return _json({"ok": False, "available": False, "error": "off"})
+        if request.method == "GET":
+            return _json(pairing_gate.status())
+        p = request.get_json(silent=True) or {}
+        action = p.get("action")
+        if action == "open":
+            r = pairing_gate.open()
+        elif action == "close":
+            r = pairing_gate.close("drive page")
+        else:
+            return _json({"ok": False, "error": "bad_action"}, 400)
+        return _json(r)
+
+    @bp.route("/api/teleop/bt/forget", methods=["POST"])
+    @local_peer_required
+    def bt_forget():
+        if not _auth_ok():
+            return _json({"error": "unauthorized"}, 401)
+        if pairing_gate is None:
+            return _json({"ok": False, "available": False, "error": "off"})
+        p = request.get_json(silent=True) or {}
+        return _json(pairing_gate.forget(p.get("addr")))
 
     @bp.route("/api/teleop/camera/frame")
     def rest_camera_frame():
@@ -2000,7 +2059,14 @@ body.more-open .sticks,body.more-open .spd-seg{display:none;}
     <div class="mbtns">
       <button type="button" class="mbtn wide go" id="m-bt-btn">CONNECT BLUETOOTH</button>
     </div>
-    <div class="mhint" id="m-bt-hint">A second link beside Wi-Fi. Pair the phone with "walle" in Android Bluetooth settings first, then CONNECT and pick "walle". The robot takes each command from whichever link brings it first. The stop rules do not change.</div>
+    <div class="mhint" id="m-bt-hint">A second link beside Wi-Fi, for phones paired with the robot. CONNECT and pick "walle". The robot takes each command from whichever link brings it first. The stop rules do not change.</div>
+    <h3 class="msec">PAIRING <span class="mb" id="m-pair-badge">&mdash;</span></h3>
+    <div class="mline" id="m-pair-line">&hellip;</div>
+    <div class="mbtns">
+      <button type="button" class="mbtn wide go" id="m-pair-btn">PAIR A PHONE</button>
+    </div>
+    <div id="m-pair-list"></div>
+    <div class="mhint" id="m-pair-hint">PAIR A PHONE opens the robot for new phones for 2 minutes (disarmed only; arming closes it). In that time pair "walle" in the phone's Android Bluetooth settings. Only paired phones get the Bluetooth serial link.</div>
     <h3 class="msec">BLUETOOTH LE <span class="mb" id="m-ble-badge">&mdash;</span></h3>
     <div class="mline" id="m-ble-line">&hellip;</div>
     <div class="mbtns">
@@ -2367,12 +2433,75 @@ function bleSlotFree(slot) { return {busy: false, gen: slot.gen, id: slot.id, si
 var BT_REFUSALS = {
   bt_needs_token: 'Robot refused: its drive key is switched off',
   unauthorized: 'Robot refused: wrong drive key on this phone',
-  busy: 'Robot refused: another phone holds the link'
+  busy: 'Robot refused: another phone holds the link',
+  /* Serial since 2026-12-19: paired phones only (no key). */
+  not_paired: 'This phone is not paired with the robot. Open PAIR A PHONE first',
+  bt_open: 'Robot refused: its Bluetooth is open to every phone outside a pairing window',
+  bt_check_failed: 'Robot refused: it could not check this phone\'s pairing'
 };
 function btRefusal(code) {
   var known = Object.prototype.hasOwnProperty.call(BT_REFUSALS, code);
   return {text: known ? BT_REFUSALS[code] : 'Robot refused the link',
-          hold: code === 'bt_needs_token' || code === 'unauthorized'};
+          hold: code === 'bt_needs_token' || code === 'unauthorized' || code === 'not_paired'};
+}
+/* The serial port could not be chosen or opened. An unpaired phone never
+   reaches the robot (the link must be encrypted, which needs the pairing),
+   so the browser's error is all the page gets: say what it usually means. */
+function btOpenFailText(what, e) {
+  return what + ': ' + ((e && e.message) || e) +
+    '. If this phone is not paired with the robot, open PAIR A PHONE first.';
+}
+/* The PAIRING section of the Bluetooth card (2026-12-19). st: the answer of
+   GET /api/teleop/bt/pairing, or null (no answer). ageS: seconds since it
+   came, for the countdown. */
+function btPairView(st, ageS) {
+  var v = {badge: '', cls: '', line: '', btn: 'PAIR A PHONE', btnCls: 'go', disabled: true,
+           open: false, phones: [], forget: false};
+  if (!st) { v.badge = 'NO ANSWER'; v.cls = 'warn'; v.line = 'No answer from the robot.'; return v; }
+  if (st.available === false) {
+    v.badge = 'N/A'; v.cls = 'bad';
+    v.line = 'The robot\'s Bluetooth helper (wall-e-spp) does not answer, so phones cannot be paired.';
+    return v;
+  }
+  var ph = st.phones || [];
+  for (var i = 0; i < ph.length; i++) {
+    v.phones.push({addr: String(ph[i].addr || ''),
+                   label: (ph[i].name ? String(ph[i].name) : 'phone') + ' \u00b7 ' + String(ph[i].addr || '') +
+                          (ph[i].connected ? ' \u00b7 connected' : '')});
+  }
+  v.forget = st.armed === false;
+  if (st.window_open) {
+    var left = Math.max(0, Math.ceil((Number(st.remaining_s) || 0) - (ageS || 0)));
+    v.badge = 'OPEN ' + left + ' s'; v.cls = 'warn'; v.open = true;
+    v.line = 'Pair "walle" in this phone\'s Bluetooth settings now. Closes by itself in ' + left +
+             ' s, and at once when the robot arms.';
+    v.btn = 'CLOSE PAIRING'; v.btnCls = 'stop'; v.disabled = false;
+    return v;
+  }
+  if (st.open_outside_window) {
+    v.badge = 'OPEN!'; v.cls = 'bad';
+    v.line = 'The robot\'s Bluetooth was found open to every phone outside a pairing window; ' +
+             'it refuses Bluetooth links until that ends.';
+    return v;
+  }
+  v.badge = 'CLOSED';
+  var n = v.phones.length;
+  var paired = n ? n + ' paired phone' + (n > 1 ? 's' : '') + '.' : 'No paired phone.';
+  if (st.armed === true) { v.line = paired + ' Disarm to pair a phone.'; return v; }
+  if (st.armed !== false) { v.line = paired + ' Robot arm state unknown: pairing stays shut.'; return v; }
+  v.line = paired; v.disabled = false;
+  return v;
+}
+/* The robot's answer to PAIR A PHONE / FORGET, in plain words. */
+function btPairReply(r) {
+  if (r && r.ok) return 'OK';
+  var e = r && r.error;
+  return ({armed: 'Refused: disarm first',
+           robot_state_unknown: 'Refused: the robot\'s arm state is unknown',
+           relay_unreachable: 'Refused: the Bluetooth helper (wall-e-spp) does not answer',
+           bluez: 'Refused: Bluetooth on the robot did not answer',
+           unknown_addr: 'That phone is not paired',
+           unauthorized: 'Refused: drive key'})[e] || ('Refused' + (e ? ': ' + e : ''));
 }
 /* Drive key (2026-12-19). store: get() / set(v) / del(); ask(msg) returns the
    typed text or null. At most one automatic prompt per page load; a blank
@@ -3111,15 +3240,16 @@ connect();
 <script>
 /* Bluetooth link (2026-12-17, docs/phone_bluetooth_link_design.md).
    Web Serial over Bluetooth RFCOMM (Chrome on Android 138+) to the robot's
-   SPP server, which relays it to the drive session. The robot sends a
-   nonce; the page answers with HMAC-SHA256(drive token, nonce and phone id),
-   so the token never crosses the radio. After that every message the page
-   sends on Wi-Fi also goes out here (send() above). The robot keeps the
-   newest copy from either link; the stop rules are the same on both. */
+   SPP server, which relays it to the drive session. Since 2026-12-19 the
+   robot takes this link only from a phone it has paired with (section 9),
+   over an encrypted link; no drive key. The robot says hello, the page
+   answers with its phone id. After that every message the page sends on
+   Wi-Fi also goes out here (send() above). The robot keeps the newest copy
+   from either link; the stop rules are the same on both. */
 (function () {
   var SPP = '00001101-0000-1000-8000-00805f9b34fb';
   function $(id) { return document.getElementById(id); }
-  var has = ('serial' in navigator) && !!window.crypto && !!window.crypto.subtle;
+  var has = ('serial' in navigator);
   var enc = new TextEncoder(), dec = new TextDecoder();
   var port = null, writer = null, reader = null;
   var authed = false, wanted = false, retryTmr = null;
@@ -3166,14 +3296,6 @@ connect();
   }
   function setPhase(p, n) { phase = p; if (n != null) note = n; render(); }
 
-  function hex(buf) {
-    return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
-  }
-  function hmacHex(keyStr, msg) {
-    return crypto.subtle.importKey('raw', enc.encode(keyStr), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign'])
-      .then(function (key) { return crypto.subtle.sign('HMAC', key, enc.encode(msg)); })
-      .then(hex);
-  }
   function isOurPort(p) {
     try {
       var id = p.getInfo().bluetoothServiceClassId;
@@ -3199,7 +3321,7 @@ connect();
       readLoop(p, reader);
     }, function (e) {
       if (port === p) port = null;
-      setPhase('error', 'Open failed: ' + ((e && e.message) || e));
+      setPhase('error', btOpenFailText('Open failed', e));
       schedule();
     });
   }
@@ -3228,11 +3350,9 @@ connect();
   }
   function onLine(line) {
     var m; try { m = JSON.parse(line); } catch (_) { return; }
-    if (m.type === 'hello' && m.nonce) {
-      if (!TOKEN) { wanted = false; save(); note = 'Needs the drive key.'; drop(port); return; }
-      hmacHex(TOKEN, 'walle-bt-v1|' + m.nonce + '|' + PID).then(function (mac) {
-        writeLine({type: 'auth', pid: PID, mac: mac});
-      });
+    if (m.type === 'hello') {
+      /* The relay has checked that this phone is paired; no key. */
+      writeLine({type: 'auth', pid: PID});
     } else if (m.type === 'auth_ok' && m.pid === PID) {
       authed = true; setPhase('up', '');
       window.__updateConnected();
@@ -3282,13 +3402,77 @@ connect();
       filters: [{bluetoothServiceClassId: SPP}],
       allowedBluetoothServiceClassIds: [SPP]
     }).then(openPort, function (e) {
-      setPhase('error', 'Not connected: ' + ((e && e.message) || e));
+      setPhase('error', btOpenFailText('Not connected', e));
       schedule();
     });
   });
   setInterval(render, 500);
   render();
   if (wanted) autoOpen();
+})();
+</script>
+<script>
+/* Pairing window (2026-12-19, docs/phone_bluetooth_link_design.md section 9).
+   PAIR A PHONE asks the robot over Wi-Fi to accept new phones for 2 minutes;
+   the robot refuses while armed and closes it on arming. The list shows the
+   paired phones with FORGET. Polls only while the MORE panel is open. */
+(function () {
+  function $(id) { return document.getElementById(id); }
+  var st = null, gotAt = 0, busy = false, note = '';
+  function hdrs() {
+    var h = {'Content-Type': 'application/json'};
+    if (TOKEN) h['X-Teleop-Token'] = TOKEN;
+    return h;
+  }
+  function call(method, url, body) {
+    return fetch(url, {method: method, cache: 'no-store', headers: hdrs(),
+                       body: body ? JSON.stringify(body) : undefined})
+      .then(function (r) { return r.json().catch(function () { return {}; }); });
+  }
+  function render() {
+    var v = btPairView(st, (performance.now() - gotAt) / 1000);
+    var b = $('m-pair-badge'); b.textContent = v.badge; b.className = 'mb' + (v.cls ? ' ' + v.cls : '');
+    $('m-pair-line').textContent = v.line;
+    var btn = $('m-pair-btn');
+    btn.textContent = v.btn; btn.className = 'mbtn wide ' + v.btnCls; btn.disabled = v.disabled || busy;
+    btn.dataset.open = v.open ? '1' : '0';
+    var list = $('m-pair-list');
+    var key = JSON.stringify([v.phones, v.forget, busy]);
+    if (list.dataset.key !== key) {
+      list.dataset.key = key;
+      while (list.firstChild) list.removeChild(list.firstChild);
+      v.phones.forEach(function (p) {   /* names come from the radio: text only */
+        var row = document.createElement('div'); row.className = 'mbtns';
+        var l = document.createElement('div'); l.className = 'mline'; l.textContent = p.label;
+        var f = document.createElement('button'); f.type = 'button'; f.className = 'mbtn stop';
+        f.textContent = 'FORGET'; f.disabled = !v.forget || busy;
+        f.addEventListener('click', function () { forget(p.addr, p.label); });
+        row.appendChild(l); row.appendChild(f); list.appendChild(row);
+      });
+    }
+    if (note) $('m-pair-hint').textContent = note;
+  }
+  function poll() {
+    if (!document.body.classList.contains('more-open') || document.hidden) return;
+    call('GET', '/api/teleop/bt/pairing').then(function (d) { st = d; gotAt = performance.now(); render(); },
+                                               function () { st = null; render(); });
+  }
+  function act(body, url) {
+    busy = true; render();
+    return call('POST', url, body).then(function (d) { note = btPairReply(d); },
+                                        function (e) { note = 'Error: ' + e; })
+      .then(function () { busy = false; poll(); render(); });
+  }
+  function forget(addr, label) {
+    if (!window.confirm('Forget ' + label + '? It then needs PAIR A PHONE again.')) return;
+    act({addr: addr}, '/api/teleop/bt/forget');
+  }
+  $('m-pair-btn').addEventListener('click', function () {
+    act({action: $('m-pair-btn').dataset.open === '1' ? 'close' : 'open'}, '/api/teleop/bt/pairing');
+  });
+  setInterval(poll, 1000);
+  setInterval(render, 250);
+  render();
 })();
 </script>
 <script>

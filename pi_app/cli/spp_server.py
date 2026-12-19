@@ -16,11 +16,13 @@ try:
     from pi_app.io.bt_proto import parse_cmd2, accept_cmd2, parse_v1, floats_to_bytes
     from pi_app.control.mapping import CENTER_OUTPUT_VALUE, MAX_OUTPUT, MIN_OUTPUT
     from pi_app.app import phone_override as _phone_override
+    from pi_app.io import bt_pairing as _pairing
 except ModuleNotFoundError:
     sys.path.append(str(Path(__file__).resolve().parents[2]))
     from pi_app.io.bt_proto import parse_cmd2, accept_cmd2, parse_v1, floats_to_bytes  # type: ignore
     from pi_app.control.mapping import CENTER_OUTPUT_VALUE, MAX_OUTPUT, MIN_OUTPUT  # type: ignore
     from pi_app.app import phone_override as _phone_override  # type: ignore
+    from pi_app.io import bt_pairing as _pairing  # type: ignore
 
 SPP_UUID = "00001101-0000-1000-8000-00805F9B34FB"
 
@@ -111,8 +113,11 @@ def ints_to_bytes(left_i: int, right_i: int):
 # docs/phone_bluetooth_link_design.md). A connection whose first line is
 # JSON (``{...}``) is the Drive page over Web Serial. This server does not
 # parse or judge it: it forwards the bytes both ways to the wall-e process
-# (``pi_app/web/phone_link.py``), which runs the token handshake and feeds
-# the one drive session. Nothing from this path touches the command file.
+# (``pi_app/web/phone_link.py``), which runs the handshake and feeds the one
+# drive session. Since 2026-12-19 a connection gets here only from a bonded
+# phone over an encrypted link (``gate_connection``); the open line then says
+# ``"bonded": true`` and the wall-e side needs no key (section 9 of the
+# design). Nothing from this path touches the command file.
 # Set WALL_E_SPP_RELAY_ENABLED=0 to turn the relay off.
 SPP_RELAY_ENV_VAR = "WALL_E_SPP_RELAY_ENABLED"
 PHONE_LINK_ADDR = "\0wall_e_phone_link"   # phone_link.BT_LINK_ADDR
@@ -224,13 +229,30 @@ def is_relay_line(line: str) -> bool:
     return line.lstrip().startswith("{")
 
 
-def relay_open_line(client_info) -> bytes:
+def relay_open_line(client_info, bonded: bool = False) -> bytes:
+    """First line to the wall-e process. ``bonded`` only when
+    ``PairingWindow.check_peer`` passed for this connection (2026-12-19):
+    the wall-e side then takes the serial link without a key."""
     addr = client_info[0] if isinstance(client_info, (tuple, list)) and client_info else client_info
-    return (json.dumps({"ev": "open", "addr": str(addr)}) + "\n").encode("utf-8")
+    ev = {"ev": "open", "addr": str(addr)}
+    if bonded is True:
+        ev["bonded"] = True
+    return (json.dumps(ev) + "\n").encode("utf-8")
+
+
+def refusal_line(code: str) -> bytes:
+    """What an RFCOMM peer that failed the pairing check gets (the page shows it)."""
+    return (json.dumps({"type": "error", "error": str(code)}) + "\n").encode("utf-8")
+
+
+# Adapter for the serial link (2026-12-19): an hci name or an adapter
+# address. Empty: the first adapter BlueZ lists (hci0 on the robot today).
+SPP_ADAPTER_ENV_VAR = "WALL_E_SPP_ADAPTER"
 
 
 def relay_client(client_sock, client_info, first_bytes: bytes,
-                 addr: str = PHONE_LINK_ADDR, on_auth=None, on_fail=None) -> None:
+                 addr: str = PHONE_LINK_ADDR, on_auth=None, on_fail=None,
+                 bonded: bool = False) -> None:
     """Pump bytes between the RFCOMM client and the wall-e process until either closes."""
     import socket
     import threading
@@ -268,7 +290,7 @@ def relay_client(client_sock, client_info, first_bytes: bytes,
     t = threading.Thread(target=down_pump, name="SppRelayDown", daemon=True)
     t.start()
     try:
-        up.sendall(relay_open_line(client_info) + first_bytes)
+        up.sendall(relay_open_line(client_info, bonded=bonded) + first_bytes)
         while not done.is_set():
             data = client_sock.recv(1024)
             if not data:
@@ -301,8 +323,29 @@ def run_server() -> int:
         print(f"SPP control output DISABLED (default; set {SPP_CONTROL_ENV_VAR}=1 to enable) — "
               f"commands are parsed/ACKed/logged but will NOT reach the motors", flush=True)
 
+    import logging
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    # Paired phones only (2026-12-19, docs/phone_bluetooth_link_design.md
+    # section 9): this process is the only one that talks to BlueZ. It owns
+    # the pairing window, checks every connection's bond before a byte is
+    # relayed, and answers the drive process on a local control socket.
+    window = open_pairing_window(_pairing.adapter_spec_from_env(SPP_ADAPTER_ENV_VAR))
+    ctl = _pairing.CtlServer(lambda req: _pairing.handle_ctl(window, req),
+                             allowed_uids=_pairing.drive_user_uids())
+    if not ctl.start():
+        print("Pairing control socket did not start: PAIR A PHONE will not work", flush=True)
+
     server_sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM)
-    server_sock.bind(("", bluetooth.PORT_ANY))
+    try:
+        level = _pairing.require_encryption(server_sock)
+    except Exception as e:
+        # Fail closed: without link encryption the bond check could be met
+        # by anyone who copies a paired phone's address.
+        print(f"RFCOMM encryption could not be required ({e}); not listening", flush=True)
+        return 2
+    print(f"RFCOMM link security level {level} (encrypted link required)", flush=True)
+    server_sock.bind((window_adapter_address(window), bluetooth.PORT_ANY))
     server_sock.listen(MAX_CLIENTS)
     port = server_sock.getsockname()[1]
     bluetooth.advertise_service(
@@ -348,10 +391,20 @@ def run_server() -> int:
 
     threading.Thread(target=reaper, name="SppReaper", daemon=True).start()
 
+    def pairing_monitor():
+        while should_run:
+            try:
+                window.tick()
+            except Exception as e:
+                print(f"Pairing monitor error: {e}", flush=True)
+            time.sleep(1.0)
+
+    threading.Thread(target=pairing_monitor, name="SppPairing", daemon=True).start()
+
     def serve(key, client_sock, client_info):
         try:
             _serve_client(client_sock, client_info,
-                          on_auth=lambda: table.mark_authed(key))
+                          on_auth=lambda: table.mark_authed(key), bonded=True)
         finally:
             with socks_lock:
                 socks.pop(key, None)
@@ -361,6 +414,8 @@ def run_server() -> int:
         try:
             client_sock, client_info = server_sock.accept()
         except Exception:
+            continue
+        if not refuse_unless_bonded(window, client_sock, client_info):
             continue
         key = next(ids)
         admitted, evict = table.admit(key, time.monotonic())
@@ -382,6 +437,66 @@ def run_server() -> int:
     return 0
 
 
+def open_pairing_window(spec: str, *, retry_s: float = 5.0, bluez_cls=None,
+                        sleep=time.sleep):
+    """The PairingWindow on the chosen adapter, closed at start. Waits for
+    BlueZ and the adapter (nothing is served before)."""
+    bluez_cls = bluez_cls or _pairing.BluezDbus
+    while True:
+        try:
+            bz = bluez_cls(spec)
+            break
+        except Exception as e:
+            print(f"Bluetooth adapter {spec or '(first)'} not available ({e}); "
+                  f"retrying in {retry_s:.0f} s", flush=True)
+            sleep(retry_s)
+    print(f"Serial link on adapter {bz.name} {bz.address} "
+          f"({SPP_ADAPTER_ENV_VAR}={spec or 'unset'})", flush=True)
+    window = _pairing.PairingWindow(bz)
+    window.start()
+    return window
+
+
+def window_adapter_address(window) -> str:
+    return window.adapter_address
+
+
+def gate_connection(window, client_sock, client_info):
+    """``(True, "bonded")`` only for a bonded peer on our adapter while the
+    adapter is not open outside a pairing window. Any doubt: refused."""
+    try:
+        peer = client_info[0] if isinstance(client_info, (tuple, list)) else client_info
+    except Exception:
+        return False, _pairing.REFUSE_CHECK
+    try:
+        local = client_sock.getsockname()
+        local = local[0] if isinstance(local, (tuple, list)) else local
+    except Exception:
+        local = None
+    try:
+        return window.check_peer(str(peer), local)
+    except Exception as e:
+        print(f"Pairing check failed for {client_info}: {e}", flush=True)
+        return False, _pairing.REFUSE_CHECK
+
+
+def refuse_unless_bonded(window, client_sock, client_info) -> bool:
+    """True: the peer passed ``gate_connection`` and may be served. False:
+    it got one refusal line and the connection is closed; not one byte of
+    it was read or relayed."""
+    ok, why = gate_connection(window, client_sock, client_info)
+    if ok:
+        return True
+    print(f"Refusing {client_info}: {why} (nothing relayed)", flush=True)
+    try:
+        client_sock.settimeout(1.0)
+        client_sock.send(refusal_line(why))
+    except Exception:
+        pass
+    _hard_close(client_sock)
+    return False
+
+
 def _hard_close(sk) -> None:
     try:
         sk.shutdown(2)   # wakes a thread blocked in recv
@@ -393,7 +508,8 @@ def _hard_close(sk) -> None:
         pass
 
 
-def _serve_client(client_sock, client_info, on_auth=None, on_fail=None) -> None:
+def _serve_client(client_sock, client_info, on_auth=None, on_fail=None,
+                  bonded: bool = False) -> None:
     expected_nonce = "demo_nonce"
     log_path = "/home/pi/bt_traffic.log"
     should_run = True
@@ -426,7 +542,8 @@ def _serve_client(client_sock, client_info, on_auth=None, on_fail=None) -> None:
                     if is_relay_line(line) and relay_enabled():
                         relay_client(client_sock, client_info,
                                      (line + "\n" + buf).encode("utf-8"),
-                                     on_auth=on_auth, on_fail=on_fail)
+                                     on_auth=on_auth, on_fail=on_fail,
+                                     bonded=bonded)
                         return
                     line = line.strip()
                     if not line:

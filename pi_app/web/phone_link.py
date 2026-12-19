@@ -32,9 +32,14 @@ writer.
 Bluetooth path: ``pi_app/cli/spp_server.py`` (root, owns the RFCOMM socket
 and its SDP record) relays each Bluetooth connection, byte for byte, to a
 Unix socket in the wall-e process (``BtLinkListener``). ``BtLinkConnection``
-runs the handshake: the robot sends a random nonce, the phone answers with
-HMAC-SHA256(drive token, nonce and pid). Nothing is accepted before that.
-The token never crosses the Bluetooth link and is never logged.
+runs the handshake. Serial (since 2026-12-19, Kevin: pairing is the lock):
+the relay passes only an encrypted link from a phone BlueZ has bonded
+(``pi_app/io/bt_pairing.py``) and says so in its open line; the phone then
+names its phone id, with no key, whether or not the Wi-Fi key is on. A
+relay that does not say so, or is not root, gets the link refused. BLE: the
+robot sends a random nonce, the phone answers with HMAC-SHA256(drive token,
+...). Nothing is accepted before the handshake. The token never crosses the
+Bluetooth link and is never logged.
 """
 
 from __future__ import annotations
@@ -164,7 +169,9 @@ def phone_client_id(pid: str) -> str:
 
 
 def bt_auth_mac(token: str, nonce: str, pid: str) -> str:
-    """The phone's answer to the robot's nonce. Same formula in the page's JS."""
+    """The serial handshake's answer before 2026-12-19 (the bond replaced
+    it). No longer checked; kept so tests can show an old page's answer is
+    ignored."""
     msg = "%s|%s|%s" % (BT_HMAC_LABEL, nonce, pid)
     return hmac.new(token.encode("utf-8"), msg.encode("utf-8"),
                     hashlib.sha256).hexdigest()
@@ -605,15 +612,18 @@ class BtLinkConnection:
     ``expired`` says whether the handshake ran out of time. ``closed`` is
     set when the connection must be dropped.
 
-    Gate: with no drive token configured (auth off for bench use), the
-    Bluetooth link is refused outright: it reaches anyone in radio range,
-    the WebSocket only the LAN and the tailnet.
+    Gate, serial (``LINK_BT``, 2026-12-19): ``bonded`` is the root relay's
+    word that the peer is a phone BlueZ has bonded, over an encrypted link
+    (``bt_pairing.PairingWindow.check_peer``). Without it the link is
+    refused (``not_paired``). With it no key is asked, whatever the drive
+    token is. Gate, BLE: the drive token; with none configured (auth off)
+    the BLE link is refused outright.
     """
 
     def __init__(self, hub: PhoneLinkHub, token: str, conn_id: str, *,
                  peer_addr: str = "?", now_fn: Callable[[], float] = time.monotonic,
                  nonce_fn: Callable[[], str] = lambda: secrets.token_hex(16),
-                 link: str = LINK_BT, relay_mono=None) -> None:
+                 link: str = LINK_BT, relay_mono=None, bonded: bool = False) -> None:
         if link not in RELAY_LINKS:
             raise ValueError("bad relay link")
         self.link = link
@@ -627,6 +637,7 @@ class BtLinkConnection:
         self.pid: Optional[str] = None
         self._pn: Optional[str] = None   # BLE phone nonce (hex)
         self._relay_mono = relay_mono    # BLE relay's time.monotonic() at its open line
+        self._bonded = bonded is True    # serial: the root relay checked the bond
         self.closed = False
 
     @property
@@ -634,6 +645,15 @@ class BtLinkConnection:
         return self.pid is not None
 
     def start(self) -> List[str]:
+        if self.link == LINK_BT:
+            if not self._bonded:
+                logger.warning("phone bt link refused from %s: the relay did not confirm "
+                               "a paired (bonded) phone", self.peer_addr)
+                self.closed = True
+                return [json.dumps({"type": "error", "error": "not_paired"})]
+            # v 2: no key; the phone answers with its phone id only.
+            return [json.dumps({"type": "hello", "nonce": self._nonce, "v": 2,
+                                "paired": True})]
         if not self._token:
             logger.warning("phone %s link refused from %s: the drive token is off",
                            self.link, self.peer_addr)
@@ -691,14 +711,17 @@ class BtLinkConnection:
                 return []   # nothing counts before the handshake
             pid = msg.get("pid")
             mac = msg.get("mac")
-            if self.link == LINK_BLE:
+            if self.link == LINK_BT:
+                # The bond is the gate (checked by the relay before this
+                # connection existed); any ``mac`` an old page sends is ignored.
+                good = self._bonded and valid_pid(pid)
+            else:
                 expect = (_ble.ble_auth_mac(self._token, self._nonce, self._pn, pid)
                           if self._pn is not None and valid_pid(pid) else None)
-            else:
-                expect = bt_auth_mac(self._token, self._nonce, pid) if valid_pid(pid) else None
-            # Shape first: compare_digest raises on a non-ASCII str.
-            if (expect is not None and isinstance(mac, str) and _MAC_RE.match(mac)
-                    and hmac.compare_digest(mac.lower(), expect)):
+                # Shape first: compare_digest raises on a non-ASCII str.
+                good = (expect is not None and isinstance(mac, str) and bool(_MAC_RE.match(mac))
+                        and hmac.compare_digest(mac.lower(), expect))
+            if good:
                 self.pid = pid
                 self._hub.open_link(pid, self.link, self.conn_id,
                                     detail="from " + self.peer_addr)
@@ -776,15 +799,18 @@ class BtLinkListener:
     bytes as they come. Lines written back go to the phone unchanged.
     ``status_fn(pid, link)`` builds the status; for ``"ble"`` it needs no
     status counter (the BLE relay stamps its own when the phone reads).
+    The open line's ``"bonded": true`` (serial only) counts only from a
+    relay running as a uid in ``bond_uids`` (root: wall-e-spp).
     """
 
     def __init__(self, hub: PhoneLinkHub, token: str,
                  status_fn: Callable[[str, str], dict], *,
-                 addr: str = BT_LINK_ADDR) -> None:
+                 addr: str = BT_LINK_ADDR, bond_uids: Tuple[int, ...] = (0,)) -> None:
         self._hub = hub
         self._token = token or ""
         self._status_fn = status_fn
         self._addr = addr
+        self._bond_uids = tuple(bond_uids)
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -846,17 +872,20 @@ class BtLinkListener:
                     continue
                 self._active += 1
             self._n += 1
-            threading.Thread(target=self._serve_counted, args=(conn, "relay%d" % self._n),
+            threading.Thread(target=self._serve_counted,
+                             args=(conn, "relay%d" % self._n, uid),
                              name="PhoneBtConn", daemon=True).start()
 
-    def _serve_counted(self, conn: socket.socket, conn_id: str) -> None:
+    def _serve_counted(self, conn: socket.socket, conn_id: str,
+                       peer_uid: Optional[int] = None) -> None:
         try:
-            self._serve(conn, conn_id)
+            self._serve(conn, conn_id, peer_uid=peer_uid)
         finally:
             with self._active_lock:
                 self._active -= 1
 
-    def _serve(self, conn: socket.socket, conn_id: str) -> None:
+    def _serve(self, conn: socket.socket, conn_id: str,
+               peer_uid: Optional[int] = None) -> None:
         send_lock = threading.Lock()
         done = threading.Event()
 
@@ -880,6 +909,7 @@ class BtLinkListener:
             peer = "?"
             link_name = LINK_BT
             relay_mono = None
+            bonded = False
             t0 = time.monotonic()
             while b"\n" not in buf and time.monotonic() - t0 < 2.0:
                 try:
@@ -897,10 +927,16 @@ class BtLinkListener:
                     if ev.get("link") in RELAY_LINKS:
                         link_name = ev["link"]
                     relay_mono = ev.get("mono")
+                    bonded = ev.get("bonded") is True
             except ValueError:
                 pass
+            if bonded and (link_name != LINK_BT or peer_uid is None
+                           or peer_uid not in self._bond_uids):
+                logger.warning("phone %s link from %s: a bonded claim from uid %s ignored",
+                               link_name, peer, peer_uid)
+                bonded = False
             link = BtLinkConnection(self._hub, self._token, conn_id, peer_addr=peer,
-                                    link=link_name, relay_mono=relay_mono)
+                                    link=link_name, relay_mono=relay_mono, bonded=bonded)
             if not send_lines(link.start()) or link.closed:
                 return
 

@@ -21,6 +21,7 @@ References:
 import asyncio
 import copy
 import logging
+import re
 import struct
 import threading
 import time
@@ -139,6 +140,21 @@ class BmsLinkHealth:
     # Seconds without a good poll (since the service start when never
     # polled); None unless state is "dark".
     dark_for_s: Optional[float]
+
+
+def bleak_client_kwargs(cfg) -> dict:
+    """BleakClient keyword arguments. ``adapter`` only when
+    ``bms_adapter`` names one (2026-12-19), so the default call is the same
+    as before. A value that is not an hci name is ignored with an error
+    line (bleak takes names only)."""
+    kw = {"timeout": cfg.bms_timeout_s}
+    name = str(getattr(cfg, "bms_adapter", "") or "").strip()
+    if name:
+        if re.match(r"^hci[0-9]{1,3}$", name):
+            kw["adapter"] = name
+        else:
+            logger.error("bms_adapter=%r is not an hci name; using the default adapter", name)
+    return kw
 
 
 class BmsService:
@@ -401,7 +417,7 @@ class BmsService:
             return
 
         logger.info("Connecting to Daly BMS at %s...", mac)
-        async with BleakClient(mac, timeout=self._cfg.bms_timeout_s) as client:
+        async with BleakClient(mac, **bleak_client_kwargs(self._cfg)) as client:
             tx_char, rx_char = self._find_daly_chars(client)
             if tx_char is None or rx_char is None:
                 logger.warning(

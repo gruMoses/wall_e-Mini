@@ -52,16 +52,21 @@ from typing import Callable, Dict, Optional
 try:
     from pi_app.io import ble_link_proto as P
     from pi_app.cli.spp_server import ConnTable, PHONE_LINK_ADDR, UNAUTH_MAX_S
+    from pi_app.io import bt_pairing as _pairing
 except ModuleNotFoundError:
     sys.path.append(str(Path(__file__).resolve().parents[2]))
     from pi_app.io import ble_link_proto as P  # type: ignore
     from pi_app.cli.spp_server import (  # type: ignore
         ConnTable, PHONE_LINK_ADDR, UNAUTH_MAX_S)
+    from pi_app.io import bt_pairing as _pairing  # type: ignore
 
 logger = logging.getLogger("wall_e_ble")
 
 BLE_ENABLED_ENV = "WALL_E_BLE_ENABLED"            # default on; 0 turns it off
 BLE_ENCRYPT_ENV = "WALL_E_BLE_REQUIRE_ENCRYPTION"  # default ON (round-3 review)
+# Adapter (2026-12-19): an hci name or an adapter address. Empty: the first
+# adapter with GattManager1 and LEAdvertisingManager1, as before.
+BLE_ADAPTER_ENV = "WALL_E_BLE_ADAPTER"
 _TRUTHY = {"1", "true", "yes", "on"}
 UPSTREAM_SEND_TIMEOUT_S = 0.5   # a wall-e that does not read for this long: close
 UPSTREAM_CONNECT_TIMEOUT_S = 0.5
@@ -590,13 +595,12 @@ def run_server() -> int:  # pragma: no cover - needs BlueZ
         loop.quit()
 
     om = dbus.Interface(bus.get_object(BLUEZ, "/"), DBUS_OM_IFACE)
-    adapter_path = None
-    for path, ifaces in om.GetManagedObjects().items():
-        if GATT_MANAGER_IFACE in ifaces and ADV_MANAGER_IFACE in ifaces:
-            adapter_path = path
-            break
+    spec = _pairing.adapter_spec_from_env(BLE_ADAPTER_ENV)
+    adapter_path = _pairing.pick_adapter(om.GetManagedObjects(), spec,
+                                         need=(GATT_MANAGER_IFACE, ADV_MANAGER_IFACE))
     if adapter_path is None:
-        logger.error("no adapter with GattManager1 and LEAdvertisingManager1")
+        logger.error("no adapter with GattManager1 and LEAdvertisingManager1 matches %s=%r",
+                     BLE_ADAPTER_ENV, spec)
         return 2
 
     encrypt = encryption_required()

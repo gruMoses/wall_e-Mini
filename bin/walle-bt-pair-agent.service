@@ -1,0 +1,22 @@
+# WALL-E Bluetooth pairing agent (docs/phone_bluetooth_link_design.md section 9).
+# Installed by hand with: sudo bash bin/install_bt_pairing.sh
+# It replaces bt-pin-agent.service. PartOf: it restarts with bluetoothd and
+# registers again.
+[Unit]
+Description=WALL-E Bluetooth pairing agent (pairs only during a pairing window)
+After=bluetooth.service
+Requires=bluetooth.service
+PartOf=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/walle-bt-pair-agent
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+User=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=bluetooth.service multi-user.target

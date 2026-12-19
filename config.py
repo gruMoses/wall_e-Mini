@@ -1832,6 +1832,10 @@ class BmsConfig:
     bms_mac_address: str = "50:19:05:01:09:4E"  # JHB-50190501094E discovered 2026-04-01
     bms_poll_interval_s: float = 8.0       # seconds between full polls
     bms_timeout_s: float = 30.0            # BLE connect timeout; also fail-open threshold
+    # Bluetooth adapter for the BMS link (2026-12-19), an hci name such as
+    # "hci1" (bleak takes names only). Empty: bleak's default adapter, as
+    # before. For when a second radio takes the phone link.
+    bms_adapter: str = ""
     charger_inhibit_enabled: bool = True   # refuse drive commands when charging
     # Discharge FET safety: after arm, ignore FET=False for this long (normal BLE startup delay ~14s)
     bms_fet_grace_period_s: float = 20.0

@@ -147,10 +147,13 @@ def test_auth_off_changes_nothing(tmp_path, monkeypatch):
     assert ws.sent[0]["type"] == "hello"
 
 
-def test_run_main_no_longer_switches_the_key_off():
+def test_run_main_switches_the_key_off_again():
+    # Kevin, 2026-12-19 afternoon: the Wi-Fi drive key goes back OFF (it was
+    # on for one morning); Bluetooth serial is gated by pairing instead.
     from pathlib import Path
     text = (Path(__file__).resolve().parents[2] / "run_main.sh").read_text()
-    assert 'export WALL_E_TELEOP_TOKEN=""' not in text
+    assert '\nexport WALL_E_TELEOP_TOKEN=""\n' in text
+    assert "Kevin, 2026-12-19" in text
 
 
 # -- page logic (node) ------------------------------------------------------
