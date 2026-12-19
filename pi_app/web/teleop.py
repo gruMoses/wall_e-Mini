@@ -2356,6 +2356,20 @@ function bleSlotDone(slot, gen, id) {
 }
 function bleSlotExpired(slot, now) { return slot.busy && now - slot.since > BLE_OP_TIMEOUT_MS; }
 function bleSlotFree(slot) { return {busy: false, gen: slot.gen, id: slot.id, since: 0}; }
+/* The robot's refusal of a Bluetooth link, in plain words (2026-12-18).
+   hold: it cannot succeed until the operator acts (the robot's drive key
+   off, or a wrong key on this phone), so the card stops retrying until a
+   tap. busy: retried as before. */
+var BT_REFUSALS = {
+  bt_needs_token: 'Robot refused: its drive key is switched off',
+  unauthorized: 'Robot refused: wrong drive key on this phone',
+  busy: 'Robot refused: another phone holds the link'
+};
+function btRefusal(code) {
+  var known = Object.prototype.hasOwnProperty.call(BT_REFUSALS, code);
+  return {text: known ? BT_REFUSALS[code] : 'Robot refused the link',
+          hold: code === 'bt_needs_token' || code === 'unauthorized'};
+}
 /* PURE:end */
 let leftV = 0, rightV = 0;   // mixed arcade values, sent as tank protocol
 let stickX = 0, stickY = 0;  // raw joystick axes [-1,1]
@@ -3048,7 +3062,7 @@ connect();
   var enc = new TextEncoder(), dec = new TextDecoder();
   var port = null, writer = null, reader = null;
   var authed = false, wanted = false, retryTmr = null;
-  var phase = 'off', note = '';
+  var phase = 'off', note = '', refused = false;
   try { wanted = localStorage.getItem('walle-bt-wanted') === '1'; } catch (_) {}
   function save() { try { localStorage.setItem('walle-bt-wanted', wanted ? '1' : '0'); } catch (_) {} }
 
@@ -3114,7 +3128,7 @@ connect();
 
   function openPort(p) {
     if (port) return Promise.resolve();
-    port = p; authed = false; setPhase('connecting', '');
+    port = p; authed = false; refused = false; setPhase('connecting', '');
     return p.open({baudRate: 115200}).then(function () {
       if (port !== p) return;
       writer = p.writable.getWriter();
@@ -3142,7 +3156,12 @@ connect();
         }
         if (buf.length > 8192) buf = '';
         step();
-      }, function (e) { note = 'Link lost: ' + ((e && e.message) || e); drop(p); });
+      }, function (e) {
+        /* The robot closes a refused link right after its answer: keep the
+           refusal on the card, not the browser's error for the close. */
+        if (!refused) note = 'Link lost: ' + ((e && e.message) || e);
+        drop(p);
+      });
     }
     step();
   }
@@ -3157,8 +3176,10 @@ connect();
       authed = true; setPhase('up', '');
       window.__updateConnected();
     } else if (m.type === 'error') {
-      if (m.error === 'unauthorized' || m.error === 'bt_needs_token') { wanted = false; save(); }
-      note = 'Robot refused: ' + m.error;
+      var rf = btRefusal(m.error);
+      if (rf.hold) { wanted = false; save(); }
+      refused = true;
+      note = rf.text + (rf.hold ? '. Tap CONNECT BLUETOOTH to try again.' : '. Retrying every 3 s.');
       setPhase('error');
     } else if (m.type === 'status' && authed) {
       window.__onStatus(m, 'bt');
@@ -3228,6 +3249,10 @@ connect();
   var hs = {phase: 'off', answered: false}, np = null, key = null, pending = null;
   var authed = false, wanted = false, connecting = false;
   var note = '', fails = 0, retryTmr = null, hsTmr = null, authedAt = 0;
+  /* held: the robot refused this phone for a reason only the operator can
+     clear (btRefusal). No automatic retry until a tap; in memory only, the
+     saved choice is untouched (a reload tries once more). */
+  var held = false;
   var lastSc = null, lastSent = 0, lastRead = 0;
   var nWrites = 0, nWriteErr = 0, nBadMac = 0, nOpTimeout = 0;
   /* Only the CONNECT / DISCONNECT button changes this saved choice. */
@@ -3324,8 +3349,8 @@ connect();
       return;
     }
     btn.disabled = false;
-    btn.textContent = wanted ? 'DISCONNECT BLE' : 'CONNECT BLE';
-    btn.className = 'mbtn wide ' + (wanted ? 'stop' : 'go');
+    btn.textContent = (wanted && !held) ? 'DISCONNECT BLE' : 'CONNECT BLE';
+    btn.className = 'mbtn wide ' + ((wanted && !held) ? 'stop' : 'go');
     var counts = ' ' + nWrites + ' frames sent, ' + nWriteErr + ' write errors, ' + nOpTimeout +
       ' timed-out operations, ' + nBadMac + ' bad status MACs.';
     if (authed && linkUp('ble')) { badge('UP', 'ok'); $('m-ble-line').textContent = 'BLE carries the drive.' + counts; return; }
@@ -3389,8 +3414,11 @@ connect();
         window.__updateConnected();
       });
     } else if (r.act === 'retry') {
-      /* Never changes the saved choice: shows why and retries with backoff. */
-      drop('Robot answered: ' + r.reason + '; retrying.');
+      /* Never changes the saved choice: shows why; retries with backoff
+         unless only the operator can clear it (then until a tap). */
+      var rf = btRefusal(r.reason);
+      if (rf.hold) held = true;
+      drop(rf.text + (rf.hold ? '. Tap CONNECT BLE to try again.' : '. Retrying.'));
     }
   }
   function onDisconnected() { if (device && hs.phase !== 'off') drop(note || 'Link lost.', true); }
@@ -3448,14 +3476,14 @@ connect();
     schedule();
   }
   function schedule() {
-    if (retryTmr || !wanted) return;
+    if (retryTmr || !wanted || held) return;
     retryTmr = setTimeout(function () { retryTmr = null; reconnect(); }, bleBackoffMs(fails));
   }
   /* Same page load: gatt.connect() again, no tap needed. After a reload the
      device object is gone; getDevices() (behind a flag in Chrome) may bring
      it back, else the operator taps CONNECT BLE. */
   function reconnect() {
-    if (!has || !wanted || authed || connecting) return;
+    if (!has || !wanted || held || authed || connecting) return;
     if (document.hidden) { schedule(); return; }
     if (device) { start(device); return; }
     if (navigator.bluetooth.getDevices) {
@@ -3478,7 +3506,12 @@ connect();
 
   $('m-ble-btn').addEventListener('click', function () {
     if (!has) return;
-    if (wanted) {
+    if (wanted && held) {
+      /* After a refusal: one new try on this tap. */
+      held = false; fails = 0; note = '';
+      if (retryTmr) { clearTimeout(retryTmr); retryTmr = null; }
+      if (device) { start(device); return; }
+    } else if (wanted) {
       wanted = false; save(); fails = 0;
       if (retryTmr) { clearTimeout(retryTmr); retryTmr = null; }
       drop('');
