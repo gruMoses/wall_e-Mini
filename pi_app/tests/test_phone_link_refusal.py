@@ -310,3 +310,26 @@ def test_page_maps_every_ble_error_packet():
         pkt = P.encode_error(code)
         assert len(pkt) == 2 and pkt[0] == 0x83
         assert "%d: '%s'" % (pkt[1], code) in _DRIVE_HTML
+
+
+@needs_node
+def test_ble_old_refusal_gives_way_to_the_real_fault_and_the_normal_backoff():
+    # Refused once, then the robot is unreachable (GATT errors): after two
+    # tries without a fresh refusal the card shows the real fault and the
+    # retries go back to the normal backoff (at most 5 s apart).
+    r = run_ble("bt_needs_token",
+                "await run(1000); __failConnect = true; await run(95000);"
+                " var a = {line: line('m-ble-line')}; var n0 = __connects;"
+                " await run(20000); a.in20s = __connects - n0; return a;")
+    assert r["line"] == "Connect failed: GATT operation failed for unknown reason."
+    assert r["in20s"] >= 4
+
+
+@needs_node
+def test_ble_refusal_on_every_try_keeps_its_text_for_five_minutes():
+    r = run_ble("bt_needs_token",
+                "var seen = []; for (var i = 0; i < 30; i++) { await run(10000);"
+                " seen.push(line('m-ble-line')); } return {seen: seen, n: __connects};")
+    want = TEXT["bt_needs_token"] + ". Trying again every 30 s."
+    assert set(r["seen"]) == {want}
+    assert 10 <= r["n"] <= 12                    # one try per 30 s, no storm

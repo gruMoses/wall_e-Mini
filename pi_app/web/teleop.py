@@ -2358,8 +2358,9 @@ function bleSlotExpired(slot, now) { return slot.busy && now - slot.since > BLE_
 function bleSlotFree(slot) { return {busy: false, gen: slot.gen, id: slot.id, since: 0}; }
 /* The robot's refusal of a Bluetooth link, in plain words (2026-12-18).
    hold: it cannot succeed until the operator acts (the robot's drive key
-   off, or a wrong key on this phone), so the card stops retrying until a
-   tap. busy: retried as before. */
+   off, or a wrong key on this phone). Serial then waits for a tap on
+   CONNECT; BLE retries every 30 s with the reason kept on the card. busy:
+   retried as before. */
 var BT_REFUSALS = {
   bt_needs_token: 'Robot refused: its drive key is switched off',
   unauthorized: 'Robot refused: wrong drive key on this phone',
@@ -3252,9 +3253,15 @@ connect();
   /* refusedNote: the robot refused this phone for a reason only the
      operator can clear (btRefusal: drive key off, wrong key). Retry slowly,
      never stop: a faked refusal must not switch the link off. The reason
-     stays on the card until an attempt gets past it (a HELLO). */
-  var BLE_REFUSED_RETRY_MS = 30000;
-  var refusedNote = '';
+     stays on the card until an attempt gets past it (a HELLO), or until
+     no fresh refusal came for BLE_REFUSED_FORGET_MS (2.5 retry periods:
+     two tries in a row ended otherwise), so another fault shows its own
+     reason and the normal backoff returns. */
+  var BLE_REFUSED_RETRY_MS = 30000, BLE_REFUSED_FORGET_MS = 75000;
+  var refusedNote = '', refusedAt = 0;
+  function forgetOldRefusal() {
+    if (refusedNote && performance.now() - refusedAt > BLE_REFUSED_FORGET_MS) refusedNote = '';
+  }
   var lastSc = null, lastSent = 0, lastRead = 0;
   var nWrites = 0, nWriteErr = 0, nBadMac = 0, nOpTimeout = 0;
   /* Only the CONNECT / DISCONNECT button changes this saved choice. */
@@ -3418,10 +3425,11 @@ connect();
         window.__updateConnected();
       });
     } else if (r.act === 'retry') {
-      /* Never changes the saved choice: shows why; retries with backoff
-         unless only the operator can clear it (then until a tap). */
+      /* Never changes the saved choice: shows why; retries with backoff,
+         or every 30 s when only the operator can clear it. */
       var rf = btRefusal(r.reason);
       refusedNote = rf.hold ? rf.text + '. Trying again every ' + (BLE_REFUSED_RETRY_MS / 1000) + ' s.' : '';
+      refusedAt = performance.now();
       drop(rf.text + '. Retrying.');
     }
   }
@@ -3435,6 +3443,7 @@ connect();
     device = dev;
     device.removeEventListener('gattserverdisconnected', onDisconnected);
     device.addEventListener('gattserverdisconnected', onDisconnected);
+    forgetOldRefusal();
     note = refusedNote; render();
     dev.gatt.connect().then(function (srv) { return srv.getPrimaryService(SVC); })
       .then(function (svc) { return Promise.all([svc.getCharacteristic(RXU), svc.getCharacteristic(TXU)]); })
@@ -3475,6 +3484,7 @@ connect();
     if (!already && device && device.gatt && device.gatt.connected) { try { device.gatt.disconnect(); } catch (_) {} }
     if (was) window.__updateConnected();
     if (!was) fails++;
+    forgetOldRefusal();
     note = refusedNote || why || '';
     render();
     schedule();
