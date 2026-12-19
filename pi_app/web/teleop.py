@@ -981,9 +981,11 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
     Auth (Item F): the effective token is resolved via ``resolve_teleop_token``:
     an explicit non-empty ``token`` wins; otherwise ``WALL_E_TELEOP_TOKEN`` if set
     (empty string = auth OFF for bench use); otherwise an auto-generated token
-    file. The token is required on ``/drive``, the WS upgrade, and the REST
-    mirror, supplied as ``?token=`` (browsers can't set WS headers) OR the
-    ``X-Teleop-Token`` header. PWA manifest/icon routes stay open.
+    file. The token is required on the WS upgrade, the REST mirror and the
+    camera, supplied as ``?token=`` (browsers can't set WS headers) OR the
+    ``X-Teleop-Token`` header. The ``/drive`` page shell (a fixed string, the
+    page asks for the key itself, 2026-12-19) and the PWA manifest/icon routes
+    stay open.
 
     Backward compatible: ``oak_viewer.py`` passes ``token=os.environ.get(
     "WALL_E_TELEOP_TOKEN", "")``. A falsy passed value triggers full resolution
@@ -1065,8 +1067,11 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
 
     @bp.route("/drive")
     def drive_page():
-        if not _auth_ok():
-            return Response("unauthorized", status=401)
+        # The page shell is open (2026-12-19): a home-screen app opens plain
+        # /drive and cannot send the key, and the page asks for it itself. It
+        # is a fixed string with no key and no robot data; every route that
+        # reads state or acts (WebSocket, /api/teleop/*, camera, Bluetooth)
+        # still needs the key.
         return Response(_DRIVE_HTML, content_type="text/html")
 
     # -- REST fallbacks (mirror the WS messages; deadman still watchdog-enforced)
@@ -1591,6 +1596,7 @@ button{cursor:pointer;font-family:inherit;}
   transition:background .12s;
 }
 .ov-btn:active{background:var(--s1);}
+.ov-btn.hidden{display:none;}
 /* ---- A2HS banner ---- */
 #a2hs{
   background:var(--s1);border-bottom:1px solid var(--bd);
@@ -1896,6 +1902,7 @@ body.more-open .sticks,body.more-open .spd-seg{display:none;}
   <div class="ov-icon">&#9888;</div>
   <div class="ov-title" id="ov-title">DISCONNECTED</div>
   <div class="ov-sub"  id="ov-sub">Robot stopped &middot; reconnecting&hellip;</div>
+  <button class="ov-btn hidden" id="ov-key">ENTER DRIVE KEY</button>
   <button class="ov-btn" id="ov-btn">DISMISS</button>
 </div>
 
@@ -2073,23 +2080,19 @@ const QS       = new URLSearchParams(location.search);
 const ARM_MS   = 520;     // >= 500 ms server minimum
 const RING_C   = 94.25;   // 2*pi*15 — ring circumference for 32x32 SVG, r=15
 
-/* ---- auth token (Item F) ----
-   Resolution: ?token= in the URL wins (and is persisted); else a previously
-   persisted token from localStorage; else a one-time prompt. An empty token
-   means the server has auth disabled (bench mode) — we send nothing. */
-function resolveToken() {
-  var t = QS.get('token');
-  if (t !== null) { try { localStorage.setItem('walle-teleop-token', t); } catch(_) {} return t; }
-  try { t = localStorage.getItem('walle-teleop-token'); } catch(_) { t = null; }
-  if (t != null) return t;
-  try {
-    t = window.prompt('Teleop token (leave blank if auth is disabled):', '');
-  } catch(_) { t = null; }
-  if (t == null) t = '';
-  try { localStorage.setItem('walle-teleop-token', t); } catch(_) {}
-  return t;
-}
-const TOKEN = resolveToken();
+/* ---- drive key (Item F; on everywhere since 2026-12-19) ----
+   The page loads without the key; the WebSocket and the Bluetooth links need
+   it. driveKeyStart / driveKeyRefused / driveKeyEnter are in the PURE block. */
+var KEY_STORE = {
+  get: function() { try { return localStorage.getItem('walle-teleop-token'); } catch(_) { return null; } },
+  set: function(v) { try { localStorage.setItem('walle-teleop-token', v); } catch(_) {} },
+  del: function() { try { localStorage.removeItem('walle-teleop-token'); } catch(_) {} }
+};
+function askKey(msg) { try { return window.prompt(msg, ''); } catch(_) { return null; } }
+const KEY0 = driveKeyStart(QS.get('token'), KEY_STORE, askKey);
+const TOKEN = KEY0.key;
+var keyAsked = KEY0.asked;   /* the one automatic prompt of this page load is used */
+var keyRefused = false;
 
 /* ---- state ---- */
 let ws = null, connected = false;   /* connected: some link (Wi-Fi or Bluetooth) is up */
@@ -2371,6 +2374,44 @@ function btRefusal(code) {
   return {text: known ? BT_REFUSALS[code] : 'Robot refused the link',
           hold: code === 'bt_needs_token' || code === 'unauthorized'};
 }
+/* Drive key (2026-12-19). store: get() / set(v) / del(); ask(msg) returns the
+   typed text or null. At most one automatic prompt per page load; a blank
+   answer is never kept once the robot has refused. */
+function driveKeyStart(qsKey, store, ask) {
+  if (qsKey != null) {   /* ?token= in the URL wins; kept only when not blank */
+    if (qsKey !== '') store.set(qsKey);
+    return {key: qsKey, asked: false};
+  }
+  var k = store.get();
+  if (k != null) return {key: k, asked: false};
+  /* First start: the robot's answer is not known yet. A blank answer is kept
+     (a robot with the key off never asks again); a refusal drops it. */
+  k = ask('Drive key for this robot:');
+  k = k == null ? '' : String(k).trim();
+  store.set(k);
+  return {key: k, asked: true};
+}
+/* The robot refused the key. Returns 'reload' (a new key is kept) or 'manual'
+   (no automatic prompt left, or nothing typed: the page offers a button). */
+function driveKeyRefused(key, asked, store, ask) {
+  store.del();
+  if (asked) return 'manual';
+  var k = ask((key ? 'Wrong drive key.' : 'This robot needs its drive key.') +
+              ' Enter the drive key:');
+  k = k == null ? '' : String(k).trim();
+  if (!k) return 'manual';
+  store.set(k);
+  return 'reload';
+}
+/* The ENTER DRIVE KEY button. True: a new key is kept, reload the page. A
+   blank or cancelled entry changes nothing. */
+function driveKeyEnter(store, ask) {
+  var k = ask('Enter the drive key:');
+  k = k == null ? '' : String(k).trim();
+  if (!k) return false;
+  store.set(k);
+  return true;
+}
 /* PURE:end */
 let leftV = 0, rightV = 0;   // mixed arcade values, sent as tank protocol
 let stickX = 0, stickY = 0;  // raw joystick axes [-1,1]
@@ -2455,7 +2496,7 @@ function connect() {
   ws.onmessage = function(ev) {
     var m; try { m = JSON.parse(ev.data); } catch(_) { return; }
     if (m.type === 'hello') { clientId = m.client_id; return; }
-    if (m.type === 'error') { showOverlay('unauthorized'); return; }
+    if (m.type === 'error') { onKeyRefused(); return; }
     if (m.type !== 'status') return;
     onStatus(m, 'wifi');
   };
@@ -2527,19 +2568,38 @@ window.addEventListener('pagehide', function() {
 
 /* ---- overlay ---- */
 function showOverlay(reason) {
-  var titles = {disconnected:'DISCONNECTED', deadman:'DEADMAN', unauthorized:'UNAUTHORIZED'};
+  var titles = {disconnected:'DISCONNECTED', deadman:'DEADMAN', unauthorized:'WRONG DRIVE KEY'};
   var subs   = {
     disconnected: 'Robot stopped · reconnecting…',
     deadman:      'Deadman tripped: the page was hidden or the connection paused. Press and hold ARM to resume.',
     link_hold:    'LINK STALLED — release stick to resume',
-    unauthorized: 'Bad or missing token — clear it and reload to re-enter',
+    unauthorized: 'Robot stopped · the robot refused this phone\'s drive key. Tap ENTER DRIVE KEY.',
   };
   document.getElementById('ov-title').textContent = titles[reason] || 'STOPPED';
   document.getElementById('ov-sub').textContent   = subs[reason]   || 'Robot stopped';
+  document.getElementById('ov-key').classList.toggle('hidden',
+      reason !== 'unauthorized' && reason !== 'disconnected');
   document.getElementById('overlay').classList.remove('hidden');
 }
 function hideOverlay() { document.getElementById('overlay').classList.add('hidden'); }
 document.getElementById('ov-btn').addEventListener('click', hideOverlay);
+/* A new key reloads the page: plain /drive, so an old ?token= cannot win. */
+function keyReload() { location.replace(location.pathname); }
+document.getElementById('ov-key').addEventListener('click', function() {
+  if (driveKeyEnter(KEY_STORE, askKey)) keyReload();
+});
+/* The robot refused this page's drive key (the WebSocket's answer). */
+function onKeyRefused() {
+  updateConnected();
+  if (!connected) { lastSt = {}; armPending = false; renderAll(); }   /* no stale ARMED */
+  if (!keyRefused) {
+    keyRefused = true;
+    var r = driveKeyRefused(TOKEN, keyAsked, KEY_STORE, askKey);
+    keyAsked = true;
+    if (r === 'reload') { keyReload(); return; }
+  }
+  if (!connected) showOverlay('unauthorized');
+}
 
 /* ---- iOS A2HS banner ---- */
 (function() {
@@ -3169,7 +3229,7 @@ connect();
   function onLine(line) {
     var m; try { m = JSON.parse(line); } catch (_) { return; }
     if (m.type === 'hello' && m.nonce) {
-      if (!TOKEN) { wanted = false; save(); note = 'Needs the drive token.'; drop(port); return; }
+      if (!TOKEN) { wanted = false; save(); note = 'Needs the drive key.'; drop(port); return; }
       hmacHex(TOKEN, 'walle-bt-v1|' + m.nonce + '|' + PID).then(function (mac) {
         writeLine({type: 'auth', pid: PID, mac: mac});
       });
@@ -3399,7 +3459,7 @@ connect();
     if (r.act === 'answer') {
       /* The robot took this link (a HELLO): past any earlier refusal. */
       if (refusedNote) { refusedNote = ''; note = ''; render(); }
-      if (!TOKEN) { drop('Needs the drive token.'); return; }
+      if (!TOKEN) { drop('Needs the drive key.'); return; }
       bleKeys(TOKEN, m.nonce, bleHex(np), PID).then(function (k) {
         if (g !== gen) return;
         pending = k.key;

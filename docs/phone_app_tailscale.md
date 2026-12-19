@@ -23,7 +23,7 @@ The drive page (`/drive`) already has an app manifest (name "WALL-E Drive", stan
 1. The phone runs the Tailscale app, signed in to the same account, connected.
 2. In Chrome, open `https://walle.tail67f7fa.ts.net/drive`.
 3. Menu (three dots), then "Install app" (or "Add to Home screen", then "Install").
-4. The first start asks for the drive token one time, because a new address has its own storage. It is the same token as before. It is in `/home/pi/.config/wall_e/teleop_token` on the robot. Never put it in the URL of the home-screen icon.
+4. The drive key is on since 2026-12-19 (Kevin). The page opens without it and asks for it one time, because a new address has its own storage; the phone keeps it from then on. It is in `/home/pi/.config/wall_e/teleop_token` on the robot. If the robot refuses the key (wrong, or blank), the page drops it and asks once more ("Wrong drive key"); after that the DISCONNECTED / WRONG DRIVE KEY screen has an ENTER DRIVE KEY button. No need to clear the browser data. Never put the key in the URL of the home-screen icon.
 
 ## The MORE panel (2026-11-28)
 

@@ -88,7 +88,8 @@ Choice: Web Serial over Bluetooth RFCOMM. It reuses the SPP server and its SDP r
 - Gate: the drive token (`~/.config/wall_e/teleop_token`, or `WALL_E_TELEOP_TOKEN`), the same one the WebSocket needs. On a new Bluetooth connection the robot sends a random 16-byte nonce. The page answers HMAC-SHA256(token, "walle-bt-v1|nonce|pid"). The wall-e process checks it with a constant-time compare.
 - Nothing from that connection counts before a good answer, the E-STOP included. A bad answer closes it. No answer in 3 s closes it. A connection carries only the phone id it authenticated.
 - The token never crosses the radio and is never logged. A recorded answer is useless on the next connection (new nonce).
-- With the token off (bench mode), the Bluetooth link is refused outright: Bluetooth reaches anyone in range, the WebSocket only the LAN and the tailnet.
+- The token (the drive key) is on since 2026-12-19 (Kevin): `run_main.sh` no longer exports `WALL_E_TELEOP_TOKEN=""`. The `/drive` page shell loads without it and asks for it once; the WebSocket, `/api/teleop/*`, the camera and both Bluetooth handshakes need it.
+- With the token off (`WALL_E_TELEOP_TOKEN=""`, bench mode only), the Bluetooth link is refused outright: Bluetooth reaches anyone in range, the WebSocket only the LAN and the tailnet.
 - The SPP server is only a relay. It passes the bytes to the wall-e process over a Linux abstract Unix socket. The wall-e side accepts only root (the relay) or its own user (`SO_PEERCRED`), at most 3 connections, and closes a link that sent nothing for 10 s after the handshake.
 - The `mac` must be 64 hex characters before the constant-time compare (which raises on non-ASCII text).
 - Slots (`spp_server.ConnTable`): at most 3 connections, at most 2 unauthenticated, so one slot can only be held by a connection that passed the handshake. A new connection evicts the OLDEST unauthenticated one that is at least 1 s old (`MIN_EVICT_AGE_S`), never an authenticated one. Second review: before that rule, two outsider connections opened during the phone's handshake (a few hundred ms) evicted the phone, in a loop for ever. Now a newcomer that finds both unauthenticated slots held by younger connections is refused and the page retries. An unauthenticated connection lives at most 5 s (the 3 s handshake plus margin); this also covers the old line protocol, unless `WALL_E_SPP_CONTROL_ENABLED` is set for a bench test. The relay learns that a connection authenticated from the wall-e side's `auth_ok` line. An outsider who reconnects faster than the phone can authenticate can still disturb it, as jamming can; he cannot hold it out.
@@ -143,6 +144,7 @@ D. Radio sharing: on 2026-12-17 the battery BLE link took 1-8 minutes to come ba
 2. Behaviour change in the wall-e process (auto-deploy restarts it): the merge (`pid` / `seq`), close-on-last-link, the new page, and the Bluetooth listener (inert until a relay connects). With Wi-Fi only, driving is the same; the header label now says WIFI.
 3. Manual, by Kevin: restart `wall-e-spp` so it runs the relay (`sudo systemctl restart wall-e-spp`). Auto-deploy does not restart it. The relay is on by default; `WALL_E_SPP_RELAY_ENABLED=0` on the unit turns it off. The old `WALL_E_SPP_CONTROL_ENABLED` gate stays off.
 4. Manual, Kevin's choice: pair the phone. Consider turning discoverable off after that (the token gate holds either way).
+5. The drive key is on since 2026-12-19 (`run_main.sh` no longer switches it off), so the Bluetooth links can authenticate. Each phone enters the key once on the Drive page.
 
 Undo: set `WALL_E_SPP_RELAY_ENABLED=0` on the unit and restart `wall-e-spp`; the page's Bluetooth card then never connects, and Wi-Fi works as before.
 
@@ -362,13 +364,13 @@ Found, not fixed:
 - After a refusal the serial card does not retry and the BLE card retries 10 times; after a reload neither tries again. Expected after a refusal, so auto-reconnect is still not shown.
 - With phone-only control, the E-STOP latch cannot be cleared without the RC remote (ch3 cycle). That needs a phone-side clear before the remote goes away.
 
-Still open (all of 6.9 steps 1-10 with an authenticated link): timing per link, E-STOP over Bluetooth alone, reload, range, the BMS with a link carrying frames. They wait for Kevin's decision on the drive token.
+Still open (all of 6.9 steps 1-10 with an authenticated link): timing per link, E-STOP over Bluetooth alone, reload, range, the BMS with a link carrying frames. They waited for Kevin's decision on the drive token: on since 2026-12-19 (Kevin).
 
 Undo: `sudo systemctl disable --now wall-e-ble`; `WALL_E_SPP_RELAY_ENABLED=0` on the `wall-e-spp` unit and a restart of it; a revert of `de70e16` for the page. On the Kyocera: Bluetooth settings, walle, Forget.
 
 ## 8. Night of 2026-12-18/19: tests without the key, and the Bluetooth chip hang
 
-Robot parked and disarmed, key still off, test phone the Kyocera E6921. Times are the robot's clock.
+Robot parked and disarmed, key still off (on since 2026-12-19, Kevin), test phone the Kyocera E6921. Times are the robot's clock.
 
 Wi-Fi with the new page, clean 15 minutes (23:42-23:57, phone on 5 GHz at -36 dBm, robot on 2.4 GHz at -61 dBm): 8,955 frames, 262 too old (2.9 %), 10 gaps over 500 ms, longest 2.8 s, in clusters of 11-30 frames. The cause is the robot's 2.4 GHz link, not the page: `docs/phone_link_20261217.md`, "Wi-Fi freezes on 2.4 GHz".
 

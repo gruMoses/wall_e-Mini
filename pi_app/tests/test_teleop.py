@@ -949,8 +949,9 @@ def _make_flask_app(token, tmp_path):
 def test_auth_routes_gated_by_token(tmp_path):
     app, _ = _make_flask_app("T0K", tmp_path)
     c = app.test_client()
-    # No token -> 401 on the page, REST mirror, and status.
-    assert c.get("/drive").status_code == 401
+    # No token -> 401 on the REST mirror and status. The page shell itself is
+    # open since 2026-12-19 (it asks for the key; test_teleop_drive_key.py).
+    assert c.get("/drive").status_code == 200
     assert c.get("/api/teleop/session/status").status_code == 401
     assert c.post("/api/teleop/session/arm", json={"hold_ms": 600}).status_code == 401
     # With ?token= -> ok.
