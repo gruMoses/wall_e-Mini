@@ -414,21 +414,24 @@ Code: `pi_app/io/bt_pairing.py`, `pi_app/cli/spp_server.py`, `pi_app/web/phone_l
 
 - `wall-e-spp` (root) is the only process that talks to BlueZ (D-Bus, `org.bluez.Adapter1` and `Device1`). The drive process (user pi) never does.
 - The drive process asks `wall-e-spp` over a local socket (`\0wall_e_bt_ctl`, one JSON line each way): status, open, close, forget. `wall-e-spp` answers only root and the drive user (`SO_PEERCRED`; user from `WALL_E_BT_CTL_USER`, default `pi`). The drive process trusts the answer only from a root process.
-- PAIR A PHONE on the Drive page (MORE, Bluetooth card) calls `POST /api/teleop/bt/pairing` over Wi-Fi (home LAN and tailnet only, `peer_guard`; the drive key too if it is ever on). The drive process refuses unless the robot is known to be disarmed: the phone session is not armed and the RC telemetry says not armed. Unknown counts as armed.
+- PAIR A PHONE on the Drive page (MORE, Bluetooth card) calls `POST /api/teleop/bt/pairing` over Wi-Fi (home LAN and tailnet only, `peer_guard`; the drive key too if it is ever on). The drive process refuses unless the robot is known to be disarmed: the phone session is not armed and FRESH telemetry (under 1 s old) says not armed (`make_recorder_armed_state`). Stale or missing telemetry is unknown, and unknown counts as armed. Review fix 1: the session's RC provider turns stale telemetry into "disarmed", so it is not used for this.
 - Open: `PairableTimeout` and `DiscoverableTimeout` are set to 120 s first, then `Pairable` and `Discoverable` on. BlueZ closes them by itself after 120 s even if every WALL-E process dies. `wall-e-spp` also closes them at 120 s.
-- Arming closes the window: the drive process checks every 0.25 s; armed and a window open, it asks for a close. While armed it also asks every 2 s in case a window was opened before a wall-e restart.
+- Arming closes the window: the drive process checks every 0.25 s; anything but a known "disarmed" (armed, or unknown) and a window open, it asks for a close. In that state it also asks every 2 s in case a window was opened before a wall-e restart.
+- A repeated open while a window is open does not extend it: the answer is the remaining time, from the page and from the control socket alike.
+- Open and close requests from the drive process go one at a time, so a close can never be overtaken by an open in flight; after an open the state is read again and the window is closed at once if the robot armed meanwhile.
 - At start `wall-e-spp` closes the adapter (not pairable, not discoverable), whatever it finds. BlueZ may make an adapter pairable at boot (not checked on this robot).
 - Every second `wall-e-spp` reads the adapter. Found pairable or discoverable outside a window: a journal warning, every Bluetooth link is refused, and it closes the adapter again. Links are accepted again once a read finds it closed.
 - Journal lines (`journalctl -u wall-e-spp`): `pairing: window OPEN`, `pairing: window CLOSED (time | armed | drive page)`, `pairing: phone BONDED`, `pairing: device BONDED OUTSIDE a pairing window`, `pairing: phone FORGOTTEN`, `pairing: adapter ... is OPEN outside a pairing window`.
-- Forget a phone: FORGET next to it on the card (disarmed only). By hand: `bluetoothctl remove AA:BB:CC:DD:EE:FF`. On the phone: Bluetooth settings, walle, Forget.
+- Forget a phone: FORGET next to it on the card (disarmed only). It also closes that phone's live serial link at once. By hand: `bluetoothctl remove AA:BB:CC:DD:EE:FF` (the live link then ends when BlueZ drops the connection). On the phone: Bluetooth settings, walle, Forget.
+- Old helpers present = fail closed: while `/usr/local/bin/bt_pin_agent.py` exists, or `bt-pin-agent.service` is active or enabled (checked at start and every 5 s; a check that fails counts as present), `wall-e-spp` refuses every serial link (`bt_old_agent`) and every window, with the journal line `the OLD pairing agent is still installed`. Reason: with that agent a stranger could re-pair without bonding under a bonded phone's address. So until `bin/install_bt_pairing.sh` has run, serial does not work at all.
 
 ### 9.2 What makes a serial link trusted
 
-1. The RFCOMM socket requires an encrypted link: `BT_SECURITY` level MEDIUM (2). Encryption needs a link key, so the phone must have paired. HIGH (3) would need a key made with a passkey or a numeric comparison; the robot has no screen, its agent is NoInputNoOutput ("Just Works"), so with HIGH no phone could connect. If the level does not stick, `wall-e-spp` does not listen at all.
+1. The RFCOMM socket requires an encrypted link: `BT_SECURITY` level MEDIUM (2). Each accepted socket's level is read back too; below 2 or unreadable refuses. Encryption needs a link key, so the phone must have paired. HIGH (3) would need a key made with a passkey or a numeric comparison; the robot has no screen, its agent is NoInputNoOutput ("Just Works"), so with HIGH no phone could connect. If the level does not stick, `wall-e-spp` does not listen at all.
 2. The socket is bound to the chosen adapter's address, and the accepted link's local address must be that adapter.
 3. Before one byte is relayed, `wall-e-spp` asks BlueZ about the peer address: it must be known, `Paired`, `Bonded` (its key stored) and not `Blocked`. On BlueZ without the `Bonded` property, the stored key file decides (`/var/lib/bluetooth/<adapter>/<phone>/info` has `[LinkKey]`). Paired but not bonded (a temporary "no bonding" pairing, which the kernel allows even when the adapter is not pairable) is refused.
-4. The adapter must not be open outside a window.
-5. Any error (BlueZ not answering, a timeout, an exception) refuses. A refused peer gets one line, `{"type":"error","error":"not_paired" | "bt_open" | "bt_check_failed"}`, and the connection closes. Nothing reaches the drive process.
+4. The adapter must not be open outside a window, and the old agent must be gone (9.1).
+5. Any error (BlueZ not answering, a timeout, an exception) refuses. A refused peer gets one line, `{"type":"error","error":"not_paired" | "bt_open" | "bt_check_failed" | "bt_old_agent"}`, and the connection closes. Nothing reaches the drive process.
 6. Only then the relay opens its link to the drive process with `"bonded": true` in the first line. The drive process believes that word only from a root relay (`SO_PEERCRED` uid 0) and only for the serial link. Without it the serial link is refused with `not_paired`, whether the Wi-Fi key is on or off.
 7. The phone then names its phone id (`{"type":"auth","pid":...}`); no key. Everything after that is unchanged: sequence numbers, the age filter, the deadman, the single-driver lock, E-STOP on every link.
 
@@ -440,15 +443,21 @@ Code: `pi_app/io/bt_pairing.py`, `pi_app/cli/spp_server.py`, `pi_app/web/phone_l
 - Copying a paired phone's address: a stranger who knows the address cannot make the link encryption work without the stored key. He could try a fresh pairing without bonding under that address. The relay refuses an unbonded pairing, but for an address that IS bonded the bond check would pass. What should stop him: recent Linux kernels hand such a pairing to the agent because a key for that address already exists (from reading the kernel source, not verified on kernel 6.12 here), and the new agent refuses every pairing outside a window. This needs the new agent installed and has not been seen on the robot (check 9.5 step 6).
 - Every root process on the robot is trusted: it could claim a bond. Every process running as `pi` is trusted too (it can open a window).
 - BlueZ's `Bonded`, `Paired` and `Blocked` properties are true statements about the stored key.
-- Until `bin/install_bt_pairing.sh` runs, the old agent auto-accepts every pairing during a window and outside it (it never mattered before). The relay still refuses unbonded peers. A bonding pairing outside a window is refused by the kernel because the adapter is not pairable. The address copy above stays open until the new agent is in.
+- Until `bin/install_bt_pairing.sh` runs, the old agent is there, so the relay refuses every serial link (9.1). Every bond made while the robot accepted everyone is removed at install (9.4), so no old bond is trusted.
 
 ### 9.4 Install (Kevin, by hand, robot disarmed)
 
 1. Merge; auto-deploy restarts wall-e (new routes, new page, key off). Until step 2 the old relay sends no bonded flag, so every serial link is refused (`not_paired`).
-2. `cd /home/pi/wall_e-Mini && sudo bash bin/install_bt_pairing.sh`. It moves `bt_always_discoverable` and `bt-pin-agent` (units and scripts) to `/var/backups/walle-bt-pairing/` (root only, never printed: the old agent holds a PIN), installs `walle-bt-pair-agent`, closes the adapter and restarts `wall-e-spp`.
+2. `cd /home/pi/wall_e-Mini && sudo bash bin/install_bt_pairing.sh`. It:
+   - adds a drop-in to `wall-e-spp` only if its Requires / Wants / BindsTo / Requisite name an old unit, so its restart cannot fail;
+   - moves `bt_always_discoverable` and `bt-pin-agent` (units and scripts) to `/var/backups/walle-bt-pairing/` (root only, never printed: the old agent holds a PIN);
+   - installs `walle-bt-pair-agent` and closes the adapter;
+   - clean slate: removes EVERY paired device on the serial adapter except the battery BMS (its MAC from `config.py`; if that cannot be read, nothing is removed). Every bond made while the robot accepted everyone would otherwise be trusted at once. Phones are paired again through a window. Only names and the last two address bytes are printed. `--keep-bonds` skips this step;
+   - restarts `wall-e-spp` and lists the paired devices left.
+   Every `bluetoothctl` and D-Bus call runs under `timeout`, so a hung chip cannot hang the install.
 3. Check: `journalctl -u wall-e-spp -n 30` shows `RFCOMM link security level 2`, `Serial link on adapter hci0`, `adapter ... closed at start`, `N bonded phone(s)`. `bluetoothctl show`: Pairable no, Discoverable no.
 
-Undo: `sudo bash bin/install_bt_pairing.sh --undo` puts the two old helpers back and restarts `wall-e-spp`. The new relay then sees the adapter open outside a window, closes it and refuses links until it is closed; for the old behaviour also revert the merge.
+Undo: `sudo bash bin/install_bt_pairing.sh --undo` puts the two old helpers back, removes the drop-in and restarts `wall-e-spp` (removed pairings are not restored). With the old agent back the new relay refuses every serial link. For the old behaviour also revert the merge.
 
 ### 9.5 Checks on the robot (in this order; none could be tested without a real phone)
 
@@ -458,7 +467,8 @@ Undo: `sudo bash bin/install_bt_pairing.sh --undo` puts the two old helpers back
 4. CONNECT BLUETOOTH: UP, with the key off. Drive on the stand, E-STOP over serial alone.
 5. Arm during a window: the journal shows `CLOSED (armed)` within a second. PAIR A PHONE while armed: refused.
 6. Address copy (needs a laptop that can set its address, e.g. `btmgmt public-addr`, and `btmon` on the robot): pair from the laptop with the phone's address outside a window. Expected: the agent logs `REFUSED (no pairing window)` or the kernel refuses; the relay never logs the link as bonded. This checks the kernel behaviour 9.3 relies on.
-7. FORGET on the card: the phone is gone from the list, the journal says `FORGOTTEN`, and its next CONNECT fails with the "not paired" words.
+7. FORGET on the card while that phone is connected over serial: its link drops at once (card leaves UP), the phone is gone from the list, the journal says `FORGOTTEN`, and its next CONNECT fails with the "not paired" words.
+7a. Before the install (old agent present): the journal says `OLD pairing agent is still installed` and a CONNECT is refused with the "old pairing helper" words. After it: the clean-slate list shows only the BMS (if it was paired at all).
 8. `sudo bluetoothctl discoverable on` outside a window: the journal warns, a CONNECT is refused with "open to every phone" words for about a second, then the adapter is closed again.
 9. BMS polling unchanged through all of this (no "BMS link DARK").
 

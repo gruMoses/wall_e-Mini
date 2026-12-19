@@ -368,19 +368,16 @@ def run_server() -> int:
     import itertools
     import threading
     table = ConnTable(unauth_max_s=None if control_output_enabled() else UNAUTH_MAX_S)
-    socks = {}
-    socks_lock = threading.Lock()
+    links = OpenLinks()
+    # FORGET on the card closes that phone's live link at once (fix 4).
+    window.on_forget = lambda addr: links.kick_peer(addr, "phone forgotten")
     ids = itertools.count(1)
     print(f"Phone link relay {'ENABLED' if relay_enabled() else 'DISABLED'} "
           f"({SPP_RELAY_ENV_VAR})", flush=True)
 
     def kick(key, why):
-        with socks_lock:
-            sk = socks.pop(key, None)
+        links.kick(key, why)
         table.remove(key)
-        if sk is not None:
-            print(f"Closing connection {key}: {why}", flush=True)
-            _hard_close(sk)
 
     def reaper():
         while should_run:
@@ -406,8 +403,7 @@ def run_server() -> int:
             _serve_client(client_sock, client_info,
                           on_auth=lambda: table.mark_authed(key), bonded=True)
         finally:
-            with socks_lock:
-                socks.pop(key, None)
+            links.pop(key)
             table.remove(key)
 
     while should_run:
@@ -425,8 +421,7 @@ def run_server() -> int:
             print(f"Busy (all slots authenticated): refusing {client_info}", flush=True)
             _hard_close(client_sock)
             continue
-        with socks_lock:
-            socks[key] = client_sock
+        links.add(key, client_sock, client_info)
         threading.Thread(target=serve, args=(key, client_sock, client_info),
                          name="SppClient", daemon=True).start()
 
@@ -438,10 +433,11 @@ def run_server() -> int:
 
 
 def open_pairing_window(spec: str, *, retry_s: float = 5.0, bluez_cls=None,
-                        sleep=time.sleep):
+                        sleep=time.sleep, legacy_fn=None):
     """The PairingWindow on the chosen adapter, closed at start. Waits for
     BlueZ and the adapter (nothing is served before)."""
     bluez_cls = bluez_cls or _pairing.BluezDbus
+    legacy_fn = legacy_fn or _pairing.legacy_agent_present
     while True:
         try:
             bz = bluez_cls(spec)
@@ -452,7 +448,7 @@ def open_pairing_window(spec: str, *, retry_s: float = 5.0, bluez_cls=None,
             sleep(retry_s)
     print(f"Serial link on adapter {bz.name} {bz.address} "
           f"({SPP_ADAPTER_ENV_VAR}={spec or 'unset'})", flush=True)
-    window = _pairing.PairingWindow(bz)
+    window = _pairing.PairingWindow(bz, legacy_fn=legacy_fn)
     window.start()
     return window
 
@@ -468,6 +464,9 @@ def gate_connection(window, client_sock, client_info):
         peer = client_info[0] if isinstance(client_info, (tuple, list)) else client_info
     except Exception:
         return False, _pairing.REFUSE_CHECK
+    if not _pairing.accepted_security_ok(client_sock):
+        print(f"Link from {peer}: security level below encrypted or unreadable", flush=True)
+        return False, _pairing.REFUSE_CHECK
     try:
         local = client_sock.getsockname()
         local = local[0] if isinstance(local, (tuple, list)) else local
@@ -478,6 +477,39 @@ def gate_connection(window, client_sock, client_info):
     except Exception as e:
         print(f"Pairing check failed for {client_info}: {e}", flush=True)
         return False, _pairing.REFUSE_CHECK
+
+
+class OpenLinks:
+    """The served RFCOMM sockets, by connection key, with their peer address."""
+
+    def __init__(self) -> None:
+        import threading
+        self._lock = threading.Lock()
+        self._socks = {}   # key -> (sock, peer address upper-case)
+
+    def add(self, key, sock, client_info) -> None:
+        peer = client_info[0] if isinstance(client_info, (tuple, list)) else client_info
+        with self._lock:
+            self._socks[key] = (sock, str(peer).upper())
+
+    def pop(self, key):
+        with self._lock:
+            v = self._socks.pop(key, None)
+        return None if v is None else v[0]
+
+    def kick(self, key, why) -> None:
+        sk = self.pop(key)
+        if sk is not None:
+            print(f"Closing connection {key}: {why}", flush=True)
+            _hard_close(sk)
+
+    def kick_peer(self, addr, why) -> int:
+        addr = str(addr).upper()
+        with self._lock:
+            keys = [k for k, (_, p) in self._socks.items() if p == addr]
+        for k in keys:
+            self.kick(k, why)
+        return len(keys)
 
 
 def refuse_unless_bonded(window, client_sock, client_info) -> bool:

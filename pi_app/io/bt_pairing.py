@@ -68,6 +68,51 @@ BT_SECURITY_MEDIUM = 2
 REFUSE_NOT_PAIRED = "not_paired"
 REFUSE_OPEN = "bt_open"
 REFUSE_CHECK = "bt_check_failed"
+REFUSE_OLD_AGENT = "bt_old_agent"
+
+# The robot-only helpers this design replaces (bin/install_bt_pairing.sh moves
+# them away). While the old accept-everything agent is there, a stranger could
+# re-pair without bonding under a bonded phone's address, so every serial
+# link is refused (fail closed).
+OLD_AGENT_FILE = "/usr/local/bin/bt_pin_agent.py"
+OLD_AGENT_UNIT = "bt-pin-agent.service"
+LEGACY_RECHECK_S = 5.0
+
+
+def _systemctl(*args) -> str:
+    import subprocess
+    out = subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=5)
+    return (out.stdout or "").strip()
+
+
+def legacy_agent_present(exists: Callable[[str], bool] = os.path.exists,
+                         systemctl: Callable[..., str] = _systemctl) -> Tuple[bool, str]:
+    """``(True, why)`` while the old accept-everything agent is installed,
+    running or enabled. A check that fails counts as present."""
+    try:
+        if exists(OLD_AGENT_FILE):
+            return True, OLD_AGENT_FILE + " exists"
+        active = systemctl("is-active", OLD_AGENT_UNIT)
+        if active in ("active", "activating", "reloading"):
+            return True, OLD_AGENT_UNIT + " is " + active
+        enabled = systemctl("is-enabled", OLD_AGENT_UNIT)
+        if enabled.startswith("enabled") or enabled in ("static", "alias", "linked",
+                                                        "linked-runtime", "indirect"):
+            return True, OLD_AGENT_UNIT + " is " + enabled
+        return False, ""
+    except Exception as e:
+        return True, "check failed (%s)" % e
+
+
+def accepted_security_ok(sock) -> bool:
+    """The accepted RFCOMM socket's security level, read back (Grok review):
+    False when below MEDIUM or unreadable."""
+    try:
+        raw = sock.getsockopt(SOL_BLUETOOTH, BT_SECURITY, 2)
+        level = raw[0] if isinstance(raw, (bytes, bytearray)) else int(raw) & 0xFF
+        return level >= BT_SECURITY_MEDIUM
+    except Exception:
+        return False
 
 _HCI_RE = re.compile(r"^hci[0-9]{1,3}$")
 _ADDR_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
@@ -235,8 +280,18 @@ class PairingWindow:
     """
 
     def __init__(self, bz, *, window_s: float = WINDOW_S,
-                 now_fn: Callable[[], float] = time.monotonic) -> None:
+                 now_fn: Callable[[], float] = time.monotonic,
+                 legacy_fn: Optional[Callable[[], Tuple[bool, str]]] = None) -> None:
         self._bz = bz
+        # Old helper check (fix 2, 2026-12-19). None: no check (tests of
+        # other parts); the relay always passes legacy_agent_present.
+        self._legacy_fn = legacy_fn
+        self._legacy = (False, "") if legacy_fn is None else (True, "not checked yet")
+        self._legacy_at = float("-inf")
+        self._legacy_warn_at = float("-inf")
+        # Called with the address after a phone is forgotten (the relay
+        # closes its live link at once).
+        self.on_forget: Optional[Callable[[str], None]] = None
         self._window_s = float(window_s)
         self._now = now_fn
         self._lock = threading.RLock()
@@ -263,8 +318,31 @@ class PairingWindow:
         self._bz.set_adapter("Discoverable", False)
         self._bz.set_adapter("Pairable", False)
 
+    def _check_legacy(self, now: float, force: bool = False) -> bool:
+        """True while the old agent is present (links refused). Re-checked
+        every LEGACY_RECHECK_S; a journal line on each change and every 60 s."""
+        if self._legacy_fn is None:
+            return False
+        if force or now - self._legacy_at >= LEGACY_RECHECK_S:
+            self._legacy_at = now
+            try:
+                new = tuple(self._legacy_fn())
+            except Exception as e:
+                new = (True, "check failed (%s)" % e)
+            if new[0] and (not self._legacy[0] or self._legacy[1] == "not checked yet"
+                           or now - self._legacy_warn_at >= OPEN_WARN_EVERY_S):
+                logger.warning("pairing: the OLD pairing agent is still installed (%s): EVERY "
+                               "Bluetooth serial link is refused. Run "
+                               "sudo bash bin/install_bt_pairing.sh", new[1])
+                self._legacy_warn_at = now
+            elif not new[0] and self._legacy[0]:
+                logger.warning("pairing: old pairing agent gone; bonded phones accepted")
+            self._legacy = new
+        return bool(self._legacy[0])
+
     def start(self) -> None:
         """No window after a (re)start: close the adapter whatever its state."""
+        self._check_legacy(self._now(), force=True)
         with self._lock:
             try:
                 self._shut_adapter()
@@ -283,6 +361,11 @@ class PairingWindow:
     def open(self, now: Optional[float] = None) -> dict:
         now = self._now() if now is None else now
         with self._lock:
+            if self._deadline is not None and now < self._deadline:
+                # A repeat never extends the window (fix 5).
+                return {"ok": True, "already_open": True, **self._brief(now)}
+            if self._check_legacy(now):
+                return {"ok": False, "error": "old_agent", **self._brief(now)}
             try:
                 # Timeouts first: BlueZ itself closes the window if we die.
                 self._bz.set_adapter("PairableTimeout", int(self._window_s))
@@ -350,6 +433,7 @@ class PairingWindow:
                 self._bluez_ok = False
                 return
             self._note_adapter(props, now, heal=True)
+            self._check_legacy(now)
             recent = (self._deadline is not None
                       or now - self._closed_at < BOND_SCAN_AFTER_CLOSE_S)
             if recent or now - self._last_scan >= BOND_SCAN_IDLE_S:
@@ -434,6 +518,8 @@ class PairingWindow:
                                peer, local, self._bz.address)
                 return False, REFUSE_CHECK
             with self._lock:
+                if self._check_legacy(now):
+                    return False, REFUSE_OLD_AGENT
                 props = self._bz.adapter_props()
                 if self._note_adapter(props, now, heal=False):
                     return False, REFUSE_OPEN
@@ -453,6 +539,7 @@ class PairingWindow:
         now = self._now() if now is None else now
         with self._lock:
             out = {"ok": True, **self._brief(now)}
+            out["old_agent"] = bool(self._legacy[0])
         try:
             phones = []
             for d in self._bz.devices():
@@ -477,6 +564,13 @@ class PairingWindow:
                     self._bz.remove_device(d["path"])
                     logger.warning("pairing: phone FORGOTTEN: %s (%s)", addr,
                                    str(d.get("Alias") or d.get("Name") or "no name")[:40])
+                    cb = self.on_forget
+                    if cb is not None:
+                        try:
+                            cb(addr)
+                        except Exception as e:
+                            logger.error("pairing: closing the live link of %s failed: %s",
+                                         addr, e)
                     return {"ok": True}
             return {"ok": False, "error": "unknown_addr"}
         except Exception as e:
@@ -643,8 +737,11 @@ class PairingGate:
     """The drive process's side: never opens a window unless the robot is
     known to be disarmed, and closes it when the robot arms.
 
-    ``armed_fn()`` returns True (armed), False (disarmed) or None (unknown:
-    treated as armed for opening). ``request_fn(req)`` asks wall-e-spp.
+    ``armed_fn()`` returns True (armed), False (disarmed) or None (unknown,
+    e.g. stale telemetry). Only a known False opens a window or leaves one
+    open; anything else closes it (fix 1). ``request_fn(req)`` asks
+    wall-e-spp. Requests are serialised, so a close can never overtake an
+    open in flight (fix 6).
     """
 
     TICK_S = 0.25
@@ -657,6 +754,7 @@ class PairingGate:
         self._req = request_fn
         self._now = now_fn
         self._lock = threading.Lock()
+        self._req_lock = threading.Lock()   # one request at a time (fix 6)
         self._believed_open = False
         self._last_sweep = float("-inf")
         self._stop = threading.Event()
@@ -667,7 +765,7 @@ class PairingGate:
         except Exception:
             logger.exception("pairing: armed state unreadable")
             return None
-        return a if a in (True, False) else None
+        return bool(a) if type(a).__name__ in ("bool", "bool_") else None   # numpy bool too
 
     def status(self) -> dict:
         r = dict(self._req({"cmd": "status"}))
@@ -679,23 +777,34 @@ class PairingGate:
         return r
 
     def open(self) -> dict:
-        a = self._armed_state()
-        if a is not False:
-            why = "armed" if a else "robot_state_unknown"
-            logger.warning("pairing: window not opened: %s", why)
-            return {"ok": False, "error": why, "armed": a}
-        with self._lock:
-            self._believed_open = True   # before the request: an arm now closes it
-        r = dict(self._req({"cmd": "open"}))
-        r["armed"] = a
-        return r
+        with self._req_lock:
+            a = self._armed_state()
+            if a is not False:
+                why = "armed" if a else "robot_state_unknown"
+                logger.warning("pairing: window not opened: %s", why)
+                return {"ok": False, "error": why, "armed": a}
+            with self._lock:
+                self._believed_open = True   # before the request: an arm now closes it
+            r = dict(self._req({"cmd": "open"}))
+            r["armed"] = a
+            # Armed (or unknown) while the open was in flight: shut it now.
+            a2 = self._armed_state()
+            if a2 is not False:
+                self._close_locked("armed" if a2 else "state unknown")
+                r["window_open"] = False
+                r["armed"] = a2
+            return r
 
-    def close(self, why: str = "request") -> dict:
+    def _close_locked(self, why: str) -> dict:
         r = dict(self._req({"cmd": "close", "why": why}))
         if r.get("ok"):
             with self._lock:
                 self._believed_open = False
         return r
+
+    def close(self, why: str = "request") -> dict:
+        with self._req_lock:
+            return self._close_locked(why)
 
     def forget(self, addr) -> dict:
         if self._armed_state() is not False:
@@ -705,17 +814,18 @@ class PairingGate:
         return dict(self._req({"cmd": "forget", "addr": addr}))
 
     def tick(self, now: Optional[float] = None) -> None:
-        """Armed: close a window we opened at once, and sweep every 2 s in
-        case one was opened by an earlier run of this process."""
+        """Not known disarmed: close a window we opened at once, and sweep
+        every 2 s in case one was opened by an earlier run of this process."""
         now = self._now() if now is None else now
-        if self._armed_state() is not True:
+        a = self._armed_state()
+        if a is False:
             return
         with self._lock:
             due = self._believed_open or now - self._last_sweep >= self.SWEEP_S
             if not due:
                 return
             self._last_sweep = now
-        self.close("armed")
+        self.close("armed" if a else "state unknown")
 
     def start(self) -> None:
         def loop():
@@ -729,3 +839,67 @@ class PairingGate:
 
     def stop(self) -> None:
         self._stop.set()
+
+
+# ---------------------------------------------------------------------------
+# Install-time helper (bin/install_bt_pairing.sh, root): clean slate
+# ---------------------------------------------------------------------------
+
+def short_addr(addr: str) -> str:
+    """Only the last two bytes of an address go to the screen."""
+    return "..:" + ":".join(str(addr).upper().split(":")[-2:])
+
+
+def bonded_devices(bz) -> List[dict]:
+    w = PairingWindow(bz)
+    out = []
+    for d in bz.devices():
+        a = str(d.get("Address", "")).upper()
+        if valid_addr(a) and (w._is_bonded(d, a) or d.get("Paired") is True):
+            out.append(d)
+    return out
+
+
+def clean_bonds(bz, keep: Iterable[str] = (), *, remove: bool = True,
+                say: Callable[[str], None] = print) -> int:
+    """Remove every paired / bonded device on the adapter except ``keep``
+    (the BMS). Prints names and the last two address bytes only. Returns how
+    many are left."""
+    keep = {str(k).upper() for k in keep if k}
+    left = 0
+    for d in bonded_devices(bz):
+        a = str(d.get("Address", "")).upper()
+        name = str(d.get("Alias") or d.get("Name") or "no name")[:40]
+        if a in keep:
+            say("  kept (battery BMS): %s %s" % (name, short_addr(a)))
+            left += 1
+        elif remove:
+            bz.remove_device(d["path"])
+            say("  removed: %s %s" % (name, short_addr(a)))
+        else:
+            say("  paired: %s %s" % (name, short_addr(a)))
+            left += 1
+    if remove:
+        say("  %d paired device(s) left" % left)
+    return left
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="install helper: list or remove bonds")
+    ap.add_argument("action", choices=("list-bonds", "clean-bonds"))
+    ap.add_argument("--adapter", default="")
+    ap.add_argument("--keep", action="append", default=[])
+    a = ap.parse_args(argv)
+    try:
+        bz = BluezDbus(a.adapter)
+    except Exception as e:
+        print("  BlueZ / adapter %r not available: %s" % (a.adapter or "(first)", e))
+        return 2
+    print("  adapter %s %s" % (bz.name, short_addr(bz.address)))
+    clean_bonds(bz, a.keep, remove=(a.action == "clean-bonds"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

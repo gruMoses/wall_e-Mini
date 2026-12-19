@@ -4093,6 +4093,7 @@ class OakWebViewer:
                 from pi_app.web.teleop import (
                     TeleopSession, FileCommandSink, register_teleop,
                     make_recorder_rc_state_provider, make_recorder_battery_provider,
+                    make_recorder_armed_state,
                 )
                 self._teleop_session = TeleopSession(
                     command_sink=FileCommandSink(),
@@ -4119,6 +4120,9 @@ class OakWebViewer:
                     # relay from wall-e-spp; inert until a phone passes the
                     # token handshake (docs/phone_bluetooth_link_design.md).
                     phone_bt_link=True,
+                    # Pairing window: opens only on fresh telemetry that says
+                    # disarmed; stale or missing closes it (2026-12-19).
+                    pairing_armed_fn=make_recorder_armed_state(self._recorder),
                 )
                 self._teleop_session.start_watchdog()
                 logger.info("Fail-safe teleop registered at /drive (deadman watchdog running)")

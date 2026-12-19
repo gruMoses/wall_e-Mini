@@ -229,8 +229,16 @@ class _Sock:
         self.s = s
         self.local = local
 
+    level = 2
+
     def getsockname(self):
         return (self.local, 1)
+
+    def getsockopt(self, level, opt, n):
+        assert (level, opt) == (bp.SOL_BLUETOOTH, bp.BT_SECURITY)
+        if self.level is None:
+            raise OSError("no")
+        return bytes([self.level, 0])
 
     def __getattr__(self, n):
         return getattr(self.s, n)
@@ -460,11 +468,14 @@ def test_forget_needs_a_disarmed_robot():
 
 # -- the routes in the drive process ------------------------------------------------
 
-def _client(token="", rc=(False, False)):
+def _client(token="", armed=False, rc=(False, False)):
+    """``armed``: what the robot's fresh telemetry says (pairing_armed_fn);
+    a callable, or a value. ``rc``: the session's RC provider."""
     from flask import Flask
     from pi_app.web.teleop import TeleopSession, register_teleop
     s = TeleopSession(command_sink=lambda l, r: None, require_rc_arm=False,
                       rc_state_provider=(lambda: rc) if rc is not None else None)
+    armed_fn = armed if callable(armed) else (lambda: armed)
     relay = Relay()
     captured = {}
     app = Flask(__name__)
@@ -485,7 +496,7 @@ def _client(token="", rc=(False, False)):
         mod.PairingGate = factory
         try:
             register_teleop(app, s, token=token, token_path=os.path.join(d, "t"),
-                            phone_bt_link=True)
+                            phone_bt_link=True, pairing_armed_fn=armed_fn)
         finally:
             mod.PairingGate = real
     finally:
@@ -523,9 +534,9 @@ def test_route_refuses_to_open_while_the_phone_session_is_armed(no_listener):
 
 
 def test_route_refuses_while_rc_armed_or_unknown(no_listener):
-    c, s, relay, g = _client(rc=(True, False))
+    c, s, relay, g = _client(armed=True)
     assert c.post("/api/teleop/bt/pairing", json={"action": "open"}).get_json()["error"] == "armed"
-    c, s, relay, g = _client(rc=None)
+    c, s, relay, g = _client(armed=None)
     assert c.post("/api/teleop/bt/pairing", json={"action": "open"}).get_json()["error"] \
         == "robot_state_unknown"
 
@@ -739,3 +750,281 @@ def test_serial_not_paired_refusal_shows_the_words_and_waits_for_a_tap():
     assert r["line"] == ("This phone is not paired with the robot. Open PAIR A PHONE first."
                          " Tap CONNECT BLUETOOTH to try again.")
     assert r["opens"] == 1
+
+
+# ===========================================================================
+# Review fixes (2026-12-19, Opus review + Grok on f6f4b3a)
+# ===========================================================================
+
+# -- 1. unknown arm state closes and blocks the window --------------------------
+
+class _Telem:
+    def __init__(self, armed, ts):
+        self.is_armed = armed
+        self.ts_mono = ts
+
+
+class _Rec:
+    def __init__(self, t):
+        self.t = t
+
+    def get_latest_telemetry(self):
+        if isinstance(self.t, Exception):
+            raise self.t
+        return self.t
+
+
+def test_recorder_armed_state_is_none_when_stale_or_missing():
+    from pi_app.web.teleop import make_recorder_armed_state
+    clk = Clock()
+    f = lambda rec: make_recorder_armed_state(rec, now_fn=clk)()
+    assert f(_Rec(_Telem(False, clk.t - 0.2))) is False
+    assert f(_Rec(_Telem(True, clk.t - 0.2))) is True
+    assert f(_Rec(_Telem(False, clk.t - 1.5))) is None     # stale: NOT disarmed
+    assert f(_Rec(None)) is None
+    assert f(_Rec(RuntimeError("x"))) is None
+    assert f(None) is None
+    assert f(_Rec(_Telem(False, 0.0))) is None
+
+
+def test_stale_telemetry_refuses_the_open(no_listener):
+    from pi_app.web.teleop import make_recorder_armed_state
+    clk = Clock()
+    rec = _Rec(_Telem(False, clk.t - 5.0))       # RC-armed robot, telemetry frozen
+    c, s, relay, g = _client(armed=make_recorder_armed_state(rec, now_fn=clk))
+    r = c.post("/api/teleop/bt/pairing", json={"action": "open"}).get_json()
+    assert r["error"] == "robot_state_unknown" and relay.reqs == []
+
+
+def test_session_rc_state_alone_never_opens_a_window(no_listener):
+    # The session's RC provider says (False, False) for stale telemetry; it is
+    # not used: without the pairing armed function the state is unknown.
+    from flask import Flask
+    from pi_app.web.teleop import TeleopSession, register_teleop
+    s = TeleopSession(command_sink=lambda l, r: None, require_rc_arm=False,
+                      rc_state_provider=lambda: (False, False))
+    relay = Relay()
+    holder = {}
+    import pi_app.io.bt_pairing as mod
+    real = mod.PairingGate
+    mod.PairingGate = lambda armed_fn: holder.setdefault("g", real(armed_fn, relay))
+    try:
+        app = Flask(__name__)
+        register_teleop(app, s, token="T", token_path=tempfile.mktemp(), phone_bt_link=True)
+    finally:
+        mod.PairingGate = real
+    g = holder["g"]
+    g.stop()
+    assert g.open()["error"] == "robot_state_unknown"
+    assert {"cmd": "open"} not in relay.reqs   # (its tick may send closes: unknown)
+
+
+@pytest.mark.parametrize("state", [None, True, "garbage"])
+def test_an_unknown_or_armed_state_closes_an_open_window(state):
+    relay, st, clk = Relay(), {"a": False}, Clock()
+    g = bp.PairingGate(lambda: st["a"], relay, now_fn=clk)
+    g.open()
+    assert relay.open
+    st["a"] = state
+    g.tick()
+    assert not relay.open
+
+
+def test_numpy_style_bools_count():
+    class B:          # stands in for numpy.bool_ (not a bool subclass)
+        def __init__(self, v): self.v = v
+        def __bool__(self): return self.v
+    B.__name__ = "bool_"
+    relay = Relay()
+    assert bp.PairingGate(lambda: B(False), relay).open()["ok"] is True
+
+
+# -- 2. old helpers present: fail closed ----------------------------------------------
+
+def test_legacy_agent_detection_with_fakes():
+    no = lambda *a: "inactive" if a[0] == "is-active" else "disabled"
+    assert bp.legacy_agent_present(exists=lambda p: False, systemctl=no) == (False, "")
+    assert bp.legacy_agent_present(exists=lambda p: p == bp.OLD_AGENT_FILE, systemctl=no)[0]
+    act = lambda *a: "active" if a[0] == "is-active" else "disabled"
+    assert bp.legacy_agent_present(exists=lambda p: False, systemctl=act)[0]
+    en = lambda *a: "inactive" if a[0] == "is-active" else "enabled"
+    assert bp.legacy_agent_present(exists=lambda p: False, systemctl=en)[0]
+
+    def boom(*a):
+        raise OSError("systemctl hung")
+    assert bp.legacy_agent_present(exists=lambda p: False, systemctl=boom)[0]
+
+
+def test_old_agent_present_refuses_every_link_and_the_window(caplog):
+    present = {"v": (True, "/usr/local/bin/bt_pin_agent.py exists")}
+    bz = FakeBluez([dev(PHONE)])
+    clk = Clock()
+    w = bp.PairingWindow(bz, now_fn=clk, legacy_fn=lambda: present["v"])
+    with caplog.at_level(logging.WARNING, logger="bt_pairing"):
+        w.start()
+    assert "OLD pairing agent is still installed" in caplog.text
+    assert w.check_peer(PHONE, ROBOT) == (False, "bt_old_agent")
+    assert w.open()["error"] == "old_agent" and not w.is_open()
+    assert w.status()["old_agent"] is True
+    present["v"] = (False, "")
+    clk.t += bp.LEGACY_RECHECK_S
+    w.tick()
+    assert w.check_peer(PHONE, ROBOT) == (True, "bonded")
+
+
+def test_legacy_check_that_raises_refuses():
+    def boom():
+        raise RuntimeError("x")
+    w = bp.PairingWindow(FakeBluez([dev(PHONE)]), legacy_fn=boom)
+    w.start()
+    assert w.check_peer(PHONE, ROBOT) == (False, "bt_old_agent")
+
+
+def test_relay_wires_the_legacy_check_by_default():
+    w = spp.open_pairing_window("", bluez_cls=lambda spec: FakeBluez([dev(PHONE)]),
+                                legacy_fn=lambda: (True, "fake"))
+    assert w.check_peer(PHONE, ROBOT) == (False, "bt_old_agent")
+    import inspect
+    assert "legacy_fn or _pairing.legacy_agent_present" in inspect.getsource(spp.open_pairing_window)
+
+
+# -- 3. clean slate at install ----------------------------------------------------------
+
+BMS = "50:19:05:01:09:4E"
+
+
+def test_clean_slate_removes_all_but_the_bms_and_prints_no_full_address():
+    bz = FakeBluez([dev(PHONE, name="Pixel"), dev(STRANGER, name="Evil", bonded=False),
+                    dev(BMS, name="JHB"), dev("11:22:33:44:55:66", paired=False, bonded=False)])
+    out = []
+    left = bp.clean_bonds(bz, [BMS.lower()], say=out.append)
+    assert left == 1
+    assert sorted(bz.removed) == sorted(["/org/bluez/hci0/dev_" + a.replace(":", "_")
+                                          for a in (PHONE, STRANGER)])
+    text = "\n".join(out)
+    for a in (PHONE, STRANGER, BMS):
+        assert a not in text
+    assert "removed: Pixel ..:EE:01" in text and "kept (battery BMS): JHB ..:09:4E" in text
+
+
+def test_list_bonds_removes_nothing():
+    bz = FakeBluez([dev(PHONE)])
+    assert bp.clean_bonds(bz, [], remove=False, say=lambda s: None) == 1
+    assert bz.removed == []
+
+
+def test_installer_clean_slate_keep_bonds_dropin_and_timeouts():
+    src = open(_repo("bin", "install_bt_pairing.sh")).read()
+    assert "--keep-bonds" in src and "clean-bonds --adapter" in src and "list-bonds" in src
+    assert "BmsConfig().bms_mac_address" in src
+    assert "systemctl show -p \"$prop\" --value wall-e-spp.service" in src
+    assert "for prop in Requires Wants BindsTo Requisite" in src
+    assert "bluetoothctl" in src
+    for line in src.splitlines():
+        code = line.split("#", 1)[0]
+        if "bluetoothctl" in code and "btctl()" not in code:
+            assert "timeout" in code or code.strip().startswith("btctl"), line
+        if "python3 \"$HELPER\"" in code:
+            assert code.strip().startswith("timeout"), line
+    # The drop-in is written before the old units are stopped and moved.
+    assert src.index('printf \'%s\\n\' "$DROP" > "$DROPIN"') < src.index("mv -f \"/etc/systemd/system/$u\"")
+
+
+# -- 4. FORGET drops the live link ------------------------------------------------------
+
+def test_forget_closes_the_live_link_of_that_phone_at_once():
+    w, bz, clk = window(devs=[dev(PHONE), dev(STRANGER)])
+    links = spp.OpenLinks()
+    w.on_forget = lambda addr: links.kick_peer(addr, "phone forgotten")
+    a1, b1 = socket.socketpair()
+    a2, b2 = socket.socketpair()
+    links.add(1, b1, (PHONE.lower(), 1))
+    links.add(2, b2, (STRANGER, 1))
+    assert bp.handle_ctl(w, {"cmd": "forget", "addr": PHONE}) == {"ok": True}
+    a1.settimeout(1.0)
+    assert a1.recv(10) == b""                 # closed at once
+    b2.sendall(b"x")
+    assert a2.recv(10) == b"x"                # the other link is untouched
+    for s_ in (a1, a2, b2):
+        s_.close()
+
+
+# -- 5. a repeated open never extends the window ------------------------------------------
+
+def test_repeated_open_keeps_the_original_deadline():
+    w, bz, clk = window()
+    w.open()
+    n = len(bz.sets)
+    clk.t += 100.0
+    r = bp.handle_ctl(w, {"cmd": "open"})
+    assert r["ok"] and r["already_open"] and r["remaining_s"] == 20.0
+    assert len(bz.sets) == n                  # BlueZ not touched
+    clk.t += 20.0
+    w.tick()
+    assert not w.is_open()
+
+
+# -- 6. a close can never be overtaken by an open in flight -------------------------------
+
+def test_arming_while_the_open_is_in_flight_leaves_the_window_closed():
+    st = {"a": False}
+
+    class SlowRelay(Relay):
+        def __call__(self, req):
+            r = super().__call__(req)
+            if req["cmd"] == "open":
+                st["a"] = True                # the robot arms meanwhile
+            return r
+    relay = SlowRelay()
+    g = bp.PairingGate(lambda: st["a"], relay)
+    r = g.open()
+    assert not relay.open and r["window_open"] is False
+    assert relay.reqs[-1] == {"cmd": "close", "why": "armed"}
+
+
+def test_close_waits_for_an_open_in_flight():
+    gate_in = threading.Event()
+    release = threading.Event()
+
+    class BlockingRelay(Relay):
+        def __call__(self, req):
+            if req["cmd"] == "open":
+                gate_in.set()
+                release.wait(2.0)
+            return super().__call__(req)
+    relay = BlockingRelay()
+    g = bp.PairingGate(lambda: False, relay)
+    t = threading.Thread(target=g.open)
+    t.start()
+    assert gate_in.wait(2.0)
+    c = threading.Thread(target=g.close, args=("drive page",))
+    c.start()
+    release.set()
+    t.join(2.0); c.join(2.0)
+    assert [r["cmd"] for r in relay.reqs] == ["open", "close"]
+    assert not relay.open
+
+
+# -- 7. the accepted socket's security level is read back ---------------------------------
+
+@pytest.mark.parametrize("level", [0, 1, None])
+def test_accepted_link_below_encrypted_or_unreadable_is_refused(level):
+    w, bz, clk = window()
+    phone, robot_side = socket.socketpair()
+    try:
+        sk = _Sock(robot_side)
+        sk.level = level
+        assert spp.gate_connection(w, sk, (PHONE, 1)) == (False, "bt_check_failed")
+        sk.level = 2
+        assert spp.gate_connection(w, sk, (PHONE, 1)) == (True, "bonded")
+    finally:
+        phone.close(); robot_side.close()
+
+
+@needs_node
+def test_page_words_for_the_old_agent():
+    r = _pure("[btRefusal('bt_old_agent'), btPairView({available: true, armed: false, old_agent: true,"
+              " phones: []}, 0), btPairReply({ok: false, error: 'old_agent'})]")
+    assert "old pairing helper" in r[0]["text"] and r[0]["hold"] is False
+    assert r[1]["badge"] == "OLD AGENT" and r[1]["disabled"]
+    assert r[2] == "Refused: the old pairing helper is still installed"

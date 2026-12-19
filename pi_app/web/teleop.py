@@ -851,6 +851,37 @@ def make_recorder_rc_state_provider(
     return _provider
 
 
+def make_recorder_armed_state(
+    recorder, *, staleness_s: float = 1.0,
+    now_fn: Callable[[], float] = time.monotonic,
+) -> Callable[[], Optional[bool]]:
+    """The robot's armed state for the pairing window (2026-12-19).
+
+    True / False from fresh telemetry (``is_armed``); None when there is no
+    recorder, no snapshot, a read error, or a snapshot older than
+    ``staleness_s``. Unlike ``make_recorder_rc_state_provider`` it never
+    turns stale telemetry into "disarmed".
+    """
+    def _armed() -> Optional[bool]:
+        if recorder is None:
+            return None
+        try:
+            t = recorder.get_latest_telemetry()
+        except Exception:
+            return None
+        if t is None:
+            return None
+        try:
+            ts = float(getattr(t, "ts_mono", 0.0) or 0.0)
+        except Exception:
+            return None
+        if not ts or now_fn() - ts > staleness_s:
+            return None
+        a = getattr(t, "is_armed", None)
+        return bool(a) if type(a).__name__ in ("bool", "bool_") else None   # numpy bool too
+    return _armed
+
+
 def make_recorder_battery_provider(recorder) -> Callable[[], Optional[float]]:
     """Best-effort pack voltage from telemetry for the UI status line."""
     def _provider() -> Optional[float]:
@@ -974,7 +1005,8 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
                     frame_source: Optional[Callable[[], Optional[bytes]]] = None,
                     frame_client_hook: Optional[Callable[[bool], None]] = None,
                     phone_bt_link: bool = False,
-                    pairing_gate=None):
+                    pairing_gate=None,
+                    pairing_armed_fn: Optional[Callable[[], Optional[bool]]] = None):
     """Register the /drive page, the drive WebSocket, and REST fallbacks on ``app``.
 
     Additive only: it adds new routes and does not modify any existing route.
@@ -1065,15 +1097,22 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         return st
 
     def _armed_state() -> Optional[bool]:
-        """True / False, or None when the robot's arm state is unknown (no
-        RC telemetry yet): the pairing window then stays shut."""
-        st = session.status()
-        if st.get("armed"):
+        """For the pairing window: True / False, or None when unknown. The
+        phone session armed is True. Otherwise only ``pairing_armed_fn`` (the
+        robot's own telemetry, None when stale or missing) can say False.
+        Not the session's rc_state: its provider reports stale telemetry as
+        (False, False), which would read as disarmed (review fix 1). With no
+        ``pairing_armed_fn`` the answer is None: no window."""
+        if session.status().get("armed"):
             return True
-        rc = st.get("rc_state")
-        if rc is None:
+        if pairing_armed_fn is None:
             return None
-        return bool(rc[0])
+        try:
+            a = pairing_armed_fn()
+        except Exception:
+            logger.exception("pairing armed state failed")
+            return None
+        return bool(a) if type(a).__name__ in ("bool", "bool_") else None   # numpy bool too
 
     if pairing_gate is None and phone_bt_link:
         from pi_app.io import bt_pairing as _bp
@@ -2437,7 +2476,8 @@ var BT_REFUSALS = {
   /* Serial since 2026-12-19: paired phones only (no key). */
   not_paired: 'This phone is not paired with the robot. Open PAIR A PHONE first',
   bt_open: 'Robot refused: its Bluetooth is open to every phone outside a pairing window',
-  bt_check_failed: 'Robot refused: it could not check this phone\'s pairing'
+  bt_check_failed: 'Robot refused: it could not check this phone\'s pairing',
+  bt_old_agent: 'Robot refused: its old pairing helper is still installed (install_bt_pairing.sh)'
 };
 function btRefusal(code) {
   var known = Object.prototype.hasOwnProperty.call(BT_REFUSALS, code);
@@ -2478,6 +2518,12 @@ function btPairView(st, ageS) {
     v.btn = 'CLOSE PAIRING'; v.btnCls = 'stop'; v.disabled = false;
     return v;
   }
+  if (st.old_agent) {
+    v.badge = 'OLD AGENT'; v.cls = 'bad';
+    v.line = 'The robot\'s old pairing helper is still installed, so it refuses every Bluetooth ' +
+             'serial link. Run bin/install_bt_pairing.sh on the robot.';
+    return v;
+  }
   if (st.open_outside_window) {
     v.badge = 'OPEN!'; v.cls = 'bad';
     v.line = 'The robot\'s Bluetooth was found open to every phone outside a pairing window; ' +
@@ -2501,6 +2547,7 @@ function btPairReply(r) {
            relay_unreachable: 'Refused: the Bluetooth helper (wall-e-spp) does not answer',
            bluez: 'Refused: Bluetooth on the robot did not answer',
            unknown_addr: 'That phone is not paired',
+           old_agent: 'Refused: the old pairing helper is still installed',
            unauthorized: 'Refused: drive key'})[e] || ('Refused' + (e ? ': ' + e : ''));
 }
 /* Drive key (2026-12-19). store: get() / set(v) / del(); ask(msg) returns the
