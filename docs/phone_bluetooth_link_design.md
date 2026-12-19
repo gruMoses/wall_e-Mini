@@ -393,3 +393,10 @@ The page fix (`3751661`: refusal reason on the cards, BLE retry every 30 s after
 - Do not run another BLE (peripheral) test on the built-in chip without `btmon` recording and Kevin present. Options to decide with him: serial only on the built-in chip; or a second Bluetooth adapter for the phone link, so the BMS link has the built-in chip alone.
 - One phone bonded for classic serial and connecting to an "encryption required" GATT service is the likely trigger for the dropped bond (cross-transport keys with a Just Works agent). Not proven: no `btmon` trace exists.
 - After pairing, Android connects media audio to the robot. Either the audio plugins in bluetoothd go off, or "Media audio" is unticked on the phone, so no idle classic link stays up.
+
+### After the reboot (2026-12-19 08:16, Kevin's go)
+
+- Back in 51 s. The controller loaded its firmware and answers again (PSCAN ISCAN), the BMS link was up 21 s after the boot (47.30 V, SOC 74 %), camera and services normal, 0 Traceback.
+- `wall-e-ble` was disabled before the reboot and is not running. Enable it only for a watched test (`sudo systemctl enable --now wall-e-ble`).
+- The Kyocera's pairing was removed on the robot (`bluetoothctl remove`), so no idle classic link comes back by itself. The phone may still list "walle"; pair again for the next test.
+- Still not seen on a phone: the refusal texts of `3751661`.
