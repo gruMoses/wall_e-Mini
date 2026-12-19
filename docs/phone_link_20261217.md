@@ -47,3 +47,22 @@ Kevin parked the Wi-Fi work the same evening. None of the advice is applied.
 ## Why it matters
 
 The remote does not disarm on radio loss (`docs/rc_arduino_gps_wiring.md` section 9, finding 2). Until phone-only control works, the phone Drive page is the second stop in FOLLOW_ME, routes and gate pass, and on Wi-Fi it dropped heartbeats outdoors.
+
+## Wi-Fi freezes on 2.4 GHz (measured 2026-12-19, 00:20 to 02:17, robot parked in the garage)
+
+The robot's link on "wwr outdoor" (2437 MHz, channel 6, South Garage, -61 dBm) freezes for 0.5 to 2.9 s, 6 to 13 times per 10 minutes. The freezes start on a 33 s beat (gaps of 33, 64, 99, 233 s). During a freeze the radio sends nothing and reports almost no failed frames; then it sends the queue in one burst and nothing is lost. The 500 ms phone deadman trips on each one.
+
+| Run (ping to the gateway, 20 a second) | Band | Robot Bluetooth | Freezes per 10 min | Longest | Loss |
+|---|---|---|---|---|---|
+| 00:20-00:56 | 2.4 GHz | busy (phone links stuck) | 13.3 | 3.2 s | 1.25 % |
+| 01:03-01:13 | 2.4 GHz | phone's Bluetooth off | 6.0 | 2.9 s | 1.17 % |
+| 01:15-01:25 | 5 GHz (`preconfigured`, 5765 MHz, -59 dBm) | same | 0 | slowest reply 43 ms | 0 % |
+| 01:27-01:32 | 5 GHz | phone's Bluetooth on | 0 | slowest reply 57 ms | 0 % |
+| 02:01-02:11 | 2.4 GHz | controller dead (no Bluetooth at all) | 6.9 | 2.75 s | 0.02 % |
+
+- Ruled out: Wi-Fi scans (none during any freeze; `iw event`, wpa_supplicant and D-Bus all silent, and all three saw manual scans), power save (off), the Wi-Fi watchdog (15 s period, no match), the BMS polling, and Bluetooth as a whole (the last row).
+- From a wired Mac at 02:12-02:17: the robot froze twice (2.3 s and 0.5 s, 100 s apart); the Kasa charger plug (2.4 GHz, access point not known) and the gateway did not at those moments.
+- So it is the 2.4 GHz path of this robot at this access point: either that radio (something it does every 33 s, for the cell or for this client) or the robot's Wi-Fi chip on 2.4 GHz (the OAK's USB 3 noise sits in that band, next to the Pi's antenna). Not separated yet. Asked the network session about the 33 s beat (02:20).
+- A second, separate cause outdoors: wpa_supplicant's `bgscan` is `simple:30:-70:86400`. Above -70 dBm one scan a day; below it a 4 s scan every 30 s. A manual scan opened a 0.4 to 0.7 s gap each time, and each scan is a chance to hop access points. This fits the drive of 2026-12-17.
+- Fixes to choose from, none applied: the robot on 5 GHz (clean here; shorter range outdoors); the background scan off or the BSSID locked for a drive (no roaming); a USB Wi-Fi adapter with its own antenna (also helps the weak uplink).
+- Raw data: `/tmp/wifistall/`, `/tmp/wifistall2/` on the robot (lost at a reboot).

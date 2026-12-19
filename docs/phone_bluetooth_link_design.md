@@ -365,3 +365,31 @@ Found, not fixed:
 Still open (all of 6.9 steps 1-10 with an authenticated link): timing per link, E-STOP over Bluetooth alone, reload, range, the BMS with a link carrying frames. They wait for Kevin's decision on the drive token.
 
 Undo: `sudo systemctl disable --now wall-e-ble`; `WALL_E_SPP_RELAY_ENABLED=0` on the `wall-e-spp` unit and a restart of it; a revert of `de70e16` for the page. On the Kyocera: Bluetooth settings, walle, Forget.
+
+## 8. Night of 2026-12-18/19: tests without the key, and the Bluetooth chip hang
+
+Robot parked and disarmed, key still off, test phone the Kyocera E6921. Times are the robot's clock.
+
+Wi-Fi with the new page, clean 15 minutes (23:42-23:57, phone on 5 GHz at -36 dBm, robot on 2.4 GHz at -61 dBm): 8,955 frames, 262 too old (2.9 %), 10 gaps over 500 ms, longest 2.8 s, in clusters of 11-30 frames. The cause is the robot's 2.4 GHz link, not the page: `docs/phone_link_20261217.md`, "Wi-Fi freezes on 2.4 GHz".
+
+Phone asleep 2 minutes, then awake, no reload: the page sent at full rate for 30 s, then about one frame a second, then nothing; the link was back 5 s after the wake. The robot did not close the link while the screen was off. The link-down line then said "max gap 504430 ms" (the 10 s summaries show 33.9 s): a statistics bug, not fixed.
+
+The E-STOP latch is in memory only: the wall-e restart at 01:35:09 cleared the latch set at 23:31:59.
+
+The page fix (`3751661`: refusal reason on the cards, BLE retry every 30 s after a key refusal, forgotten after 75 s without a fresh one; Grok review 520e3dbd, one finding, fixed) is deployed since 01:35:09. Not seen on a phone: the chip hang below came first.
+
+### The hang
+
+- 23:26: ten BLE connect-and-refuse cycles, all clean ("linked" / "session closed" ten times each).
+- 23:59:15: the next BLE round. Android's own history: the phone dropped its bond with "walle" at 23:59:59 and failed to pair again at 00:07. From then on `wall-e-ble` logged no "linked" at all. bluetoothd: "Device is already marked as connected" at every attempt; kernel 00:03:52: "hci0: Opcode 0x200a failed: -16".
+- The robot kept two links to the phone: a classic one (authenticated, encrypted, up since the pairing at 23:25; BlueZ also showed a media `player0` for it, so Android had connected an audio profile to the robot) and an LE one stuck in state 7. Both stayed with the phone's Bluetooth switched off for minutes.
+- The BMS link stayed connected through all of this, until the wall-e restart at 01:35:09. After it the BMS was never found again ("Device ... was not found").
+- 01:53:52 `bluetoothctl disconnect` cleared both links. An LE scan then found 0 devices in 12 s. 01:58 `btmgmt power off` / `power on`: since then every HCI command times out ("command 0x2008 tx timeout", -110), page scan and inquiry scan are off. The controller no longer answers.
+- A mgmt power cycle does not reset this chip (no BT_REG_ON toggle, no firmware reload). The real resets are a reboot, or an unbind / bind of the serdev driver. Neither was done unattended (Grok 2e8e0e40: leave it; a stuck close on a dead controller could take ssh with it). The dark BMS is covered by the charger design (wake pulses, no rescue above 46.8 V).
+
+### What it means for the design
+
+- The built-in chip was doing four jobs: Wi-Fi, the BMS link as central, classic serial, and BLE as peripheral. `lestates` says it does not support central and peripheral together. It did for 40 minutes, then the controller hung and took the BMS link with it at the next restart. Section 7's "gate 0 passes" holds only for that first connection.
+- Do not run another BLE (peripheral) test on the built-in chip without `btmon` recording and Kevin present. Options to decide with him: serial only on the built-in chip; or a second Bluetooth adapter for the phone link, so the BMS link has the built-in chip alone.
+- One phone bonded for classic serial and connecting to an "encryption required" GATT service is the likely trigger for the dropped bond (cross-transport keys with a Just Works agent). Not proven: no `btmon` trace exists.
+- After pairing, Android connects media audio to the robot. Either the audio plugins in bluetoothd go off, or "Media audio" is unticked on the phone, so no idle classic link stays up.
