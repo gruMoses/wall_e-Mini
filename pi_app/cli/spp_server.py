@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import signal
+import socket
 import sys
 import json
 import time
@@ -419,7 +420,7 @@ def run_server() -> int:
             kick(old, "evicted for a new connection (unauthenticated)")
         if not admitted:
             print(f"Busy (all slots authenticated): refusing {client_info}", flush=True)
-            _hard_close(client_sock)
+            refuse_with_line(client_sock, "busy")
             continue
         links.add(key, client_sock, client_info)
         threading.Thread(target=serve, args=(key, client_sock, client_info),
@@ -514,19 +515,84 @@ class OpenLinks:
 
 def refuse_unless_bonded(window, client_sock, client_info) -> bool:
     """True: the peer passed ``gate_connection`` and may be served. False:
-    it got one refusal line and the connection is closed; not one byte of
-    it was read or relayed."""
+    it gets one refusal line and the connection is closed
+    (``refuse_with_line``); nothing it sent is relayed or parsed."""
     ok, why = gate_connection(window, client_sock, client_info)
     if ok:
         return True
     print(f"Refusing {client_info}: {why} (nothing relayed)", flush=True)
+    refuse_with_line(client_sock, why)
+    return False
+
+
+# Refusal close (robot test 2026-12-19): closing a socket with unread input
+# can reset the connection and throw away the refusal line just sent (seen
+# on Linux with a Unix socketpair: ECONNRESET instead of the line). So: send
+# the line, shut down the write side, read and DISCARD the peer's input for
+# at most REFUSE_DRAIN_S (never parsed, never relayed), then close. On a
+# background thread, so the accept loop never waits; at most
+# REFUSE_MAX_DRAINS at once, beyond that a plain close.
+REFUSE_DRAIN_S = 0.3
+REFUSE_MAX_DRAINS = 8
+_drains = {"n": 0}
+_drains_lock = None
+
+
+def refuse_with_line(sk, code: str, *, drain_s: float = REFUSE_DRAIN_S,
+                     background: bool = True) -> None:
+    import threading
+    global _drains_lock
+    if _drains_lock is None:
+        _drains_lock = threading.Lock()
     try:
-        client_sock.settimeout(1.0)
-        client_sock.send(refusal_line(why))
+        sk.settimeout(1.0)
+        sk.sendall(refusal_line(code))
     except Exception:
         pass
-    _hard_close(client_sock)
-    return False
+    try:
+        sk.shutdown(1)   # SHUT_WR: the peer reads the line, then EOF
+    except Exception:
+        pass             # tolerated: still drain and close
+
+    def drain():
+        try:
+            end = time.monotonic() + drain_s
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    break
+                try:
+                    sk.settimeout(min(left, 0.1))
+                    if not sk.recv(4096):
+                        break    # peer closed
+                except socket.timeout:
+                    continue
+                except Exception as e:
+                    # PyBluez raises BluetoothError("timed out") on a timeout.
+                    if "timed out" in str(e):
+                        continue
+                    break
+        finally:
+            try:
+                sk.close()
+            except Exception:
+                pass
+            with _drains_lock:
+                _drains["n"] -= 1
+
+    with _drains_lock:
+        if _drains["n"] >= REFUSE_MAX_DRAINS:
+            full = True
+        else:
+            full = False
+            _drains["n"] += 1
+    if full:
+        _hard_close(sk)
+        return
+    if background:
+        threading.Thread(target=drain, name="SppRefuse", daemon=True).start()
+    else:
+        drain()
 
 
 def _hard_close(sk) -> None:

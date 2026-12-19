@@ -497,7 +497,7 @@ def test_listener_end_to_end_over_a_unix_socket():
     s, hub, motor, clock = make()
     hub.close_link(PID, "bt-1")
     addr = "\0wall_e_phone_link_test_%d" % os.getpid()
-    lst = pl.BtLinkListener(hub, TOKEN, lambda pid: {"armed": s.armed}, addr=addr,
+    lst = pl.BtLinkListener(hub, TOKEN, lambda pid, link=None: {"armed": s.armed}, addr=addr,
                             bond_uids=(0, os.getuid()))
     assert lst.start()
     try:
@@ -876,7 +876,7 @@ def test_review_listener_caps_connections_and_closes_an_idle_link(monkeypatch):
     s = TeleopSession(command_sink=Motor(), require_rc_arm=False)
     hub = PhoneLinkHub(s)
     addr = "\0wall_e_phone_link_cap_%d" % os.getpid()
-    lst = pl.BtLinkListener(hub, TOKEN, lambda pid: {"armed": s.armed}, addr=addr,
+    lst = pl.BtLinkListener(hub, TOKEN, lambda pid, link=None: {"armed": s.armed}, addr=addr,
                             bond_uids=(0, os.getuid()))
     assert lst.start()
     socks = []

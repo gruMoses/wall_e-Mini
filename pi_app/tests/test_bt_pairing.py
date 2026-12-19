@@ -1028,3 +1028,64 @@ def test_page_words_for_the_old_agent():
     assert "old pairing helper" in r[0]["text"] and r[0]["hold"] is False
     assert r[1]["badge"] == "OLD AGENT" and r[1]["disabled"]
     assert r[2] == "Refused: the old pairing helper is still installed"
+
+
+# -- refusal close: the line arrives even with unread input (robot run 2026-12-19) --
+
+def test_refusal_line_arrives_although_the_peer_already_sent_lines():
+    phone, robot_side = socket.socketpair()
+    try:
+        phone.sendall(b'{"type":"link","v":1}\n{"type":"arm"}\n' * 50)
+        spp.refuse_with_line(robot_side, "busy")
+        phone.settimeout(2.0)
+        got = b""
+        while True:
+            chunk = phone.recv(4096)
+            if not chunk:
+                break
+            got += chunk
+        assert [json.loads(x) for x in got.splitlines()] == [{"type": "error", "error": "busy"}]
+    finally:
+        phone.close()
+
+
+def test_refusal_drain_is_bounded_and_tolerates_a_failing_shutdown():
+    import time as _t
+
+    class S:
+        def __init__(self):
+            self.sent, self.closed, self.reads = b"", False, 0
+
+        def settimeout(self, t):
+            pass
+
+        def sendall(self, b):
+            self.sent += b
+
+        def shutdown(self, how):
+            raise OSError("not supported")
+
+        def recv(self, n):
+            self.reads += 1
+            _t.sleep(0.01)
+            return b"x" * 10          # a peer that never stops sending
+
+        def close(self):
+            self.closed = True
+
+    sk = S()
+    t0 = _t.monotonic()
+    spp.refuse_with_line(sk, "bt_old_agent", drain_s=0.2, background=False)
+    assert _t.monotonic() - t0 < 0.5
+    assert sk.closed and json.loads(sk.sent) == {"type": "error", "error": "bt_old_agent"}
+
+
+def test_refusal_does_not_block_the_caller():
+    import time as _t
+    phone, robot_side = socket.socketpair()
+    try:
+        t0 = _t.monotonic()
+        spp.refuse_with_line(robot_side, "not_paired")   # peer silent: drain runs out
+        assert _t.monotonic() - t0 < 0.1
+    finally:
+        phone.close()
