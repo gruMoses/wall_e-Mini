@@ -4115,6 +4115,10 @@ class OakWebViewer:
                         (lambda c: self._recorder.set_stream_client_connected("rgb", c))
                         if self._recorder is not None else None
                     ),
+                    # Bluetooth second link (2026-12-17): listens for the
+                    # relay from wall-e-spp; inert until a phone passes the
+                    # token handshake (docs/phone_bluetooth_link_design.md).
+                    phone_bt_link=True,
                 )
                 self._teleop_session.start_watchdog()
                 logger.info("Fail-safe teleop registered at /drive (deadman watchdog running)")

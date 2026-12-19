@@ -67,6 +67,18 @@ systemd service.
   since 2026-07-17 (commit `a2628f0`). To enable them, set
   `WALL_E_SPP_CONTROL_ENABLED=1` on the service unit. Do this only for
   supervised bench testing. Refer to `docs/spp_writer_audit.md`.
+- The same server relays the Drive page's Bluetooth link (a connection whose
+  first line is JSON) to the wall-e process, which runs the token handshake.
+  On by default; `WALL_E_SPP_RELAY_ENABLED=0` turns it off. Auto-deploy does
+  not restart this service: a code change needs a manual restart. Refer to
+  `docs/phone_bluetooth_link_design.md`.
+- `wall-e-ble` (root, `bin/wall-e-ble.service`, `pi_app/cli/ble_server.py`,
+  2026-12-17, not installed yet): the Drive page's BLE link, a GATT server
+  that relays to the same wall-e listener with `"link": "ble"`. Installed
+  and restarted by hand only. Refer to
+  `docs/phone_bluetooth_link_design.md` section 6.
+- Both writers replace the command file atomically (temporary file, then
+  rename), so the main loop never reads a half-written file.
 
 ## Power Status File
 

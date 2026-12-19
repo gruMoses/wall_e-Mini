@@ -139,3 +139,61 @@ def test_writers_store_the_boot_id(tmp_path, monkeypatch):
     assert data["boot_id"] == "boot-B"
     # The reader, in the same boot, accepts it.
     assert fresh_override_bytes(data, data["last_update_mono_s"] + 0.1)[0] == (150, 160)
+
+
+# -- atomic command file (2026-12-17) ----------------------------------------
+# The writers rewrote the file in place; the main loop could read it empty for
+# one tick (the source flipped BT -> RC and the motor command dipped 7-8 bytes,
+# 2026-12-17 16:43:21). Now every writer replaces the file in one step.
+
+def test_atomic_write_json_replaces_and_leaves_no_temp_file(tmp_path):
+    import json as _json
+    from pi_app.app.phone_override import atomic_write_json
+    p = tmp_path / "cmd.json"
+    atomic_write_json(str(p), {"left_byte": 1})
+    atomic_write_json(str(p), {"left_byte": 2})
+    assert _json.loads(p.read_text()) == {"left_byte": 2}
+    assert [x.name for x in tmp_path.iterdir()] == ["cmd.json"]
+
+
+def test_reader_never_sees_a_partial_file_while_both_writers_write(tmp_path, monkeypatch):
+    """Hammer: the teleop sink and the SPP writer against a reader shaped like main.py."""
+    import json as _json
+    import threading
+    import pi_app.cli.spp_server as spp
+    from pi_app.web.teleop import FileCommandSink
+
+    p = tmp_path / "wall_e_bt_latest.json"
+    sink = FileCommandSink(str(p))
+    sink(126, 126)
+    monkeypatch.setenv(spp.SPP_CONTROL_ENV_VAR, "1")
+    stop = threading.Event()
+    failures = []
+
+    def teleop_writer():
+        while not stop.is_set():
+            sink(140, 140)
+
+    def spp_writer():
+        while not stop.is_set():
+            spp.write_control_override(130, 130, path=str(p))
+
+    def reader():
+        for _ in range(3000):
+            try:
+                with p.open("r", encoding="utf-8") as fh:
+                    d = _json.load(fh)
+                assert d["left_byte"] in (126, 130, 140)
+            except Exception as e:  # empty or half-written file
+                failures.append(repr(e))
+
+    ts = [threading.Thread(target=teleop_writer), threading.Thread(target=spp_writer)]
+    for t in ts:
+        t.start()
+    try:
+        reader()
+    finally:
+        stop.set()
+        for t in ts:
+            t.join()
+    assert failures == []

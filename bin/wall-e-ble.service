@@ -1,0 +1,25 @@
+# WALL-E BLE phone link (docs/phone_bluetooth_link_design.md section 6).
+# Install by hand (auto-deploy never installs or restarts it):
+#   sudo cp bin/wall-e-ble.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now wall-e-ble
+# Off: sudo systemctl disable --now wall-e-ble
+[Unit]
+Description=WALL-E BLE phone link (GATT server, relay to the drive session)
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/pi/wall_e-Mini/pi_app/cli/ble_server.py
+WorkingDirectory=/home/pi/wall_e-Mini
+Environment=PYTHONUNBUFFERED=1
+# Encryption is on by default; WALL_E_BLE_REQUIRE_ENCRYPTION=0 turns it off (bench only).
+# Environment=WALL_E_BLE_REQUIRE_ENCRYPTION=0
+Restart=always
+RestartSec=15
+User=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

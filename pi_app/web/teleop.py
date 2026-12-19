@@ -143,6 +143,8 @@ class TeleopSession:
         # ---- session state ----
         self.armed: bool = False
         self.estop_latched: bool = False
+        self._estop_latched_at: float = 0.0   # journal only
+        self._estop_sources: set = set()      # links that delivered this press
         # Armed-paused after a short heartbeat gap: motors stay neutral until
         # a fresh heartbeat AND an explicit (0, 0) stick. Not a full disarm.
         self.link_hold: bool = False
@@ -242,15 +244,36 @@ class TeleopSession:
 
     # -- e-stop (latched) ---------------------------------------------------
 
-    def estop(self, *, client_id: Optional[str] = None) -> None:
+    def estop(self, *, client_id: Optional[str] = None,
+              source: Optional[str] = None) -> None:
         """Server-side latched e-stop: neutral + disarm + latch.
 
         Accepted from ANY client (never lock out a stop). Independent of the RC
         ch5 e-stop. The latch survives reconnects and is cleared only by
         ``clear_estop`` (subject to the physical re-arm gate when RC is present)
         followed by a fresh ``arm``.
+
+        ``source`` names the link that carried the press (``wifi``, ``bt``,
+        ``rest``) for the journal only; it never changes what the press does.
+        Journal (2026-12-17): one WARNING line when the press latches, and one
+        line the first time each other link delivers the same press while it
+        stands (the phone repeats the press on every link until it sees the
+        latch), so a field log shows which link carried the stop first.
         """
         with self._lock:
+            now = self._now()
+            src = source or "unknown"
+            if not self.estop_latched:
+                self._estop_latched_at = now
+                self._estop_sources = {src}
+                logger.warning("teleop E-STOP pressed: latched (link %s, client %s)",
+                               src, client_id or "-")
+            elif src not in self._estop_sources:
+                self._estop_sources.add(src)
+                logger.warning("teleop E-STOP press also arrived via %s, %.0f ms "
+                               "after the latch (client %s)", src,
+                               (now - self._estop_latched_at) * 1000.0,
+                               client_id or "-")
             self.estop_latched = True
             # Reset the physical re-arm tracking: a clear now requires a fresh
             # RC ch3 cycle (False then True) observed AFTER this e-stop.
@@ -258,7 +281,7 @@ class TeleopSession:
             self._rc_rearm_since_estop = False
             self._full_disarm("estop")
 
-    def clear_estop(self) -> Tuple[bool, str]:
+    def clear_estop(self, *, source: Optional[str] = None) -> Tuple[bool, str]:
         """Dismiss the latched e-stop. Does NOT re-arm — arm() must be called.
 
         Physical re-arm gate (DEFECT-4): when RC state has ever been observed,
@@ -273,7 +296,11 @@ class TeleopSession:
                 return True, "not_latched"
             if self._rc_ever_seen and not self._rc_rearm_since_estop:
                 # RC is the authority; require the physical ch3 re-arm cycle.
+                logger.warning("teleop E-STOP clear refused: cycle RC ch3 first "
+                               "(link %s)", source or "unknown")
                 return False, "cycle_rc_ch3"
+            logger.warning("teleop E-STOP cleared (link %s); ARM is needed to drive",
+                           source or "unknown")
             self.estop_latched = False
             if self.tripped_reason == "estop":
                 self.tripped_reason = None
@@ -310,7 +337,7 @@ class TeleopSession:
 
     def drive(self, *, left_f: float, right_f: float, seq: Optional[int] = None,
               client_ts: Optional[float] = None, client_id: Optional[str] = None,
-              now: Optional[float] = None) -> str:
+              now: Optional[float] = None, stale: bool = False) -> str:
         """Apply a drive intent (also serves as a heartbeat when accepted).
 
         Stale-command guard: a command whose ``seq`` is not strictly greater than
@@ -325,6 +352,12 @@ class TeleopSession:
 
         Driver lock (DEFECT-1): a ``drive`` from a client that is not the current
         driver is refused with ``"not_driver"``.
+
+        ``stale=True`` (2026-12-17, two-link phone stream): the phone sent this
+        frame longer ago than ``phone_link.STALE_FRAME_S``. Only a neutral stick
+        is accepted that way. It sets the intent to neutral, but it does NOT
+        refresh the deadman and does NOT end a link hold: an old frame is no
+        proof that the link is alive now. Anything else stale is refused.
 
         Returns a short status string describing what happened.
         """
@@ -359,10 +392,18 @@ class TeleopSession:
             # forward command cannot replay after resume and lurch.
             lf = max(-1.0, min(1.0, float(left_f)))
             rf = max(-1.0, min(1.0, float(right_f)))
+            if stale and not self._stick_is_neutral(lf, rf):
+                return "dropped_too_old"
             if seq is not None:
                 self._last_seq = seq
             if client_ts is not None:
                 self._max_client_ts = max(self._max_client_ts, client_ts)
+            if stale:
+                # An old neutral: stop, never prove the link alive.
+                if self.link_hold:
+                    return "ignored_link_hold"
+                self._intent = (0.0, 0.0)
+                return "accepted_stale_neutral"
             self._last_hb = now
 
             if self.link_hold:
@@ -742,8 +783,10 @@ class FileCommandSink:
         self._path = Path(path)
 
     def __call__(self, left_byte: int, right_byte: int) -> None:
-        self._path.write_text(
-            json.dumps({
+        # Atomic replace, never a rewrite in place: the main loop must never
+        # read a half-written file (phone_override.atomic_write_json).
+        _phone_override.atomic_write_json(
+            str(self._path), {
                 "left_byte": int(left_byte),
                 "right_byte": int(right_byte),
                 # main.py judges freshness on the monotonic stamp and the
@@ -753,8 +796,7 @@ class FileCommandSink:
                 "last_update_mono_s": time.monotonic(),
                 "boot_id": _phone_override.BOOT_ID,
                 "last_update_epoch_s": time.time(),
-            }),
-            encoding="utf-8",
+            },
         )
 
 
@@ -930,7 +972,8 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
                     battery_provider: Optional[Callable[[], Optional[float]]] = None,
                     token_path: str = DEFAULT_TOKEN_PATH,
                     frame_source: Optional[Callable[[], Optional[bytes]]] = None,
-                    frame_client_hook: Optional[Callable[[bool], None]] = None) -> None:
+                    frame_client_hook: Optional[Callable[[bool], None]] = None,
+                    phone_bt_link: bool = False):
     """Register the /drive page, the drive WebSocket, and REST fallbacks on ``app``.
 
     Additive only: it adds new routes and does not modify any existing route.
@@ -949,14 +992,23 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
 
     The WS / REST handlers ONLY mutate session state — the watchdog thread is
     what reaches the motor, so a dying handler cannot keep the robot driving.
+
+    Two links (2026-12-17, ``pi_app/web/phone_link.py``): a page that tags its
+    messages with a phone id and one sequence counter goes through a
+    ``PhoneLinkHub``, which merges the WebSocket and the Bluetooth link into
+    the same session (newest sequence number wins, late copies dropped).
+    ``phone_bt_link=True`` also starts the listener for the Bluetooth relay
+    from ``wall-e-spp``. Returns the hub.
     """
     from flask import Blueprint, Response, request
+    from pi_app.web import phone_link as _pl
 
     # Resolve the effective token. A falsy ``token`` (None or "" from the
     # legacy oak_viewer call) defers to env/file resolution; a non-empty string
     # is an explicit override.
     token = resolve_teleop_token(token, token_path=token_path)
     install_token_redaction()
+    hub = _pl.PhoneLinkHub(session)
 
     bp = Blueprint("teleop", __name__)
 
@@ -985,12 +1037,29 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         except Exception:
             return None
 
-    def _status_payload(client_id=None):
+    def _status_payload(client_id=None, pid=None, stamp=True):
         st = session.status(client_id=client_id)
         st["battery_v"] = _battery_v()
         st["server_t"] = time.time()
         st["camera_available"] = frame_source is not None
+        if pid is not None:
+            try:
+                st["links"] = hub.link_status(pid)
+            except Exception:
+                logger.exception("phone link status failed")
+            # Status counter for the round-trip age bound (phone_link.py):
+            # stamped last, right before the caller sends it. Not for BLE:
+            # its relay stamps a counter of its own when the phone reads.
+            if stamp:
+                st["sc"] = hub.stamp_status(pid)
         return st
+
+    if phone_bt_link:
+        listener = _pl.BtLinkListener(
+            hub, token,
+            lambda pid, link=_pl.LINK_BT: _status_payload(
+                _pl.phone_client_id(pid), pid, stamp=(link != _pl.LINK_BLE)))
+        listener.start()
 
     # -- page ---------------------------------------------------------------
 
@@ -1026,7 +1095,7 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
             return _json({"error": "unauthorized"}, 401)
         cid = _client_id()
         # e-stop is accepted from ANY authenticated client — never lock out a stop.
-        session.estop(client_id=cid)
+        session.estop(client_id=cid, source="rest")
         return _json({"ok": True, "status": _status_payload(cid)})
 
     @bp.route("/api/teleop/session/clear_estop", methods=["POST"])
@@ -1034,7 +1103,7 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         if not _auth_ok():
             return _json({"error": "unauthorized"}, 401)
         cid = _client_id()
-        ok, reason = session.clear_estop()
+        ok, reason = session.clear_estop(source="rest")
         return _json({"ok": ok, "reason": reason, "status": _status_payload(cid)})
 
     @bp.route("/api/teleop/session/speed", methods=["POST"])
@@ -1138,7 +1207,7 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         from flask_sock import Sock
     except Exception:
         logger.warning("flask-sock not installed — /drive WS disabled, REST fallback only")
-        return
+        return hub
 
     sock = Sock(app)
 
@@ -1160,6 +1229,10 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         # Server-issued per-connection client id for the single-driver lock
         # (DEFECT-1). Each WS connection is a distinct driver candidate.
         client_id = "ws-" + _secrets.token_hex(8)
+        conn_id = client_id
+        # Phone id of a two-link page (phone_link.py). None for a page that
+        # does not tag its messages: the old per-connection path below.
+        ph = {"pid": None}
         try:
             ws.send(json.dumps({"type": "hello", "client_id": client_id}))
         except Exception:
@@ -1170,8 +1243,10 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
         def _pump_status():
             # Push status ~5 Hz so the phone always has a fresh deadman/arm/latency view.
             while not stop.is_set():
+                pid = ph["pid"]
+                cid = _pl.phone_client_id(pid) if pid else client_id
                 try:
-                    ws.send(json.dumps({"type": "status", **_status_payload(client_id)}))
+                    ws.send(json.dumps({"type": "status", **_status_payload(cid, pid)}))
                 except Exception:
                     break
                 time.sleep(0.2)
@@ -1187,20 +1262,42 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
                     msg = json.loads(raw)
                 except Exception:
                     continue
-                _dispatch_ws(session, msg, client_id)
+                if not isinstance(msg, dict):
+                    continue
+                pid = msg.get("pid")
+                if pid is None and ph["pid"] is None:
+                    _dispatch_ws(session, msg, client_id)
+                    continue
+                if ph["pid"] is None:
+                    if not _pl.valid_pid(pid):
+                        continue
+                    ph["pid"] = pid
+                    hub.open_link(pid, _pl.LINK_WIFI, conn_id)
+                if pid != ph["pid"] and msg.get("type") != "estop":
+                    continue   # one connection carries one phone; a stop is never refused
+                hub.handle(ph["pid"], _pl.LINK_WIFI, msg)
         finally:
             stop.set()
-            # Release the single-driver lock so the session does not stay armed
-            # without an owner once this connection goes away (DEFECT-1). This
-            # disarms via release_driver(); it does NOT replace the deadman — the
-            # watchdog still neutrals within 500 ms if heartbeats merely stop
-            # while a connection somehow lingers, and fully disarms a link that
-            # stays dead. We do not rely on this path to stop the robot; it only
-            # clears ownership. A closed socket is a full disarm, not a link hold.
-            try:
-                session.release_driver(client_id)
-            except Exception:
-                logger.exception("release_driver on WS close failed")
+            if ph["pid"] is not None:
+                # The hub drops the driver only when this phone's LAST link
+                # closes (a closed WebSocket with Bluetooth still up is not a
+                # disarm; the deadman on the merged stream still is).
+                try:
+                    hub.close_link(ph["pid"], conn_id)
+                except Exception:
+                    logger.exception("phone link close on WS close failed")
+            else:
+                # Release the single-driver lock so the session does not stay armed
+                # without an owner once this connection goes away (DEFECT-1). This
+                # disarms via release_driver(); it does NOT replace the deadman — the
+                # watchdog still neutrals within 500 ms if heartbeats merely stop
+                # while a connection somehow lingers, and fully disarms a link that
+                # stays dead. We do not rely on this path to stop the robot; it only
+                # clears ownership. A closed socket is a full disarm, not a link hold.
+                try:
+                    session.release_driver(client_id)
+                except Exception:
+                    logger.exception("release_driver on WS close failed")
 
     # -- Camera WebSocket (only when a frame_source is provided) -------------
     # Completely separate socket from /ws/drive so camera latency never
@@ -1267,6 +1364,8 @@ def register_teleop(app, session: "TeleopSession", *, token: Optional[str] = Non
                     except Exception:
                         logger.exception("frame_client_hook(False) raised in /ws/camera")
 
+    return hub
+
 
 def _dispatch_ws(session: "TeleopSession", msg: dict,
                  client_id: Optional[str] = None) -> None:
@@ -1285,9 +1384,9 @@ def _dispatch_ws(session: "TeleopSession", msg: dict,
         session.disarm(client_id=client_id)
     elif mtype == "estop":
         # e-stop accepted from ANY client — never lock out a stop.
-        session.estop(client_id=client_id)
+        session.estop(client_id=client_id, source="wifi")
     elif mtype == "clear_estop":
-        session.clear_estop()
+        session.clear_estop(source="wifi")
     elif mtype == "speed":
         session.set_speed(str(msg.get("level", "")))
 
@@ -1758,6 +1857,7 @@ body.more-open .sticks,body.more-open .spd-seg{display:none;}
 .mcard h3 .mb.warn{border-color:var(--amber);color:var(--amber);}
 .mcard h3 .mb.bad{border-color:var(--red);color:var(--red);}
 .mline{font-size:12px;line-height:1.35;color:var(--text);font-weight:600;}
+.mcard h3.msec{margin-top:12px;}
 .gp-why{font-size:15px;font-weight:800;color:#f0a500;}
 .gp-why:empty{display:none;}
 .mhint{font-size:11px;line-height:1.35;color:var(--t2);font-weight:500;margin-top:6px;min-height:1em;}
@@ -1888,6 +1988,20 @@ body.more-open .sticks,body.more-open .spd-seg{display:none;}
     <div class="mhint" id="m-ch-hint">Hold keeps the pack near 50 % by rested cell voltage. Charge Full fills it once and returns to Hold after the next drive.</div>
   </div>
   <div class="mcard">
+    <h3>BLUETOOTH SERIAL <span class="mb" id="m-bt-badge">&mdash;</span></h3>
+    <div class="mline" id="m-bt-line">&hellip;</div>
+    <div class="mbtns">
+      <button type="button" class="mbtn wide go" id="m-bt-btn">CONNECT BLUETOOTH</button>
+    </div>
+    <div class="mhint" id="m-bt-hint">A second link beside Wi-Fi. Pair the phone with "walle" in Android Bluetooth settings first, then CONNECT and pick "walle". The robot takes each command from whichever link brings it first. The stop rules do not change.</div>
+    <h3 class="msec">BLUETOOTH LE <span class="mb" id="m-ble-badge">&mdash;</span></h3>
+    <div class="mline" id="m-ble-line">&hellip;</div>
+    <div class="mbtns">
+      <button type="button" class="mbtn wide go" id="m-ble-btn">CONNECT BLE</button>
+    </div>
+    <div class="mhint" id="m-ble-hint">Bluetooth Low Energy, beside serial and Wi-Fi (no pairing needed). CONNECT BLE and pick "walle". A lost packet is skipped, never queued. Same stop rules.</div>
+  </div>
+  <div class="mcard">
     <h3>GPS / RTK <span class="mb" id="m-gps-badge">&mdash;</span></h3>
     <div class="mline" id="m-gps-line">&hellip;</div>
   </div>
@@ -1978,8 +2092,271 @@ function resolveToken() {
 const TOKEN = resolveToken();
 
 /* ---- state ---- */
-let ws = null, connected = false;
+let ws = null, connected = false;   /* connected: some link (Wi-Fi or Bluetooth) is up */
+let wsOpen = false;
 let rtt = null, lastSt = {}, seq = 1;
+var scCur = null, scAt = 0;   /* newest status counter held, and when it came */
+/* BLE counters are a space of their own (fourth review): the BLE relay
+   stamps a counter on every read it serves, so BLE frames echo the BLE
+   counter and Wi-Fi / serial frames the hub's. Set by the BLE block. */
+var bleSc = null, bleScAt = 0;
+/* Two links (2026-12-17, docs/phone_bluetooth_link_design.md): every message
+   carries this page's phone id and one sequence number for all message
+   types, and goes out on every link that is up. The robot executes the
+   newest copy from whichever link delivers it first and drops the rest. */
+const PID = (function() {
+  var a = new Uint8Array(8);
+  (window.crypto || window.msCrypto).getRandomValues(a);
+  return Array.prototype.map.call(a, function(b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+})();
+var statusAt = {wifi: 0, bt: 0, ble: 0};   /* performance.now() of the last status per link */
+const PAGE_T0 = performance.now();
+
+/* PURE:begin — small pure functions; pi_app/tests/test_phone_link_js.py runs
+   them under node. No DOM, no globals. */
+
+/* The kind of a message for the Bluetooth send queue. */
+function btKind(o) {
+  if (o.type === 'drive') return (o.left === 0 && o.right === 0) ? 'neutral' : 'drive';
+  return String(o.type);
+}
+/* Queue a frame for the Bluetooth link (2026-12-17 review). A newer frame
+   replaces a queued older frame of the same kind, so a stalled link never
+   piles up old frames and the newest one is always next. A neutral also
+   replaces queued forward frames (the release must win). E-STOP, disarm
+   and neutral are never dropped: at most a newer copy replaces them.
+   The queue holds at most one frame of each kind. */
+function btQueuePush(q, it) {
+  var out = [];
+  for (var i = 0; i < q.length; i++) {
+    var k = q[i].kind;
+    if (k === it.kind) continue;
+    if (it.kind === 'neutral' && k === 'drive') continue;
+    out.push(q[i]);
+  }
+  out.push(it);
+  return out;
+}
+/* Header state. A link counts as up only while statuses arrive on it (the
+   last one under 1 s ago); "LINK DOWN" and the overlay otherwise, after a
+   2 s grace at page start. */
+function linkView(now, atWifi, atBt, t0, atBle) {
+  var w = atWifi > 0 && now - atWifi < 1000;
+  var b = atBt > 0 && now - atBt < 1000;
+  var e = atBle > 0 && now - atBle < 1000;
+  var names = [];
+  if (w) names.push('WIFI');
+  if (b) names.push('BT');
+  if (e) names.push('BLE');
+  var up = names.length > 0;
+  return {
+    name: up ? names.join('+') : 'LINK DOWN',
+    connected: up,
+    overlay: !up && now - t0 > 2000
+  };
+}
+/* BLE packets, version 2 (pi_app/io/ble_link_proto.py has the byte tables
+   and the Python twin; test_ble_link.py checks both ways). Every packet fits
+   20 bytes. The phone READS its own mailbox (no notifications: BlueZ sends
+   those to every central). Every frame carries a 6-byte HMAC keyed with the
+   session key K (token + both nonces); every status the robot answers too. */
+var BLE_KINDS = {hb: 1, drive: 2, arm: 3, disarm: 4, estop: 5, clear_estop: 6, speed: 7};
+var BLE_SPEEDS = ['slow', 'normal', 'fast'];
+var BLE_TRIPPED = ['', 'estop', 'deadman', 'link_hold', 'driver_left', 'rc_override', 'user'];
+function bleUnit(v) {
+  v = Number(v);
+  if (!isFinite(v)) v = 0;
+  return Math.round(Math.max(-1, Math.min(1, v)) * 10000);
+}
+/* The 13 bytes of a command frame before its MAC, or null. */
+function bleEncodeBody(o) {
+  var k = BLE_KINDS[o.type];
+  if (!k || typeof o.seq !== 'number' || !(o.seq >= 0) || o.seq > 0xffffffff) return null;
+  var d = new DataView(new ArrayBuffer(13));
+  var flags = 0, a = 0, r = 0;
+  if (o.rc_in_hand) flags |= 1;
+  var hasSc = typeof o.sc === 'number' && typeof o.sh === 'number';
+  if (hasSc) flags |= 2;
+  if (o.type === 'drive') { a = bleUnit(o.left); r = bleUnit(o.right); }
+  else if (o.type === 'arm') {
+    a = Math.max(0, Math.min(65535, Math.round(Number(o.hold_ms) || 0)));
+    if (a > 32767) a -= 65536;
+  } else if (o.type === 'speed') { a = BLE_SPEEDS.indexOf(o.level); }
+  d.setUint8(0, k);
+  d.setUint8(1, flags);
+  d.setUint32(2, o.seq, true);
+  d.setUint16(6, hasSc ? (o.sc & 0xffff) : 0, true);
+  d.setUint8(8, hasSc ? Math.min(255, Math.floor(Math.max(0, o.sh) / 4)) : 0);
+  d.setInt16(9, a, true);
+  d.setInt16(11, r, true);
+  return Array.prototype.slice.call(new Uint8Array(d.buffer));
+}
+function bleLinkFrame(np) { return [0x10, 2].concat(np); }
+function bleHexBytes(h) {
+  var out = [];
+  for (var i = 0; i + 1 < h.length; i += 2) out.push(parseInt(h.substr(i, 2), 16));
+  return out;
+}
+function bleHex(arr) { return arr.map(function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
+/* The handshake answer: pid (8 bytes) + HMAC (32 bytes) in parts of 18. */
+function bleAuthParts(pidHex, macHex) {
+  var blob = bleHexBytes(pidHex).concat(bleHexBytes(macHex));
+  var parts = [];
+  for (var i = 0, o = 0; o < blob.length; i++, o += 18) parts.push([0x11, i].concat(blob.slice(o, o + 18)));
+  return parts;
+}
+/* One mailbox read: {type, ..., body, mac} (MAC not checked here), or null. */
+function bleParseRead(a) {
+  var n = a.length;
+  if (!n) return {type: 'empty'};
+  var d = new DataView(new Uint8Array(a).buffer);
+  var k = a[0];
+  if (k === 0x81 && n === 17) return {type: 'hello', nonce: bleHex(a.slice(1))};
+  if (k === 0x83 && n === 2) return {type: 'error', error: ({1: 'unauthorized', 2: 'bt_needs_token', 3: 'busy'})[a[1]] || 'error'};
+  if (k === 0x82 && n === 7) return {type: 'auth_ok', body: a.slice(0, 1), mac: a.slice(1)};
+  if (k === 0x84 && n === 18) {
+    var f = a[1], rcb = a[2], tr = a[3], sp = rcb >> 4;
+    var hb = d.getUint16(4, true), bat = d.getUint16(6, true);
+    return {
+      type: 'status', compact: true, body: a.slice(0, 12), mac: a.slice(12),
+      armed: !!(f & 1), estop_latched: !!(f & 2), estop_clear_gated: !!(f & 4),
+      link_hold: !!(f & 8), has_driver: !!(f & 16), is_driver: !!(f & 32),
+      rc_state: (f & 64) ? [!!(rcb & 1), !!(rcb & 2)] : null,
+      speed_level: sp < BLE_SPEEDS.length ? BLE_SPEEDS[sp] : null,
+      tripped_reason: tr < BLE_TRIPPED.length ? (BLE_TRIPPED[tr] || null) : 'other',
+      heartbeat_age_ms: hb === 0xffff ? null : hb,
+      battery_v: bat === 0xffff ? null : bat / 100,
+      sc: (f & 128) ? d.getUint16(8, true) : null,
+      rx_seq: d.getUint16(10, true)
+    };
+  }
+  return null;
+}
+/* The page's handshake gate (round-3 review). st: {phase, answered}; phase
+   'link' (LINK written, waiting for HELLO), 'auth' (answer written),
+   'up'. It answers ONE HELLO, only in its own handshake, never after
+   auth_ok; an ERROR outside its handshake is ignored; an ERROR in it means
+   retry later. Nothing here can change the saved CONNECT choice. */
+function bleHandshake(st, m) {
+  if (!m) return {st: st, act: 'none'};
+  if (m.type === 'hello') {
+    if (st.phase === 'link' && !st.answered) return {st: {phase: 'auth', answered: true}, act: 'answer'};
+    return {st: st, act: 'none'};
+  }
+  if (m.type === 'auth_ok') {
+    if (st.phase === 'auth') return {st: st, act: 'check_auth_ok'};
+    return {st: st, act: 'none'};
+  }
+  if (m.type === 'error') {
+    if (st.phase === 'link' || st.phase === 'auth') return {st: st, act: 'retry', reason: m.error};
+    return {st: st, act: 'none'};
+  }
+  return {st: st, act: 'none'};
+}
+/* A verified status counts for the link only when it is new (another
+   counter than the last one read) and the robot has seen this link's recent
+   frames (rx_seq within 50 of the newest sequence number written on it). */
+function bleStatusFresh(m, lastSc, lastSent) {
+  if (m.sc == null || m.sc === lastSc) return false;
+  return ((lastSent - m.rx_seq) & 0xffff) < 50;
+}
+/* Reconnect delay after the n-th failure in a row: 0.5, 1, 2, 4, 5, 5 ... s. */
+function bleBackoffMs(n) { return Math.min(5000, 500 * Math.pow(2, Math.max(0, n))); }
+/* HMAC-SHA256 helpers (crypto.subtle: the browser, and node for the tests). */
+function bleHmacRaw(keyBytes, dataBytes) {
+  return crypto.subtle.importKey('raw', new Uint8Array(keyBytes), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign'])
+    .then(function (k) { return crypto.subtle.sign('HMAC', k, new Uint8Array(dataBytes)); })
+    .then(function (buf) { return Array.prototype.slice.call(new Uint8Array(buf)); });
+}
+function bleUtf8(s) { return Array.prototype.slice.call(new TextEncoder().encode(s)); }
+/* Session key K and the auth answer, from the token and both nonces. */
+function bleKeys(token, nrHex, npHex, pid) {
+  var tk = bleUtf8(token);
+  return Promise.all([
+    bleHmacRaw(tk, bleUtf8('walle-ble-v2|key|' + nrHex + '|' + npHex + '|' + pid)),
+    bleHmacRaw(tk, bleUtf8('walle-ble-v2|auth|' + nrHex + '|' + npHex + '|' + pid))
+  ]).then(function (r) { return {key: r[0], authHex: bleHex(r[1])}; });
+}
+/* 6-byte MAC: HMAC(K, prefix + body). Prefixes: F frame, S status, A auth_ok. */
+function bleMac6(key, prefix, body) {
+  return bleHmacRaw(key, [prefix.charCodeAt(0)].concat(body)).then(function (m) { return m.slice(0, 6); });
+}
+function bleSameBytes(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  var x = 0;
+  for (var i = 0; i < a.length; i++) x |= a[i] ^ b[i];
+  return x === 0;
+}
+/* Round-trip age bound (2026-12-17 second review, phone_link.py): every
+   status carries a counter sc; every frame carries the newest counter the
+   page holds and how long it has held it (sh, ms). Take a status counter
+   when it is newer (16-bit wrap), or when the one held is too old to use
+   (over SC_HOLD_MAX_MS: also covers a restarted robot). */
+var SC_HOLD_MAX_MS = 1000;
+function scTake(c, cur, at, now) {
+  if (typeof c !== 'number') return false;
+  if (cur == null || !(at > 0) || now - at > SC_HOLD_MAX_MS) return true;
+  var d = (c - cur) & 0xffff;
+  return d > 0 && d < 0x8000;
+}
+/* ARM is only worth sending with a status counter that is still usable
+   (the robot drops an arm whose hold is over 1 s, or that has none). */
+function armReady(now, at) { return at > 0 && now - at < SC_HOLD_MAX_MS - 200; }
+/* BLE GATT scheduler (fourth review). Chrome runs one GATT operation at a
+   time, so one decision per free slot: 'read' (the mailbox), 'write' (queue
+   item idx) or 'none'. Writes go E-STOP, disarm, neutral first, then the
+   queue's order. A read is due every period ms whatever the queue holds:
+   when it is due it takes the next slot, except that ONE urgent frame
+   (E-STOP, disarm, neutral) may go just before it (deferred marks that it
+   did). So the statuses, and with them the E-STOP acknowledgement, never
+   starve, and a stop is never held behind a read. The other way round, two
+   reads never follow each other while frames wait (a read that takes
+   longer than the period, at a long connection interval, would otherwise
+   leave no slot for the heartbeat). */
+var BLE_URGENT = ['estop', 'disarm', 'neutral'];
+function blePick(kinds) {
+  for (var u = 0; u < BLE_URGENT.length; u++) {
+    var i = kinds.indexOf(BLE_URGENT[u]);
+    if (i >= 0) return i;
+  }
+  return kinds.length ? 0 : -1;
+}
+function bleSchedule(s) {
+  /* s: {busy, now, lastRead, period, canRead, canWrite, kinds, deferred, lastOp,
+     hsPending} */
+  if (s.busy) return {op: 'none', idx: -1, deferred: !!s.deferred};
+  /* A handshake write (LINK, AUTH) is the only thing before authentication
+     besides reads, and it takes the next free slot. */
+  if (s.hsPending) return {op: 'hs', idx: -1, deferred: !!s.deferred};
+  var due = !!s.canRead && s.now - s.lastRead >= s.period;
+  var idx = s.canWrite ? blePick(s.kinds) : -1;
+  if (due && idx >= 0 && s.lastOp === 'read') return {op: 'write', idx: idx, deferred: true};
+  if (due) {
+    if (!s.deferred && idx >= 0 && BLE_URGENT.indexOf(s.kinds[idx]) >= 0)
+      return {op: 'write', idx: idx, deferred: true};
+    return {op: 'read', idx: -1, deferred: false};
+  }
+  if (idx >= 0) return {op: 'write', idx: idx, deferred: false};
+  return {op: 'none', idx: -1, deferred: false};
+}
+/* The one GATT slot (final review): every GATT operation, the LINK and
+   AUTH writes included, holds it. It belongs to a generation (one BLE
+   connection) and an operation id; a completion frees it only when both
+   match, so an operation of an older connection that resolves late never
+   frees the current one. A timeout or a drop frees it and moves on: the
+   ids keep growing, so the old operation matches nothing afterwards. */
+var BLE_OP_TIMEOUT_MS = 1500;   /* under the 3 s no-status watchdog */
+function bleSlotTake(slot, gen, now) {
+  if (slot.busy) return null;
+  return {busy: true, gen: gen, id: slot.id + 1, since: now};
+}
+function bleSlotDone(slot, gen, id) {
+  if (!slot.busy || slot.gen !== gen || slot.id !== id) return slot;
+  return {busy: false, gen: slot.gen, id: slot.id, since: 0};
+}
+function bleSlotExpired(slot, now) { return slot.busy && now - slot.since > BLE_OP_TIMEOUT_MS; }
+function bleSlotFree(slot) { return {busy: false, gen: slot.gen, id: slot.id, since: 0}; }
+/* PURE:end */
 let leftV = 0, rightV = 0;   // mixed arcade values, sent as tank protocol
 let stickX = 0, stickY = 0;  // raw joystick axes [-1,1]
 let clientId = null;          // server-issued single-driver id (DEFECT-1)
@@ -2019,12 +2396,44 @@ function wsUrl() {
   var u = p + '://' + location.host + '/ws/drive';
   return TOKEN ? u + '?token=' + encodeURIComponent(TOKEN) : u;
 }
+function linkUp(name) { return statusAt[name] > 0 && performance.now() - statusAt[name] < 1000; }
+var downShown = false;
+function updateConnected() {
+  var v = linkView(performance.now(), statusAt.wifi, statusAt.bt, PAGE_T0, statusAt.ble);
+  connected = v.connected;
+  if (connected && downShown) { downShown = false; hideOverlay(); }
+  if (v.overlay && !downShown) { downShown = true; showOverlay('disconnected'); }
+  renderConn();
+  renderArm();   /* "WAITING FOR ROBOT STATUS" follows the status counter's age */
+}
+setInterval(updateConnected, 250);
+function onStatus(m, link) {
+  statusAt[link] = performance.now();
+  /* BLE counters belong to the BLE relay; the BLE block keeps them. */
+  if (link !== 'ble' && scTake(m.sc, scCur, scAt, statusAt[link])) { scCur = m.sc; scAt = statusAt[link]; }
+  /* A BLE status is compact (the fields the page acts on); the rest stays
+     from the last full status. */
+  if (m.compact) m = Object.assign({}, lastSt, m);
+  if (!connected) updateConnected();
+  var wasArmed = lastSt.armed;
+  lastSt = m;
+  if (!m.armed) armPending = false;
+  if (m.estop_latched) estopAcked();
+  if (!m.armed && !m.link_hold) disarmAcked();
+  if (speedWant != null && m.speed_level === speedWant) speedAcked();
+  if (m.echo_ts != null) rtt = Math.max(0, Math.round(performance.now() - m.echo_ts));
+  if (!wasArmed && m.armed) startDriveLoop();
+  renderAll();
+  updateCamFromStatus(m);
+}
+window.__onStatus = onStatus;
+window.__updateConnected = updateConnected;
 function connect() {
   ws = new WebSocket(wsUrl());
-  ws.onopen  = function() { connected = true;  renderConn(); hideOverlay(); };
+  ws.onopen  = function() { wsOpen = true; };
   ws.onclose = function() {
-    connected = false; clientId = null; renderConn();
-    showOverlay('disconnected');
+    wsOpen = false; clientId = null; statusAt.wifi = 0;
+    updateConnected();
     setTimeout(connect, 800);
   };
   ws.onerror = function() { try { ws.close(); } catch(_) {} };
@@ -2033,23 +2442,28 @@ function connect() {
     if (m.type === 'hello') { clientId = m.client_id; return; }
     if (m.type === 'error') { showOverlay('unauthorized'); return; }
     if (m.type !== 'status') return;
-    var wasArmed = lastSt.armed;
-    lastSt = m;
-    if (!m.armed) armPending = false;
-    if (m.echo_ts != null) rtt = Math.max(0, Math.round(performance.now() - m.echo_ts));
-    if (!wasArmed && m.armed) startDriveLoop();
-    renderAll();
-    updateCamFromStatus(m);
+    onStatus(m, 'wifi');
   };
 }
+/* One message, every link: tag it once, send the same line on each. */
 function send(o) {
-  if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify(o)); } catch(_) {} }
+  o.pid = PID;
+  o.seq = seq++;
+  if (o.t == null) o.t = performance.now();
+  if (scCur != null) {   /* floor: a hold too short only makes the bound longer */
+    o.sc = scCur;
+    o.sh = Math.max(0, Math.floor(performance.now() - scAt));
+  }
+  var line = JSON.stringify(o);
+  if (ws && ws.readyState === 1) { try { ws.send(line); } catch(_) {} }
+  if (window.__btSend) window.__btSend(line, btKind(o));
+  if (window.__bleSend) window.__bleSend(o, btKind(o));
 }
 
 /* Neutral / no-input drive intent (same payload as a released stick). */
 function sendNeutral() {
   stickX = stickY = 0; leftV = rightV = 0;
-  send({type:'drive', seq: seq++, t: performance.now(), left: 0, right: 0});
+  send({type:'drive', left: 0, right: 0});
   var knob = document.getElementById('knobS');
   var pad  = document.getElementById('padS');
   if (knob) { knob.classList.remove('drag'); knob.style.left = '50%'; knob.style.top = '50%'; }
@@ -2059,12 +2473,12 @@ function sendNeutral() {
 
 /* ---- drive loops — identical timing to tranche-1 minimal UI ---- */
 /* heartbeat 10 Hz */
-setInterval(function() { send({type:'hb', t: performance.now()}); }, 100);
+setInterval(function() { send({type:'hb'}); }, 100);
 /* drive 15 Hz while armed, including link hold. The server drops a
    non-neutral stick until a fresh heartbeat and an explicit (0, 0), so
    releasing the stick is what resumes — the loop has to stay running. */
 function driveTick() {
-  if (lastSt.armed) send({type:'drive', seq: seq++, t: performance.now(), left: leftV, right: rightV});
+  if (lastSt.armed) send({type:'drive', left: leftV, right: rightV});
 }
 var driveTimer = setInterval(driveTick, 66);
 function stopDriveLoop() {
@@ -2128,7 +2542,14 @@ document.getElementById('ov-btn').addEventListener('click', hideOverlay);
 document.getElementById('spd-seg').addEventListener('click', function(e) {
   var b = e.target.closest('.seg');
   if (!b) return;
-  send({type:'speed', level: b.dataset.l});
+  /* Repeated until a status shows it: a copy can be lost on one link. */
+  speedWant = b.dataset.l;
+  send({type:'speed', level: speedWant});
+  if (speedRepeat == null) {
+    speedRepeat = setInterval(function() {
+      if (speedWant != null) send({type:'speed', level: speedWant});
+    }, 300);
+  }
   document.querySelectorAll('.seg').forEach(function(x) { x.classList.toggle('on', x === b); });
 });
 
@@ -2137,10 +2558,36 @@ var estopEl    = document.getElementById('estop');
 var dimStep    = 0;
 var dimTmr     = null;
 
+/* Disarm and speed are repeated until a status shows them (2026-12-17
+   review): a copy sent only on Bluetooth while the WebSocket reconnects
+   must not be the only one. */
+var disarmRepeat = null, speedRepeat = null, speedWant = null;
+function startDisarm() {
+  send({type:'disarm'});
+  if (disarmRepeat == null) {
+    disarmRepeat = setInterval(function() { send({type:'disarm'}); }, 100);
+  }
+}
+function disarmAcked() {
+  if (disarmRepeat != null) { clearInterval(disarmRepeat); disarmRepeat = null; }
+}
+function speedAcked() {
+  speedWant = null;
+  if (speedRepeat != null) { clearInterval(speedRepeat); speedRepeat = null; }
+}
+/* A press is repeated every 100 ms on every link until a status from either
+   link shows the latch (2026-12-17). A late repeat can only re-latch. */
+var estopRepeat = null;
+function estopAcked() {
+  if (estopRepeat != null) { clearInterval(estopRepeat); estopRepeat = null; }
+}
 estopEl.addEventListener('pointerdown', function() {
   if (lastSt.estop_latched) return;   /* latched state handled by click */
   stickX = stickY = 0; leftV = rightV = 0;
   send({type:'estop'});
+  if (estopRepeat == null) {
+    estopRepeat = setInterval(function() { send({type:'estop'}); }, 100);
+  }
   if (navigator.vibrate) navigator.vibrate(150);
 });
 
@@ -2212,6 +2659,7 @@ function cancelHold() {
 armEl.addEventListener('pointerdown', function(e) {
   e.preventDefault();
   if (lastSt.armed || lastSt.estop_latched || isHolding) return;
+  if (!armReady(performance.now(), Math.max(scAt, bleScAt))) { renderArm(); return; }
   isHolding = true;
   holdStart = performance.now();
   armEl.classList.add('arming');
@@ -2221,6 +2669,7 @@ armEl.addEventListener('pointerdown', function(e) {
   holdTmr = setTimeout(function() {
     holdTmr  = null;
     isHolding = false;
+    if (!armReady(performance.now(), Math.max(scAt, bleScAt))) { cancelHold(); return; }
     justArmed = true;
     armPending = true;
     send({type:'arm',
@@ -2240,7 +2689,7 @@ armEl.addEventListener('pointercancel', cancelHold);
 
 armEl.addEventListener('click', function() {
   if (justArmed) { justArmed = false; return; }  /* swallow click after successful hold */
-  if (lastSt.armed) send({type:'disarm'});
+  if (lastSt.armed) startDisarm();
 });
 
 function renderArm() {
@@ -2269,6 +2718,12 @@ function renderArm() {
   } else if (lastSt.estop_latched) {
     armEl.textContent = 'CLEAR E-STOP FIRST';
     armEl.disabled = true;
+  } else if (!armReady(performance.now(), Math.max(scAt, bleScAt))) {
+    /* No fresh status yet (page start, a phone that just woke): the robot
+       would drop the arm as too old. Wait for a status on any link. */
+    armEl.textContent = 'WAITING FOR ROBOT STATUS';
+    armEl.disabled = true;
+    setRing(0);
   } else {
     armEl.textContent = 'HOLD TO ARM';
     armEl.disabled = false;
@@ -2352,12 +2807,17 @@ bindStick('padS', 'knobS');
 paintGauges();
 
 /* ---- HUD render ---- */
+/* Which links carry the drive: WIFI, BT, WIFI+BT, or LINK DOWN. A link
+   counts while a status arrived on it within the last second. */
+function linkName() {
+  return linkView(performance.now(), statusAt.wifi, statusAt.bt, PAGE_T0, statusAt.ble).name;
+}
 function renderConn() {
   var d = document.getElementById('dot');
   var l = document.getElementById('lnklbl');
   d.className = 'dot ' + (connected ? 'live' : 'dead');
   l.className = 'lnk ' + (connected ? 'live' : 'dead');
-  l.textContent = connected ? 'LINK UP' : 'LINK DOWN';
+  l.textContent = linkName();
   if (gfillL) paintGauges();
 }
 
@@ -2393,7 +2853,7 @@ function renderAll() {
     } else {
       dot.className = 'dot live';
       lnk.className = 'lnk live';
-      lnk.textContent = 'LINK UP';
+      lnk.textContent = linkName();
     }
   }
 
@@ -2572,6 +3032,467 @@ function updateCamFromStatus(s) {
 
 /* ---- start ---- */
 connect();
+</script>
+<script>
+/* Bluetooth link (2026-12-17, docs/phone_bluetooth_link_design.md).
+   Web Serial over Bluetooth RFCOMM (Chrome on Android 138+) to the robot's
+   SPP server, which relays it to the drive session. The robot sends a
+   nonce; the page answers with HMAC-SHA256(drive token, nonce and phone id),
+   so the token never crosses the radio. After that every message the page
+   sends on Wi-Fi also goes out here (send() above). The robot keeps the
+   newest copy from either link; the stop rules are the same on both. */
+(function () {
+  var SPP = '00001101-0000-1000-8000-00805f9b34fb';
+  function $(id) { return document.getElementById(id); }
+  var has = ('serial' in navigator) && !!window.crypto && !!window.crypto.subtle;
+  var enc = new TextEncoder(), dec = new TextDecoder();
+  var port = null, writer = null, reader = null;
+  var authed = false, wanted = false, retryTmr = null;
+  var phase = 'off', note = '';
+  try { wanted = localStorage.getItem('walle-bt-wanted') === '1'; } catch (_) {}
+  function save() { try { localStorage.setItem('walle-bt-wanted', wanted ? '1' : '0'); } catch (_) {} }
+
+  window.__btAuthed = function () { return authed; };
+  /* One write in flight; the rest wait in a coalescing queue (btQueuePush):
+     a stalled link holds at most one frame of each kind, always the newest,
+     and never loses an E-STOP, a disarm or a neutral. */
+  var queue = [], inflight = false;
+  function pump() {
+    if (inflight || !writer || !queue.length) return;
+    var it = queue.shift();
+    inflight = true;
+    writer.write(enc.encode(it.line + '\n')).then(
+      function () { inflight = false; pump(); },
+      function () { inflight = false; queue = []; });
+  }
+  window.__btSend = function (line, kind) {
+    if (!authed || !writer) return;
+    queue = btQueuePush(queue, {kind: kind, line: line});
+    pump();
+  };
+
+  function badge(text, cls) { var b = $('m-bt-badge'); b.textContent = text; b.className = 'mb' + (cls ? ' ' + cls : ''); }
+  function render() {
+    var btn = $('m-bt-btn');
+    if (!has) {
+      badge('N/A', 'bad');
+      $('m-bt-line').textContent = 'This browser has no Web Serial over Bluetooth (needs Chrome on Android 138 or newer, HTTPS).';
+      btn.disabled = true;
+      return;
+    }
+    btn.disabled = false;
+    btn.textContent = wanted ? 'DISCONNECT BLUETOOTH' : 'CONNECT BLUETOOTH';
+    btn.className = 'mbtn wide ' + (wanted ? 'stop' : 'go');
+    if (authed && linkUp('bt')) { badge('UP', 'ok'); $('m-bt-line').textContent = 'Bluetooth carries the drive with Wi-Fi.'; return; }
+    if (authed) { badge('STALLED', 'warn'); $('m-bt-line').textContent = 'Connected, no status for over 1 s.'; return; }
+    var t = {off: 'OFF', connecting: 'CONNECTING', handshake: 'HANDSHAKE', error: 'NOT CONNECTED'}[phase] || phase;
+    badge(t, phase === 'error' ? 'bad' : '');
+    $('m-bt-line').textContent = note || (wanted ? 'Trying every 3 s.' : 'Off.');
+  }
+  function setPhase(p, n) { phase = p; if (n != null) note = n; render(); }
+
+  function hex(buf) {
+    return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+  }
+  function hmacHex(keyStr, msg) {
+    return crypto.subtle.importKey('raw', enc.encode(keyStr), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign'])
+      .then(function (key) { return crypto.subtle.sign('HMAC', key, enc.encode(msg)); })
+      .then(hex);
+  }
+  function isOurPort(p) {
+    try {
+      var id = p.getInfo().bluetoothServiceClassId;
+      if (id == null) return false;
+      if (typeof id === 'number') return id === 0x1101;
+      return String(id).toLowerCase() === SPP;
+    } catch (_) { return false; }
+  }
+  function writeLine(o) {
+    if (!writer) return;
+    writer.write(enc.encode(JSON.stringify(o) + '\n')).catch(function () {});
+  }
+
+  function openPort(p) {
+    if (port) return Promise.resolve();
+    port = p; authed = false; setPhase('connecting', '');
+    return p.open({baudRate: 115200}).then(function () {
+      if (port !== p) return;
+      writer = p.writable.getWriter();
+      reader = p.readable.getReader();
+      setPhase('handshake', '');
+      writeLine({type: 'link', v: 1});
+      readLoop(p, reader);
+    }, function (e) {
+      if (port === p) port = null;
+      setPhase('error', 'Open failed: ' + ((e && e.message) || e));
+      schedule();
+    });
+  }
+  function readLoop(p, rd) {
+    var buf = '';
+    function step() {
+      rd.read().then(function (r) {
+        if (r.done) { drop(p); return; }
+        buf += dec.decode(r.value, {stream: true});
+        var i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          var line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (line.charAt(0) === '{') onLine(line);
+        }
+        if (buf.length > 8192) buf = '';
+        step();
+      }, function (e) { note = 'Link lost: ' + ((e && e.message) || e); drop(p); });
+    }
+    step();
+  }
+  function onLine(line) {
+    var m; try { m = JSON.parse(line); } catch (_) { return; }
+    if (m.type === 'hello' && m.nonce) {
+      if (!TOKEN) { wanted = false; save(); note = 'Needs the drive token.'; drop(port); return; }
+      hmacHex(TOKEN, 'walle-bt-v1|' + m.nonce + '|' + PID).then(function (mac) {
+        writeLine({type: 'auth', pid: PID, mac: mac});
+      });
+    } else if (m.type === 'auth_ok' && m.pid === PID) {
+      authed = true; setPhase('up', '');
+      window.__updateConnected();
+    } else if (m.type === 'error') {
+      if (m.error === 'unauthorized' || m.error === 'bt_needs_token') { wanted = false; save(); }
+      note = 'Robot refused: ' + m.error;
+      setPhase('error');
+    } else if (m.type === 'status' && authed) {
+      window.__onStatus(m, 'bt');
+    }
+  }
+  function drop(p) {
+    if (!port || (p && p !== port)) return;
+    var w = writer, rd = reader, old = port;
+    port = writer = reader = null; authed = false; queue = []; inflight = false; statusAt.bt = 0;
+    Promise.resolve()
+      .then(function () { if (rd) return rd.cancel().catch(function () {}).then(function () { try { rd.releaseLock(); } catch (_) {} }); })
+      .then(function () { if (w) { try { w.releaseLock(); } catch (_) {} } })
+      .then(function () { return old.close().catch(function () {}); });
+    window.__updateConnected();
+    setPhase(wanted ? 'connecting' : (phase === 'error' ? 'error' : 'off'));
+    schedule();
+  }
+  function schedule() {
+    if (retryTmr || !wanted || port) return;
+    retryTmr = setTimeout(function () { retryTmr = null; autoOpen(); }, 3000);
+  }
+  /* Reopen a port this page was granted before, with no tap. On Android
+     Chrome has no connect event for Bluetooth ports, so this polls. */
+  function autoOpen() {
+    if (!has || !wanted || port) return;
+    if (document.hidden) { schedule(); return; }
+    navigator.serial.getPorts().then(function (ports) {
+      var p = ports.filter(isOurPort)[0];
+      if (p) return openPort(p);
+      setPhase('error', 'No granted Bluetooth port: tap CONNECT BLUETOOTH.');
+      schedule();
+    }, function (e) { setPhase('error', 'getPorts: ' + e); schedule(); });
+  }
+  $('m-bt-btn').addEventListener('click', function () {
+    if (!has) return;
+    if (wanted) { wanted = false; save(); note = ''; drop(port); setPhase('off', ''); return; }
+    wanted = true; save();
+    navigator.serial.requestPort({
+      filters: [{bluetoothServiceClassId: SPP}],
+      allowedBluetoothServiceClassIds: [SPP]
+    }).then(openPort, function (e) {
+      setPhase('error', 'Not connected: ' + ((e && e.message) || e));
+      schedule();
+    });
+  });
+  setInterval(render, 500);
+  render();
+  if (wanted) autoOpen();
+})();
+</script>
+<script>
+/* BLE link (2026-12-17, docs/phone_bluetooth_link_design.md section 6),
+   version 2 after the round-3 review. Web Bluetooth GATT to the robot's
+   wall-e-ble service. The page writes frames without response (a lost one
+   is skipped, never queued) and READS its own mailbox for the handshake and
+   the statuses. Every frame and every status carries a MAC with the
+   session key. Every message send() puts on Wi-Fi and serial also goes out
+   here, so the E-STOP and disarm repeats cover this link too. */
+(function () {
+  var SVC = '5a1e0001-77a1-4c3e-9d1f-6b2f0e7a1c55';
+  var RXU = '5a1e0002-77a1-4c3e-9d1f-6b2f0e7a1c55';
+  var TXU = '5a1e0003-77a1-4c3e-9d1f-6b2f0e7a1c55';
+  var READ_UP_MS = 200, READ_HS_MS = 100;
+  function $(id) { return document.getElementById(id); }
+  var has = !!(navigator.bluetooth && window.crypto && window.crypto.subtle);
+  var device = null, rx = null, tx = null, gen = 0;
+  var hs = {phase: 'off', answered: false}, np = null, key = null, pending = null;
+  var authed = false, wanted = false, connecting = false;
+  var note = '', fails = 0, retryTmr = null, hsTmr = null, authedAt = 0;
+  var lastSc = null, lastSent = 0, lastRead = 0;
+  var nWrites = 0, nWriteErr = 0, nBadMac = 0, nOpTimeout = 0;
+  /* Only the CONNECT / DISCONNECT button changes this saved choice. */
+  try { wanted = localStorage.getItem('walle-ble-wanted') === '1'; } catch (_) {}
+  function save() { try { localStorage.setItem('walle-ble-wanted', wanted ? '1' : '0'); } catch (_) {} }
+
+  /* One GATT operation in flight (Chrome on Android allows one): the newest
+     frame of each kind (btQueuePush), or a mailbox read when one is due.
+     bleSchedule decides; a read runs at least every READ_UP_MS whatever the
+     queue holds (fourth review). */
+  var queue = [], deferred = false, lastOp = '';
+  var slot = {busy: false, gen: 0, id: 0, since: 0};
+  var hsJob = null;   /* {g, fn}: a LINK or AUTH write waiting for the slot */
+  /* Run one GATT operation in the slot. fn returns a promise that handles
+     its own result; only the completion of THIS operation (same generation,
+     same id) frees the slot. Only pump() calls this. */
+  function runOp(fn) {
+    var g = gen, t = bleSlotTake(slot, g, performance.now());
+    if (!t) return;
+    slot = t;
+    var id = t.id, p;
+    try { p = Promise.resolve(fn()); } catch (e) { p = Promise.reject(e); }
+    function done() {
+      var was = slot;
+      slot = bleSlotDone(slot, g, id);
+      if (slot !== was && g === gen) setTimeout(pump, 0);
+    }
+    p.then(done, done);
+  }
+  function pump() {
+    var g = gen, now = performance.now();
+    if (bleSlotExpired(slot, now)) { slot = bleSlotFree(slot); nOpTimeout++; }
+    if (slot.busy || !rx || !tx) return;
+    if (hsJob && hsJob.g !== g) hsJob = null;
+    var d = bleSchedule({busy: slot.busy, now: now, lastRead: lastRead,
+                         period: authed ? READ_UP_MS : READ_HS_MS,
+                         canRead: hs.phase !== 'off', canWrite: authed,
+                         kinds: queue.map(function (q) { return q.kind; }),
+                         deferred: deferred, lastOp: lastOp, hsPending: !!hsJob});
+    deferred = d.deferred;
+    if (d.op === 'hs') {
+      var job = hsJob;
+      hsJob = null;
+      runOp(job.fn);
+      return;
+    }
+    if (d.op !== 'none') lastOp = d.op;
+    if (d.op === 'write') {
+      var it = queue.splice(d.idx, 1)[0];
+      runOp(function () {
+        return bleMac6(key, 'F', it.body).then(function (mac) {
+          if (g !== gen || !rx) throw new Error('gone');
+          var data = new Uint8Array(it.body.concat(mac));
+          return rx.writeValueWithoutResponse ? rx.writeValueWithoutResponse(data) : rx.writeValue(data);
+        }).then(function () { nWrites++; if (((it.seq - lastSent) & 0xffff) < 0x8000) lastSent = it.seq; },
+                function () { if (g === gen) nWriteErr++; });
+      });
+      return;
+    }
+    if (d.op === 'read') {
+      lastRead = now;
+      runOp(function () {   /* runs at once: tx is this connection's */
+        return tx.readValue().then(function (v) {
+          if (g !== gen) return;
+          /* The hold of a BLE counter counts from here: the relay stamped it
+             when it served this read, so read-to-here is the downlink. */
+          var at = performance.now();
+          onRead(Array.prototype.slice.call(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)), g, at);
+        }, function () {});
+      });
+    }
+  }
+  setInterval(pump, 50);
+  window.__bleSend = function (o, kind) {
+    if (!authed || !rx) return;
+    /* The BLE copy echoes the BLE relay's read counter, held since that
+       read came back (floored: a short hold only lengthens the bound). */
+    var ob = Object.assign({}, o);
+    delete ob.sc; delete ob.sh;
+    if (bleSc != null) { ob.sc = bleSc; ob.sh = Math.max(0, Math.floor(performance.now() - bleScAt)); }
+    var b = bleEncodeBody(ob);
+    if (!b) return;
+    queue = btQueuePush(queue, {kind: kind, body: b, seq: o.seq & 0xffff});
+    pump();
+  };
+
+  function badge(text, cls) { var b = $('m-ble-badge'); b.textContent = text; b.className = 'mb' + (cls ? ' ' + cls : ''); }
+  function render() {
+    var btn = $('m-ble-btn');
+    if (!has) {
+      badge('N/A', 'bad');
+      $('m-ble-line').textContent = 'This browser has no Web Bluetooth (Chrome on Android, HTTPS).';
+      btn.disabled = true;
+      return;
+    }
+    btn.disabled = false;
+    btn.textContent = wanted ? 'DISCONNECT BLE' : 'CONNECT BLE';
+    btn.className = 'mbtn wide ' + (wanted ? 'stop' : 'go');
+    var counts = ' ' + nWrites + ' frames sent, ' + nWriteErr + ' write errors, ' + nOpTimeout +
+      ' timed-out operations, ' + nBadMac + ' bad status MACs.';
+    if (authed && linkUp('ble')) { badge('UP', 'ok'); $('m-ble-line').textContent = 'BLE carries the drive.' + counts; return; }
+    if (authed) { badge('STALLED', 'warn'); $('m-ble-line').textContent = 'Connected, no fresh status for over 1 s.' + counts; return; }
+    var t = {off: 'OFF', link: 'HANDSHAKE', auth: 'HANDSHAKE'}[hs.phase] || 'NOT CONNECTED';
+    if (connecting) t = 'CONNECTING';
+    badge(t, (!connecting && wanted && hs.phase === 'off') ? 'bad' : '');
+    $('m-ble-line').textContent = note || (wanted ? 'Reconnecting.' : 'Off.');
+  }
+
+  function writeSeq(parts, g) {   /* handshake packets, with response, in order */
+    return parts.reduce(function (p, part) {
+      return p.then(function () {
+        if (g !== gen || !rx) throw new Error('gone');
+        return rx.writeValueWithResponse(new Uint8Array(part));
+      });
+    }, Promise.resolve());
+  }
+
+  function onRead(bytes, g, at) {
+    var m = bleParseRead(bytes);
+    if (!m || m.type === 'empty') return;
+    if (m.type === 'status') {
+      if (!authed) return;
+      bleMac6(key, 'S', m.body).then(function (mac) {
+        if (g !== gen || !authed) return;
+        if (!bleSameBytes(mac, m.mac)) { nBadMac++; return; }
+        if (!bleStatusFresh(m, lastSc, lastSent)) return;
+        lastSc = m.sc;
+        bleSc = m.sc; bleScAt = at;
+        window.__onStatus(m, 'ble');
+      });
+      return;
+    }
+    var r = bleHandshake(hs, m);
+    hs = r.st;
+    if (r.act === 'answer') {
+      if (!TOKEN) { drop('Needs the drive token.'); return; }
+      bleKeys(TOKEN, m.nonce, bleHex(np), PID).then(function (k) {
+        if (g !== gen) return;
+        pending = k.key;
+        /* The AUTH parts hold the GATT slot (never beside a read). */
+        hsJob = {g: g, fn: function () {
+          return writeSeq(bleAuthParts(PID, k.authHex), g).catch(function (e) {
+            if (g === gen) drop('Handshake write failed: ' + ((e && e.message) || e));
+          });
+        }};
+        pump();
+      }).catch(function (e) { if (g === gen) drop('Handshake failed: ' + ((e && e.message) || e)); });
+    } else if (r.act === 'check_auth_ok') {
+      if (!pending) return;
+      var k = pending;
+      bleMac6(k, 'A', m.body).then(function (mac) {
+        if (g !== gen || authed) return;
+        if (!bleSameBytes(mac, m.mac)) { drop('Handshake answer did not verify.'); return; }
+        key = k; authed = true; fails = 0; authedAt = performance.now(); lastSc = null;
+        hs = {phase: 'up', answered: true};
+        if (hsTmr) { clearTimeout(hsTmr); hsTmr = null; }
+        note = '';
+        render();
+        window.__updateConnected();
+      });
+    } else if (r.act === 'retry') {
+      /* Never changes the saved choice: shows why and retries with backoff. */
+      drop('Robot answered: ' + r.reason + '; retrying.');
+    }
+  }
+  function onDisconnected() { if (device && hs.phase !== 'off') drop(note || 'Link lost.', true); }
+
+  function start(dev) {
+    if (connecting || authed) return;
+    connecting = true;
+    var g = ++gen;
+    if (device && device !== dev) device.removeEventListener('gattserverdisconnected', onDisconnected);
+    device = dev;
+    device.removeEventListener('gattserverdisconnected', onDisconnected);
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    note = ''; render();
+    dev.gatt.connect().then(function (srv) { return srv.getPrimaryService(SVC); })
+      .then(function (svc) { return Promise.all([svc.getCharacteristic(RXU), svc.getCharacteristic(TXU)]); })
+      .then(function (cs) {
+        if (g !== gen) throw new Error('gone');
+        rx = cs[0]; tx = cs[1];
+        np = Array.prototype.slice.call(crypto.getRandomValues(new Uint8Array(16)));
+        pending = null; key = null;
+        hs = {phase: 'link', answered: false};
+        /* The LINK write holds the GATT slot: no read can overlap it. */
+        var link = new Uint8Array(bleLinkFrame(np));
+        hsJob = {g: g, fn: function () {
+          return rx.writeValueWithResponse(link).then(function () {
+            if (g !== gen) return;
+            connecting = false; lastRead = 0; render();
+          }, function (e) {
+            if (g === gen) { connecting = false; drop('Connect failed: ' + ((e && e.message) || e)); }
+          });
+        }};
+        /* From the queued LINK on: a LINK that never completes drops too. */
+        hsTmr = setTimeout(function () { hsTmr = null; if (g === gen && !authed) drop('No handshake answer.'); }, 4000);
+        pump();
+      })
+      .catch(function (e) { if (g === gen) { connecting = false; drop('Connect failed: ' + ((e && e.message) || e)); } });
+  }
+  /* Close this link; reconnect with a bounded backoff while wanted. Each try
+     is a new BLE connection (the robot takes one LINK per connection). */
+  function drop(why, already) {
+    var was = authed;
+    gen++;
+    authed = false; connecting = false; rx = null; tx = null; queue = [];
+    /* A new connection starts with a free slot and its own read timer; an
+       operation of this one that resolves later frees nothing (bleSlotDone). */
+    slot = bleSlotFree(slot); hsJob = null; lastRead = 0;
+    deferred = false; lastOp = ''; bleSc = null; bleScAt = 0;
+    key = null; pending = null; hs = {phase: 'off', answered: false}; statusAt.ble = 0;
+    if (hsTmr) { clearTimeout(hsTmr); hsTmr = null; }
+    if (!already && device && device.gatt && device.gatt.connected) { try { device.gatt.disconnect(); } catch (_) {} }
+    if (was) window.__updateConnected();
+    if (!was) fails++;
+    note = why || '';
+    render();
+    schedule();
+  }
+  function schedule() {
+    if (retryTmr || !wanted) return;
+    retryTmr = setTimeout(function () { retryTmr = null; reconnect(); }, bleBackoffMs(fails));
+  }
+  /* Same page load: gatt.connect() again, no tap needed. After a reload the
+     device object is gone; getDevices() (behind a flag in Chrome) may bring
+     it back, else the operator taps CONNECT BLE. */
+  function reconnect() {
+    if (!has || !wanted || authed || connecting) return;
+    if (document.hidden) { schedule(); return; }
+    if (device) { start(device); return; }
+    if (navigator.bluetooth.getDevices) {
+      navigator.bluetooth.getDevices().then(function (list) {
+        var d = list.filter(function (x) { return x.name === 'walle'; })[0];
+        if (d) start(d); else { note = 'Tap CONNECT BLE (the browser forgot the device).'; render(); }
+      }, function () { note = 'Tap CONNECT BLE.'; render(); });
+    } else {
+      note = 'Tap CONNECT BLE (this browser cannot reconnect after a reload).';
+      render();
+    }
+  }
+  /* A link that stays connected but brings no fresh, verified status is
+     dropped and reopened (the header already stopped counting it after 1 s). */
+  setInterval(function () {
+    if (!authed) return;
+    var last = statusAt.ble || authedAt;
+    if (performance.now() - last > 3000) drop('No fresh status for 3 s.');
+  }, 500);
+
+  $('m-ble-btn').addEventListener('click', function () {
+    if (!has) return;
+    if (wanted) {
+      wanted = false; save(); fails = 0;
+      if (retryTmr) { clearTimeout(retryTmr); retryTmr = null; }
+      drop('');
+      return;
+    }
+    wanted = true; save(); fails = 0;
+    navigator.bluetooth.requestDevice({filters: [{services: [SVC]}]}).then(start, function (e) {
+      note = 'Not connected: ' + ((e && e.message) || e); render();
+    });
+  });
+  setInterval(render, 500);
+  render();
+  if (wanted) reconnect();
+})();
 </script>
 <script>
 /* MORE panel (2026-11-28): read-only polls of /api/drive/robot and

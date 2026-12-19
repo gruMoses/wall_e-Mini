@@ -11,6 +11,11 @@ gated OFF by default (commit `a2628f0`, 2026-07-17). Set
 `WALL_E_SPP_CONTROL_ENABLED=1` on the service unit only for supervised bench
 testing. See `docs/spp_writer_audit.md`.
 
+Since 2026-12-17 (branch `feat/phone-bluetooth-link`) the SPP server also
+relays the Drive page's second link (Web Serial over Bluetooth) to the drive
+session in the wall-e process, behind the drive-token handshake. That relay
+never writes the command file. See `docs/phone_bluetooth_link_design.md`.
+
 ### One-time prerequisites
 - Ensure the Bluetooth service is running: `systemctl is-active bluetooth`
 - Install tooling: `sudo apt-get update && sudo apt-get install -y bluez`

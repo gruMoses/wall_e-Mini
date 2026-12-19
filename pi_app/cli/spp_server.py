@@ -5,6 +5,7 @@ import sys
 import json
 import time
 from pathlib import Path
+from typing import Optional
 
 # NOTE: ``import bluetooth`` (pybluez) is deliberately deferred into
 # ``run_server()`` so this module stays importable on dev/CI hosts without
@@ -67,8 +68,9 @@ def write_control_override(left_byte: int, right_byte: int, *,
     if not control_output_enabled():
         return False
     try:
-        with open(path, "w") as sf:
-            json.dump({
+        # Atomic replace (phone_override.atomic_write_json): the main loop
+        # must never read a half-written file.
+        _phone_override.atomic_write_json(path, {
                 "left_byte": int(left_byte),
                 "right_byte": int(right_byte),
                 # main.py judges freshness on the monotonic stamp and the
@@ -77,7 +79,7 @@ def write_control_override(left_byte: int, right_byte: int, *,
                 "last_update_mono_s": now_mono(),
                 "boot_id": _phone_override.BOOT_ID,
                 "last_update_epoch_s": now(),
-            }, sf)
+            })
         return True
     except Exception as e:
         print(f"Error writing shared file: {e}", flush=True)
@@ -105,6 +107,186 @@ def ints_to_bytes(left_i: int, right_i: int):
     return map_one(left_i), map_one(right_i)
 
 
+# Relay of the Drive page's Bluetooth link (2026-12-17,
+# docs/phone_bluetooth_link_design.md). A connection whose first line is
+# JSON (``{...}``) is the Drive page over Web Serial. This server does not
+# parse or judge it: it forwards the bytes both ways to the wall-e process
+# (``pi_app/web/phone_link.py``), which runs the token handshake and feeds
+# the one drive session. Nothing from this path touches the command file.
+# Set WALL_E_SPP_RELAY_ENABLED=0 to turn the relay off.
+SPP_RELAY_ENV_VAR = "WALL_E_SPP_RELAY_ENABLED"
+PHONE_LINK_ADDR = "\0wall_e_phone_link"   # phone_link.BT_LINK_ADDR
+# Connection slots (2026-12-17 review). Anyone in radio range can pair and
+# connect, so an unauthenticated connection must never keep the phone out:
+#   * at most MAX_CLIENTS connections in all;
+#   * at most MAX_UNAUTH of them unauthenticated, so one slot can only ever
+#     be held by a connection that passed the token handshake;
+#   * a new connection evicts the OLDEST unauthenticated one when it would
+#     break either limit (never an authenticated one);
+#   * an unauthenticated connection lives at most UNAUTH_MAX_S (the wall-e
+#     side's 3 s handshake limit plus margin for the relay set-up). This
+#     covers the old line protocol too, unless WALL_E_SPP_CONTROL_ENABLED is
+#     set for a supervised bench test.
+#   * (second review, 2026-12-17) a connection younger than MIN_EVICT_AGE_S
+#     is never evicted: it may be the real phone in its handshake (a few
+#     hundred ms). A newcomer that finds every unauthenticated slot held by
+#     such young connections is refused; the page retries. Before this, two
+#     outsider connections opened during the phone's handshake evicted it as
+#     the oldest unauthenticated one, and a loop could repeat that for ever.
+# An outsider who reconnects in a loop can still delay the phone by up to
+# MIN_EVICT_AGE_S per attempt, as radio jamming can; he cannot hold it out.
+MAX_CLIENTS = 3
+MAX_UNAUTH = 2
+UNAUTH_MAX_S = 5.0
+MIN_EVICT_AGE_S = 1.0
+# An age always counts from the transport connection (the RFCOMM accept
+# here; the BLE connection in ble_server.py), never from a later message on
+# it. A connection whose handshake failed (bad answer, or no answer in time)
+# is closed by the wall-e side.
+# Fourth review (2026-12-17): the address cool-down of round 3 is gone. An
+# attacker can send with the phone's Bluetooth address and fail a handshake
+# on purpose; the cool-down then kept the PHONE out, for as long as he
+# repeated it. No rule here depends on an address. Cycling fresh
+# connections to hold the unauthenticated slots stays possible; it is
+# equivalent to jamming (docs/phone_bluetooth_link_design.md 6.4).
+
+
+class ConnTable:
+    """Who holds a slot, and who must go. Pure bookkeeping, thread-safe."""
+
+    def __init__(self, *, max_total: int = MAX_CLIENTS, max_unauth: int = MAX_UNAUTH,
+                 unauth_max_s: Optional[float] = UNAUTH_MAX_S,
+                 min_evict_age_s: float = MIN_EVICT_AGE_S) -> None:
+        import threading
+        self._lock = threading.Lock()
+        self._max_total = max_total
+        self._max_unauth = max_unauth
+        self._unauth_max_s = unauth_max_s
+        self._min_evict_age_s = min_evict_age_s
+        self._conns = {}   # key -> [opened, authed]
+
+    def admit(self, key, now: float, *, opened: Optional[float] = None):
+        """Return ``(admitted, keys_to_evict)`` for a new connection.
+
+        ``opened`` is when the transport connection was made (default now):
+        the age that protects a young connection counts from there. Evicts
+        the oldest
+        unauthenticated connections that are at least ``min_evict_age_s``
+        old, as far as the limits need. When that is not enough the
+        newcomer is refused and nothing is evicted.
+        """
+        opened = now if opened is None else min(opened, now)
+        with self._lock:
+            unauth = sorted((v[0], k) for k, v in self._conns.items()
+                            if not v[1] and now - v[0] >= self._min_evict_age_s)
+            n_unauth = sum(1 for v in self._conns.values() if not v[1])
+            total = len(self._conns)
+            evict = []
+            while unauth and (n_unauth + 1 > self._max_unauth
+                              or total + 1 > self._max_total):
+                _, k = unauth.pop(0)
+                evict.append(k)
+                n_unauth -= 1
+                total -= 1
+            if n_unauth + 1 > self._max_unauth or total + 1 > self._max_total:
+                return False, []   # slots held by phones or young handshakes
+            for k in evict:
+                del self._conns[k]
+            self._conns[key] = [opened, False]
+            return True, evict
+
+    def mark_authed(self, key) -> None:
+        with self._lock:
+            if key in self._conns:
+                self._conns[key][1] = True
+
+    def remove(self, key) -> None:
+        with self._lock:
+            self._conns.pop(key, None)
+
+    def expired(self, now: float):
+        if self._unauth_max_s is None:
+            return []
+        with self._lock:
+            return [k for k, v in self._conns.items()
+                    if not v[1] and now - v[0] > self._unauth_max_s]
+
+
+AUTH_OK_MARK = b'"auth_ok"'   # the wall-e side's handshake answer to the phone
+AUTH_FAIL_MARK = b'"unauthorized"'   # its refusal
+
+
+def relay_enabled() -> bool:
+    return os.environ.get(SPP_RELAY_ENV_VAR, "1").strip().lower() in _TRUTHY
+
+
+def is_relay_line(line: str) -> bool:
+    return line.lstrip().startswith("{")
+
+
+def relay_open_line(client_info) -> bytes:
+    addr = client_info[0] if isinstance(client_info, (tuple, list)) and client_info else client_info
+    return (json.dumps({"ev": "open", "addr": str(addr)}) + "\n").encode("utf-8")
+
+
+def relay_client(client_sock, client_info, first_bytes: bytes,
+                 addr: str = PHONE_LINK_ADDR, on_auth=None, on_fail=None) -> None:
+    """Pump bytes between the RFCOMM client and the wall-e process until either closes."""
+    import socket
+    import threading
+    up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        up.connect(addr)
+    except OSError as e:
+        print(f"Relay: wall-e not listening ({e}); closing {client_info}", flush=True)
+        up.close()
+        return
+    print(f"Relay: {client_info} -> wall-e phone link", flush=True)
+    done = threading.Event()
+
+    def down_pump():
+        try:
+            while not done.is_set():
+                data = up.recv(4096)
+                if not data:
+                    break
+                if on_auth is not None and AUTH_OK_MARK in data:
+                    on_auth()
+                if on_fail is not None and AUTH_FAIL_MARK in data:
+                    on_fail()
+                client_sock.sendall(data)
+        except Exception:
+            pass
+        finally:
+            done.set()
+            for sk in (client_sock, up):
+                try:
+                    sk.shutdown(2)
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=down_pump, name="SppRelayDown", daemon=True)
+    t.start()
+    try:
+        up.sendall(relay_open_line(client_info) + first_bytes)
+        while not done.is_set():
+            data = client_sock.recv(1024)
+            if not data:
+                break
+            up.sendall(data)
+    except Exception:
+        pass
+    finally:
+        done.set()
+        try:
+            up.shutdown(2)
+        except Exception:
+            pass
+        t.join(timeout=2.0)
+        up.close()
+        print(f"Relay: {client_info} closed", flush=True)
+
+
 def run_server() -> int:
     try:
         import bluetooth  # pybluez
@@ -121,7 +303,7 @@ def run_server() -> int:
 
     server_sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM)
     server_sock.bind(("", bluetooth.PORT_ANY))
-    server_sock.listen(1)
+    server_sock.listen(MAX_CLIENTS)
     port = server_sock.getsockname()[1]
     bluetooth.advertise_service(
         server_sock,
@@ -132,10 +314,6 @@ def run_server() -> int:
     )
     print(f"SPP server listening on RFCOMM channel {port} (UUID {SPP_UUID})")
 
-    # No secret/nonce needed in unauthenticated mode
-    expected_nonce = "demo_nonce"
-    log_path = "/home/pi/bt_traffic.log"
-
     should_run = True
 
     def on_sigint(_s, _f):
@@ -144,11 +322,88 @@ def run_server() -> int:
 
     signal.signal(signal.SIGINT, on_sigint)
 
+    import itertools
+    import threading
+    table = ConnTable(unauth_max_s=None if control_output_enabled() else UNAUTH_MAX_S)
+    socks = {}
+    socks_lock = threading.Lock()
+    ids = itertools.count(1)
+    print(f"Phone link relay {'ENABLED' if relay_enabled() else 'DISABLED'} "
+          f"({SPP_RELAY_ENV_VAR})", flush=True)
+
+    def kick(key, why):
+        with socks_lock:
+            sk = socks.pop(key, None)
+        table.remove(key)
+        if sk is not None:
+            print(f"Closing connection {key}: {why}", flush=True)
+            _hard_close(sk)
+
+    def reaper():
+        while should_run:
+            now = time.monotonic()
+            for key in table.expired(now):
+                kick(key, f"not authenticated within {UNAUTH_MAX_S:.0f} s")
+            time.sleep(0.5)
+
+    threading.Thread(target=reaper, name="SppReaper", daemon=True).start()
+
+    def serve(key, client_sock, client_info):
+        try:
+            _serve_client(client_sock, client_info,
+                          on_auth=lambda: table.mark_authed(key))
+        finally:
+            with socks_lock:
+                socks.pop(key, None)
+            table.remove(key)
+
     while should_run:
         try:
             client_sock, client_info = server_sock.accept()
         except Exception:
             continue
+        key = next(ids)
+        admitted, evict = table.admit(key, time.monotonic())
+        for old in evict:
+            kick(old, "evicted for a new connection (unauthenticated)")
+        if not admitted:
+            print(f"Busy (all slots authenticated): refusing {client_info}", flush=True)
+            _hard_close(client_sock)
+            continue
+        with socks_lock:
+            socks[key] = client_sock
+        threading.Thread(target=serve, args=(key, client_sock, client_info),
+                         name="SppClient", daemon=True).start()
+
+    try:
+        server_sock.close()
+    except Exception:
+        pass
+    return 0
+
+
+def _hard_close(sk) -> None:
+    try:
+        sk.shutdown(2)   # wakes a thread blocked in recv
+    except Exception:
+        pass
+    try:
+        sk.close()
+    except Exception:
+        pass
+
+
+def _serve_client(client_sock, client_info, on_auth=None, on_fail=None) -> None:
+    expected_nonce = "demo_nonce"
+    log_path = "/home/pi/bt_traffic.log"
+    should_run = True
+    # A silent client is dropped after 30 s. The Drive page sends at least
+    # 10 lines a second. (Slots and the unauthenticated limit: ConnTable.)
+    try:
+        client_sock.settimeout(30.0)
+    except Exception:
+        pass
+    if True:
         print(f"Client connected: {client_info}")
         try:
             with open(log_path, "a", buffering=1) as lf:
@@ -168,6 +423,11 @@ def run_server() -> int:
                 buf += data.decode("utf-8", errors="ignore")
                 while "\n" in buf:
                     line, buf = buf.split("\n", 1)
+                    if is_relay_line(line) and relay_enabled():
+                        relay_client(client_sock, client_info,
+                                     (line + "\n" + buf).encode("utf-8"),
+                                     on_auth=on_auth, on_fail=on_fail)
+                        return
                     line = line.strip()
                     if not line:
                         continue
@@ -266,12 +526,6 @@ def run_server() -> int:
             except Exception:
                 pass
             print("Client disconnected")
-
-    try:
-        server_sock.close()
-    except Exception:
-        pass
-    return 0
 
 
 if __name__ == "__main__":
