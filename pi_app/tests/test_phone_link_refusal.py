@@ -115,7 +115,7 @@ Object.defineProperty(globalThis, 'navigator', {configurable: true, value: {seri
 """
 
 BLE_FAKE = r"""
-var __connects = 0, __answer = %(answer)s, __mailbox = [];
+var __connects = 0, __answer = %(answer)s, __mailbox = [], __failConnect = false;
 var __rx = {
   writeValueWithResponse: function (v) { if (v[0] === 0x10) __mailbox = __answer; return Promise.resolve(); },
   writeValueWithoutResponse: function () { return Promise.resolve(); }
@@ -123,7 +123,9 @@ var __rx = {
 var __tx = {readValue: function () { var b = new Uint8Array(__mailbox); return Promise.resolve(new DataView(b.buffer)); }};
 var __dev = {name: 'walle', addEventListener: function () {}, removeEventListener: function () {},
   gatt: {connected: false,
-    connect: function () { __connects++; __mailbox = []; this.connected = true;
+    connect: function () { __connects++; __mailbox = [];
+      if (__failConnect) return Promise.reject(new Error('GATT operation failed for unknown reason.'));
+      this.connected = true;
       return Promise.resolve({getPrimaryService: function () { return Promise.resolve({
         getCharacteristic: function (u) { return Promise.resolve(u.indexOf('5a1e0002') === 0 ? __rx : __tx); }}); }}); },
     disconnect: function () { this.connected = false; }}};
@@ -205,19 +207,34 @@ def test_serial_radio_fault_keeps_its_error_and_retries():
 
 @needs_node
 @pytest.mark.parametrize("code", ["bt_needs_token", "unauthorized"])
-def test_ble_refusal_shows_the_reason_and_holds_until_a_tap(code):
+def test_ble_refusal_retries_slowly_and_disconnect_stops_it(code):
+    # A faked refusal must not switch BLE off: slow retries, never a stop,
+    # and never a storm. DISCONNECT BLE stays available and ends them.
     r = run_ble(code,
                 "await run(60000); var a = {line: line('m-ble-line'), n: __connects,"
-                " btn: document.getElementById('m-ble-btn').textContent};"
-                " tap('m-ble-btn'); await run(30000);"
-                " a.after_tap = __connects; a.wanted = localStorage.getItem('walle-ble-wanted');"
-                " a.line2 = line('m-ble-line'); return a;")
-    assert r["line"] == TEXT[code] + ". Tap CONNECT BLE to try again."
-    assert r["n"] == 1                           # one try on load, no retry storm
-    assert r["btn"] == "CONNECT BLE"
-    assert r["after_tap"] == 2                   # the tap tries exactly once more
-    assert r["wanted"] == "1"                    # the saved choice is untouched
-    assert r["line2"] == r["line"]
+                " btn: document.getElementById('m-ble-btn').textContent,"
+                " wanted: localStorage.getItem('walle-ble-wanted')};"
+                " tap('m-ble-btn'); var n0 = __connects; await run(120000);"
+                " a.after_off = __connects - n0; a.wanted_off = localStorage.getItem('walle-ble-wanted');"
+                " a.btn_off = document.getElementById('m-ble-btn').textContent; return a;")
+    assert r["line"] == TEXT[code] + ". Trying again every 30 s."
+    assert 2 <= r["n"] <= 3                      # load, then one per 30 s
+    assert r["btn"] == "DISCONNECT BLE" and r["wanted"] == "1"
+    assert r["after_off"] == 0 and r["wanted_off"] == "0"
+    assert r["btn_off"] == "CONNECT BLE"
+
+
+@needs_node
+def test_ble_radio_errors_do_not_replace_the_refusal_until_an_attempt_gets_past_it():
+    hello = json.dumps(list(P.encode_hello("ab" * 16)))
+    r = run_ble("bt_needs_token",
+                "await run(1000); __failConnect = true; await run(65000);"
+                " var a = {line: line('m-ble-line'), n: __connects};"
+                " __failConnect = false; __answer = %s; await run(31000);"
+                " a.line2 = line('m-ble-line'); return a;" % hello)
+    assert r["line"] == TEXT["bt_needs_token"] + ". Trying again every 30 s."
+    assert r["n"] <= 4
+    assert not r["line2"].startswith("Robot refused")   # the robot took the link
 
 
 @needs_node
