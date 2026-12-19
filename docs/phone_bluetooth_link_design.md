@@ -435,6 +435,12 @@ Code: `pi_app/io/bt_pairing.py`, `pi_app/cli/spp_server.py`, `pi_app/web/phone_l
 6. Only then the relay opens its link to the drive process with `"bonded": true` in the first line. The drive process believes that word only from a root relay (`SO_PEERCRED` uid 0) and only for the serial link. Without it the serial link is refused with `not_paired`, whether the Wi-Fi key is on or off.
 7. The phone then names its phone id (`{"type":"auth","pid":...}`); no key. Everything after that is unchanged: sequence numbers, the age filter, the deadman, the single-driver lock, E-STOP on every link.
 
+### 9.2a SDP record and page scan (robot, 2026-12-19 12:01)
+
+The first install's relay died at once with `no advertisable device`. Cause: PyBluez 0.23's `advertise_service` refuses unless the adapter is UP, RUNNING, PSCAN and ISCAN, that is discoverable (`adv_available` in its `btmodule.c`; strace on the robot: an HCI device-info ioctl, then the error, no SDP contact). The old relay only ever worked because the adapter was discoverable for ever. Binding to `""` or to the adapter address made no difference (both failed in a probe on the robot). Now the relay registers its record with `sdptool add --handle=0x1A1E0 --channel=N SP` after deleting that handle (checked on the robot: class 0x1101, the right channel, deleted again). A failure: a journal line, 60 s wait inside the process, exit (no 5 s loop on the adapter).
+
+BlueZ ties connectable to discoverable: with Discoverable off, `hciconfig` shows `UP RUNNING` without `PSCAN`, so nothing can even page the robot. The kernel turns page scan on for devices in its accept list, and BlueZ is expected to put bonded phones there. Check on the robot (9.5 step 3a).
+
 ### 9.3 Trust assumptions (plain words)
 
 - The home network and the tailnet are trusted. Anyone on them can open the Drive page, drive over Wi-Fi (key off) and open a pairing window. This was the state from 2026-06-11 to 2026-12-19.
@@ -449,7 +455,7 @@ Code: `pi_app/io/bt_pairing.py`, `pi_app/cli/spp_server.py`, `pi_app/web/phone_l
 
 1. Merge; auto-deploy restarts wall-e (new routes, new page, key off). Until step 2 the old relay sends no bonded flag, so every serial link is refused (`not_paired`).
 2. `cd /home/pi/wall_e-Mini && sudo bash bin/install_bt_pairing.sh`. It:
-   - adds a drop-in to `wall-e-spp` only if its Requires / Wants / BindsTo / Requisite name an old unit, so its restart cannot fail;
+   - stops and changes nothing if `wall-e-spp` Requires / BindsTo / Requisite an old unit (systemd cannot remove a dependency in a drop-in; the first version's drop-in for `Wants=bt-pin-agent.service` was a no-op, harmless, and is removed). The robot's unit has only `Wants=` and `After=` on `bt-pin-agent`, which do not block a start;
    - moves `bt_always_discoverable` and `bt-pin-agent` (units and scripts) to `/var/backups/walle-bt-pairing/` (root only, never printed: the old agent holds a PIN);
    - installs `walle-bt-pair-agent` and closes the adapter;
    - clean slate: removes EVERY paired device on the serial adapter except the battery BMS (its MAC from `config.py`; if that cannot be read, nothing is removed). Every bond made while the robot accepted everyone would otherwise be trusted at once. Phones are paired again through a window. Only names and the last two address bytes are printed. `--keep-bonds` skips this step;
@@ -464,6 +470,7 @@ Undo: `sudo bash bin/install_bt_pairing.sh --undo` puts the two old helpers back
 1. After install: the journal lines of 9.4 step 3; `bluetoothctl show` not pairable and not discoverable after a reboot too (the relay closes it at start whatever BlueZ did).
 2. A phone that is not paired: Android's scan does not list "walle"; Chrome's port chooser does not list it; the card says what to do.
 3. PAIR A PHONE disarmed: the badge counts down from 120; `bluetoothctl show` Pairable yes, Discoverable yes; the phone finds "walle", pairs without a PIN; journal `phone BONDED`. Leave it: it closes at 120 s (journal `CLOSED (time)`, `bluetoothctl show` both no).
+3a. After the window closes with a phone bonded: `hciconfig hci0` shows `PSCAN` (bonded phone in the accept list). If it does not, a bonded phone cannot connect outside a window: stop and report.
 4. CONNECT BLUETOOTH: UP, with the key off. Drive on the stand, E-STOP over serial alone.
 5. Arm during a window: the journal shows `CLOSED (armed)` within a second. PAIR A PHONE while armed: refused.
 6. Address copy (needs a laptop that can set its address, e.g. `btmgmt public-addr`, and `btmon` on the robot): pair from the laptop with the phone's address outside a window. Expected: the agent logs `REFUSED (no pairing window)` or the kernel refuses; the relay never logs the link as bonded. This checks the kernel behaviour 9.3 relies on.

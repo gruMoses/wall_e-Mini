@@ -24,8 +24,9 @@
 #      again through a window. Names and the last two address bytes only are
 #      printed. --keep-bonds skips this step. If the BMS MAC cannot be read,
 #      nothing is removed.
-#   0. If wall-e-spp Requires / Wants / BindsTo / Requisite one of the old
-#      units, a drop-in drops that dependency first, so its restart cannot fail.
+#   0. If wall-e-spp Requires / BindsTo / Requisite one of the old units, it
+#      stops and changes nothing (a drop-in cannot remove a dependency). A
+#      Wants= on an old unit is harmless and left alone.
 #   Every bluetoothctl / D-Bus call runs under `timeout`: a hung chip cannot
 #   hang the install.
 #   4. Restarts wall-e-spp so it runs the new relay (pairing window, bonded
@@ -94,30 +95,26 @@ say "Check the new agent"
 python3 -m py_compile "$REPO_DIR/bin/bt_pair_agent.py"
 
 say "wall-e-spp dependencies on the old units"
-DROP="[Unit]"
-NEED=0
-for prop in Requires Wants BindsTo Requisite; do
+# systemd cannot reset a dependency list in a drop-in (an empty Wants= is
+# ignored; seen on the robot 2026-12-19), so no drop-in. A Wants= on a
+# missing unit is harmless. A hard dependency (Requires / BindsTo /
+# Requisite) on an old unit would stop wall-e-spp from starting once the
+# unit is moved: then stop here and change nothing.
+rm -f "$DROPIN"; rmdir "$DROPIN_DIR" 2>/dev/null || true   # the no-op drop-in of the first install
+HARD=0
+for prop in Requires BindsTo Requisite; do
   vals=$(systemctl show -p "$prop" --value wall-e-spp.service 2>/dev/null || true)
   if echo "$vals" | grep -qE 'bt-pin-agent\.service|bt_always_discoverable\.service'; then
-    keep=""
-    for v in $vals; do
-      case "$v" in
-        bt-pin-agent.service|bt_always_discoverable.service) ;;
-        *) keep="$keep $v" ;;
-      esac
-    done
-    DROP+=$'\n'"$prop="$'\n'"$prop=${keep# }"
-    NEED=1
-    echo "   $prop names an old unit: dropped by $DROPIN"
+    echo "   $prop names an old unit: edit /etc/systemd/system/wall-e-spp.service first"
+    HARD=1
   fi
 done
-if [[ $NEED -eq 1 ]]; then
-  install -d -m 0755 "$DROPIN_DIR"
-  printf '%s\n' "$DROP" > "$DROPIN"
-  systemctl daemon-reload
-else
-  echo "   none"
+if [[ $HARD -eq 1 ]]; then
+  echo "Nothing changed." >&2
+  exit 1
 fi
+echo "   no hard dependency (a Wants= on an old unit is harmless)"
+systemctl daemon-reload
 
 say "Stop the old helpers and move them to $BACKUP (not printed)"
 install -d -m 0700 "$BACKUP"

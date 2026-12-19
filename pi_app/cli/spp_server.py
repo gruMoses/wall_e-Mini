@@ -349,14 +349,24 @@ def run_server() -> int:
     server_sock.bind((window_adapter_address(window), bluetooth.PORT_ANY))
     server_sock.listen(MAX_CLIENTS)
     port = server_sock.getsockname()[1]
-    bluetooth.advertise_service(
-        server_sock,
-        "WALL-E Control",
-        service_id=SPP_UUID,
-        service_classes=[SPP_UUID, bluetooth.SERIAL_PORT_CLASS],
-        profiles=[bluetooth.SERIAL_PORT_PROFILE],
-    )
-    print(f"SPP server listening on RFCOMM channel {port} (UUID {SPP_UUID})")
+    # Not bluetooth.advertise_service: PyBluez 0.23 refuses unless the
+    # adapter is UP, RUNNING, PSCAN and ISCAN (discoverable), which it is
+    # now only during a pairing window ("no advertisable device", robot
+    # 2026-12-19 12:01). sdptool talks to bluetoothd's SDP server directly.
+    if not register_sdp_record(port):
+        # Fail closed and slowly: no record, no service. Wait here so
+        # systemd's restart (5 s) does not loop on the adapter.
+        print(f"SDP record could not be registered; Bluetooth serial is OFF. "
+              f"Retrying in {SDP_FAIL_BACKOFF_S:.0f} s (process exit, systemd restart)",
+              flush=True)
+        try:
+            server_sock.close()
+        except Exception:
+            pass
+        time.sleep(SDP_FAIL_BACKOFF_S)
+        return 2
+    print(f"SPP server listening on RFCOMM channel {port} (UUID {SPP_UUID}, "
+          f"SDP record {SDP_HANDLE})", flush=True)
 
     should_run = True
 
@@ -431,6 +441,35 @@ def run_server() -> int:
     except Exception:
         pass
     return 0
+
+
+# SDP record of the serial service (2026-12-19). A fixed handle, so a
+# restart replaces its own record instead of piling up new ones; sdptool
+# registers it as persistent (it stays until bluetoothd restarts or it is
+# deleted). Class Serial Port (0x1101), the class the page's port chooser
+# filters on.
+SDP_HANDLE = "0x1A1E0"
+SDP_FAIL_BACKOFF_S = 60.0
+
+
+def register_sdp_record(channel: int, *, run=None, timeout_s: float = 10.0) -> bool:
+    """Replace our SDP record with one for ``channel``. True when sdptool
+    says it registered. Any error, a timeout or an odd answer: False."""
+    import subprocess
+    run = run or subprocess.run
+    try:
+        run(["sdptool", "del", SDP_HANDLE], capture_output=True, text=True,
+            timeout=timeout_s)   # "not found" on a first start: fine
+        r = run(["sdptool", "add", "--handle=" + SDP_HANDLE, "--channel=%d" % int(channel), "SP"],
+                capture_output=True, text=True, timeout=timeout_s)
+    except Exception as e:
+        print(f"sdptool failed: {e}", flush=True)
+        return False
+    out = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode != 0 or "registered" not in out:
+        print(f"sdptool add refused (rc {r.returncode}): {out[:200]}", flush=True)
+        return False
+    return True
 
 
 def open_pairing_window(spec: str, *, retry_s: float = 5.0, bluez_cls=None,

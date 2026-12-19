@@ -918,7 +918,11 @@ def test_installer_clean_slate_keep_bonds_dropin_and_timeouts():
     assert "--keep-bonds" in src and "clean-bonds --adapter" in src and "list-bonds" in src
     assert "BmsConfig().bms_mac_address" in src
     assert "systemctl show -p \"$prop\" --value wall-e-spp.service" in src
-    assert "for prop in Requires Wants BindsTo Requisite" in src
+    # systemd cannot reset dependencies in a drop-in (robot 2026-12-19):
+    # hard dependencies stop the install before anything changes.
+    assert "for prop in Requires BindsTo Requisite" in src
+    assert src.index("exit 1", src.index("for prop in Requires BindsTo Requisite")) \
+        < src.index('mv -f "/etc/systemd/system/$u"')
     assert "bluetoothctl" in src
     for line in src.splitlines():
         code = line.split("#", 1)[0]
@@ -926,8 +930,6 @@ def test_installer_clean_slate_keep_bonds_dropin_and_timeouts():
             assert "timeout" in code or code.strip().startswith("btctl"), line
         if "python3 \"$HELPER\"" in code:
             assert code.strip().startswith("timeout"), line
-    # The drop-in is written before the old units are stopped and moved.
-    assert src.index('printf \'%s\\n\' "$DROP" > "$DROPIN"') < src.index("mv -f \"/etc/systemd/system/$u\"")
 
 
 # -- 4. FORGET drops the live link ------------------------------------------------------
@@ -1089,3 +1091,48 @@ def test_refusal_does_not_block_the_caller():
         assert _t.monotonic() - t0 < 0.1
     finally:
         phone.close()
+
+
+# -- SDP record without PyBluez's discoverable-only check (robot 2026-12-19) ----------
+# Not faked honestly before: PyBluez 0.23 advertise_service checks the adapter
+# flags (UP RUNNING PSCAN ISCAN) and the fakes had no adapter flags. A fake
+# of that check would only restate the C source; what can be faked is the
+# sdptool call that replaces it.
+
+class _Run:
+    def __init__(self, add_rc=0, add_out="Serial Port service registered", raise_on=None):
+        self.calls, self.add_rc, self.add_out, self.raise_on = [], add_rc, add_out, raise_on
+
+    def __call__(self, argv, **kw):
+        import subprocess as sp
+        self.calls.append(argv)
+        assert kw.get("timeout")
+        if self.raise_on and argv[1] == self.raise_on:
+            raise sp.TimeoutExpired(argv, kw["timeout"])
+        if argv[1] == "del":
+            return sp.CompletedProcess(argv, 255, "Service Record not found.", "")
+        return sp.CompletedProcess(argv, self.add_rc, self.add_out, "")
+
+
+def test_sdp_record_replaces_its_own_handle_then_adds_serial_port():
+    r = _Run()
+    assert spp.register_sdp_record(3, run=r) is True
+    assert r.calls == [["sdptool", "del", spp.SDP_HANDLE],
+                       ["sdptool", "add", "--handle=" + spp.SDP_HANDLE, "--channel=3", "SP"]]
+
+
+@pytest.mark.parametrize("run", [
+    _Run(add_rc=255, add_out="Service Record registration failed."),
+    _Run(add_rc=0, add_out=""),
+    _Run(raise_on="add"),
+])
+def test_sdp_record_failure_is_reported_false(run):
+    assert spp.register_sdp_record(1, run=run) is False
+
+
+def test_relay_no_longer_uses_pybluez_advertise_and_backs_off_on_failure():
+    import inspect
+    src = inspect.getsource(spp.run_server)
+    assert "advertise_service(" not in src
+    assert "register_sdp_record(port)" in src and "time.sleep(SDP_FAIL_BACKOFF_S)" in src
+    assert spp.SDP_FAIL_BACKOFF_S >= 30
