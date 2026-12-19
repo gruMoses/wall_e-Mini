@@ -5,7 +5,7 @@ Updated 2026-12-17. Open items, in this order:
 1. Stand test of the camera start hold with a held reverse stick and a held pivot (the release is fixed in code, not yet seen on the stand).
 2. First real video from a drive. Watch `loop_dt_ms` at the session end and `recording_video.dropped`. Also check the camera numbers while a session records, and an RTK fix outdoors with video on.
 3. Read and remove the USB capture after the first fault: decode with `/opt/oak-usb-capture/decode.py`, then run its `uninstall.sh` (`docs/oak_disconnect_root_cause.md`).
-4. Bluetooth and BLE stand session: pairing, E-STOP on each link, killing each link, the too-old counters (`docs/phone_link_20261217.md`). Nothing is installed; the work is on branches.
+4. Bluetooth and BLE stand session: E-STOP on each link, killing each link, the too-old counters (`docs/phone_bluetooth_link_design.md` 6.9). The build is installed since 2026-12-18 (main `de70e16`, `wall-e-spp` relay, `wall-e-ble`) and a Kyocera test phone is paired; every Bluetooth link is refused until the drive token is switched on (Kevin decides; section 7 of that doc). The E-STOP latch was left on at 23:31:59 on 12-18.
 5. Verify the 2 s of blind depth at the first gate at dusk (2026-12-17 17:19:34-36, usable depth 0 %, stream at 15 fps, no stale floor). Then the fence post comparison, and gate pass near midday.
 6. Follow-up: move the MCAP writer out of the control loop.
 

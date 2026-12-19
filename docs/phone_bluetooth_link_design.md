@@ -342,3 +342,26 @@ Stand test, robot on the stand, wheels off the ground, Kevin starts each step. R
 8. While a laptop opens GATT connections to "walle" in a loop (and, separately, RFCOMM connections), connect the phone over BLE: it must get through within a few retries.
 9. A second phone with the page but a wrong token: refused, journal line, the first phone unaffected.
 10. A second central connected and reading TX while the phone drives (for example nRF Connect on another phone): it reads nothing but its own handshake mailbox; the phone's card shows no bad status MACs.
+
+## 7. First live test (2026-12-18, 23:12-23:32, robot parked and disarmed, no motion)
+
+Installed: main `de70e16` (the merge of `feat/phone-ble-transport-r4`) deployed at 23:15:07; `wall-e-spp` restarted at 23:16:03 ("Phone link relay ENABLED"); `wall-e-ble` installed and started at 23:16:12 (Kevin's go, 22:38). Test phone: a Kyocera E6921 (Android 10, Chrome 158), driven over ADB; the Drive page in a normal Chrome tab.
+
+What was seen:
+
+- Serial: Android's scan found "walle", pairing needed no PIN, Chrome's port chooser listed walle. The relay connected to wall-e.
+- BLE: the CONNECT BLE chooser listed walle and the phone connected WHILE the BMS link was connected. `hciconfig hci0 lestates` does not list "Connectable Advertising State and Central Role combination", so on paper this chip cannot do it; it does. Gate 0 of 6.9 passes. No Android pairing prompt appeared.
+- BMS polling was not disturbed: 0 "BMS link DARK" lines from 23:16:46 on, data age at most 9.7 s, with BLE advertising and ten BLE connections in that time. (The dark spell 23:15:48-23:16:46 is the usual one after a wall-e restart.)
+- Every Bluetooth link was REFUSED by wall-e: "phone bt link refused ... the drive token is off" (14 lines). `run_main.sh` exports `WALL_E_TELEOP_TOKEN=""` (Kevin, 2026-06-11: trusted home LAN, no token wanted), and section 3.4 refuses Bluetooth outright in that mode. So no Bluetooth link came UP and nothing was measured on one.
+- Wi-Fi with the new page, 5 minutes idle: 2,920 frames, 2,845 won, 0 late, 75 too old, 4 gaps over 500 ms (all while a Chrome chooser covered the page).
+- E-STOP once, Wi-Fi only (no Bluetooth link to isolate): "teleop E-STOP pressed: latched (link wifi, client ph-...)". The new journal line works. The latch was left on; it clears with an RC ch3 cycle and two taps on the page.
+
+Found, not fixed:
+
+- The page does not show why a Bluetooth link was refused. The serial card says "Link lost: An unknown system error has occurred", the BLE card "Connect failed: GATT operation failed for unknown reason". The robot's reason (`bt_needs_token`) should reach the card.
+- After a refusal the serial card does not retry and the BLE card retries 10 times; after a reload neither tries again. Expected after a refusal, so auto-reconnect is still not shown.
+- With phone-only control, the E-STOP latch cannot be cleared without the RC remote (ch3 cycle). That needs a phone-side clear before the remote goes away.
+
+Still open (all of 6.9 steps 1-10 with an authenticated link): timing per link, E-STOP over Bluetooth alone, reload, range, the BMS with a link carrying frames. They wait for Kevin's decision on the drive token.
+
+Undo: `sudo systemctl disable --now wall-e-ble`; `WALL_E_SPP_RELAY_ENABLED=0` on the `wall-e-spp` unit and a restart of it; a revert of `de70e16` for the page. On the Kyocera: Bluetooth settings, walle, Forget.
